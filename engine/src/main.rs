@@ -644,11 +644,20 @@ fn redirect_output(_: &std::path::Path) -> Result<()> {
 
 /// The Bonjour TXT record. `fp` is the certificate's SHA-256, so a phone that found the computer by name can pin it for
 /// confirmation-code pairing. It is public information (the certificate is shown to every client) and carries no secret.
-fn bonjour_txt(computer_name: &str, engine_id: &str, fingerprint: &str) -> std::collections::HashMap<String, String> {
-    [("v", "0"), ("name", computer_name), ("id", engine_id), ("fp", fingerprint)]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+fn bonjour_txt(
+    computer_name: &str,
+    engine_id: &str,
+    fingerprint: &str,
+) -> std::collections::HashMap<String, String> {
+    [
+        ("v", "0"),
+        ("name", computer_name),
+        ("id", engine_id),
+        ("fp", fingerprint),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
 }
 
 #[cfg(test)]
