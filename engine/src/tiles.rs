@@ -1,4 +1,4 @@
-//! Live values for first-party keypad tiles: whole-machine CPU use and the current track.
+//! Live values for first-party keypad tiles: whole-machine CPU use, memory, disk, battery and network, and the current track.
 //!
 //! A tile's value is sampled **only while a phone shows the slot** (`slots.show` is the visible set). With
 //! none visible the sampler task sleeps on a `Notify` and does no work at all: no timer, no Mach call, no
@@ -31,6 +31,10 @@ const CPU_SETTLE: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Cpu,
+    Memory,
+    Disk,
+    Battery,
+    Network,
     NowPlaying,
 }
 impl Kind {
@@ -40,6 +44,10 @@ impl Kind {
             .strip_prefix('.')?
         {
             "cpu" => Some(Kind::Cpu),
+            "memory" => Some(Kind::Memory),
+            "disk" => Some(Kind::Disk),
+            "battery" => Some(Kind::Battery),
+            "network" => Some(Kind::Network),
             "now-playing" => Some(Kind::NowPlaying),
             _ => None,
         }
@@ -65,6 +73,137 @@ pub fn cpu_percent(previous: Ticks, now: Ticks) -> Option<f64> {
     }
     let busy = total - delta[2];
     Some(((busy as f64 / total as f64 * 1000.0).round() / 10.0).clamp(0.0, 100.0))
+}
+
+/// Memory in use and installed, in bytes.
+pub type Memory = (u64, u64);
+/// Disk size and space still available, in bytes.
+pub type Disk = (u64, u64);
+/// Battery charge (0..100) and whether the Mac is on mains power. `None` charge = this Mac has no battery.
+pub type Battery = (Option<f64>, bool);
+/// Bytes received and sent over the Mac's own network interfaces since boot.
+pub type NetBytes = (u64, u64);
+
+/// A share of `whole` (0..100, one decimal); 0 for an empty whole.
+fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    ((part as f64 / whole as f64 * 1000.0).round() / 10.0).clamp(0.0, 100.0)
+}
+
+/// Memory in use from `vm_stat` and the installed size: active + wired + compressed pages. (Cached files and
+/// inactive pages are free to reclaim, so they are not "in use"; this is close to Activity Monitor's figure.)
+pub fn parse_vm_stat(output: &str, total: u64) -> Option<Memory> {
+    let page = output
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .filter(|p| *p > 0)?;
+    let pages = |label: &str| -> Option<u64> {
+        output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(label))?
+            .trim_start_matches(':')
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    let used = pages("Pages active")?
+        .checked_add(pages("Pages wired down")?)?
+        .checked_add(pages("Pages occupied by compressor").unwrap_or(0))?
+        .checked_mul(page)?;
+    (total > 0).then_some((used.min(total), total))
+}
+
+/// Size and free space of the data volume from `df -k`. The container is shared by the APFS volumes, so "available"
+/// is the space still free for everything and the used share is what is not available.
+pub fn parse_df(output: &str) -> Option<Disk> {
+    let line = output.lines().nth(1)?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let blocks: u64 = fields.get(1)?.parse().ok()?;
+    let available: u64 = fields.get(3)?.parse().ok()?;
+    let total = blocks.checked_mul(1024)?;
+    (total > 0).then_some((total, available.saturating_mul(1024).min(total)))
+}
+
+/// Charge and power source from `pmset -g batt`. A Mac with no battery prints only the power-source line.
+pub fn parse_pmset(output: &str) -> Option<Battery> {
+    let on_mains = output.lines().next()?.contains("AC Power");
+    let charge = output
+        .lines()
+        .find(|l| l.contains("InternalBattery"))
+        .and_then(|l| {
+            let before = l.split('%').next()?;
+            if before.len() == l.len() {
+                return None;
+            }
+            let reversed: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let digits: String = reversed.chars().rev().collect();
+            digits.parse::<f64>().ok().map(|n| n.clamp(0.0, 100.0))
+        });
+    Some((charge, on_mains))
+}
+
+/// Bytes in and out over the physical interfaces (`en*`) from `netstat -ib`. Only the `<Link#n>` row of an interface
+/// carries its totals (the address rows repeat the same interface); the columns are counted from the right because the
+/// address column can be empty.
+pub fn parse_netstat(output: &str) -> Option<NetBytes> {
+    let (mut received, mut sent, mut seen) = (0u64, 0u64, false);
+    for line in output.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 || !fields[0].starts_with("en") || !fields[2].starts_with("<Link#") {
+            continue;
+        }
+        let from_right = |n: usize| fields[fields.len() - n].parse::<u64>().ok();
+        if let (Some(i), Some(o)) = (from_right(5), from_right(2)) {
+            received = received.saturating_add(i);
+            sent = sent.saturating_add(o);
+            seen = true;
+        }
+    }
+    seen.then_some((received, sent))
+}
+
+/// Bytes per second between two counter readings taken `seconds` apart (a counter that went backwards counts as 0).
+pub fn rate(previous: u64, now: u64, seconds: f64) -> f64 {
+    if seconds <= 0.0 {
+        return 0.0;
+    }
+    (now.saturating_sub(previous) as f64 / seconds).round()
+}
+
+pub fn memory_value(memory: Option<Memory>) -> Value {
+    match memory {
+        Some((used, total)) => {
+            json!({"kind":"memory","percent":share(used, total),"usedBytes":used,"totalBytes":total})
+        }
+        None => json!({"kind":"memory","percent":null}),
+    }
+}
+pub fn disk_value(disk: Option<Disk>) -> Value {
+    match disk {
+        Some((total, available)) => json!({"kind":"disk","percent":share(total.saturating_sub(available), total),
+            "freeBytes":available,"totalBytes":total}),
+        None => json!({"kind":"disk","percent":null}),
+    }
+}
+pub fn battery_value(battery: Option<Battery>) -> Value {
+    let (percent, charging) = battery.unwrap_or((None, false));
+    json!({"kind":"battery","percent":percent,"charging":charging})
+}
+pub fn network_value(down: f64, up: f64) -> Value {
+    json!({"kind":"network","downBps":down,"upBps":up})
 }
 
 /// One reading of the player the script chose.
@@ -153,6 +292,20 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// Where readings come from. The real one is [`MacSource`].
 pub trait Source: Send + Sync + 'static {
     fn cpu_ticks(&self) -> Option<Ticks>;
+    /// Memory in use and installed, or `None` when the system refused. The defaults say "no reading" so a source only
+    /// implements what it can read.
+    fn memory(&self) -> Fut<Option<Memory>> {
+        Box::pin(async { None::<Memory> })
+    }
+    fn disk(&self) -> Fut<Option<Disk>> {
+        Box::pin(async { None::<Disk> })
+    }
+    fn battery(&self) -> Fut<Option<Battery>> {
+        Box::pin(async { None::<Battery> })
+    }
+    fn net_bytes(&self) -> Fut<Option<NetBytes>> {
+        Box::pin(async { None::<NetBytes> })
+    }
     /// The player to show, or `None` when nothing is open or the system refused.
     fn now_playing(&self) -> Fut<Option<Track>>;
     /// The track's artwork as a `data:` URL; called only when the track changed.
@@ -164,6 +317,9 @@ pub struct Sampler {
     source: Arc<dyn Source>,
     ticks: Option<Ticks>,
     last_cpu: f64,
+    /// The network counters at the last read, and when.
+    net: Option<(NetBytes, Instant)>,
+    last_net: (f64, f64),
     art: Option<(String, Option<String>)>,
     settle: Duration,
 }
@@ -173,6 +329,8 @@ impl Sampler {
             source,
             ticks: None,
             last_cpu: 0.0,
+            net: None,
+            last_net: (0.0, 0.0),
             art: None,
             settle,
         }
@@ -180,10 +338,15 @@ impl Sampler {
     /// Forget everything tied to the last visible period (the CPU baseline would be stale).
     pub fn reset(&mut self) {
         self.ticks = None;
+        self.net = None;
     }
     pub async fn read(&mut self, kind: Kind) -> Value {
         match kind {
             Kind::Cpu => self.read_cpu().await,
+            Kind::Memory => memory_value(self.source.memory().await),
+            Kind::Disk => disk_value(self.source.disk().await),
+            Kind::Battery => battery_value(self.source.battery().await),
+            Kind::Network => self.read_network().await,
             Kind::NowPlaying => self.read_now_playing().await,
         }
     }
@@ -199,6 +362,26 @@ impl Sampler {
             self.ticks = Some(now);
         }
         cpu_value(self.last_cpu)
+    }
+    /// Transfer rate since the previous read; the first read of a visible period takes its own baseline first.
+    async fn read_network(&mut self) -> Value {
+        if self.net.is_none() {
+            if let Some(bytes) = self.source.net_bytes().await {
+                self.net = Some((bytes, Instant::now()));
+            }
+            tokio::time::sleep(self.settle).await;
+        }
+        if let (Some((previous, at)), Some(now)) = (self.net, self.source.net_bytes().await) {
+            let seconds = at.elapsed().as_secs_f64();
+            if seconds > 0.0 {
+                self.last_net = (
+                    rate(previous.0, now.0, seconds),
+                    rate(previous.1, now.1, seconds),
+                );
+            }
+            self.net = Some((now, Instant::now()));
+        }
+        network_value(self.last_net.0, self.last_net.1)
     }
     async fn read_now_playing(&mut self) -> Value {
         let Some(track) = self.source.now_playing().await else {
@@ -400,7 +583,12 @@ impl Default for MacSource {
 /// Runs the fixed `osascript` program with an argument array; no shell. `None` on any failure
 /// (Automation permission refused, no such app, timeout).
 async fn osascript(args: &[&str]) -> Option<String> {
-    let mut command = tokio::process::Command::new("/usr/bin/osascript");
+    capture("/usr/bin/osascript", args).await
+}
+
+/// Runs one fixed system program with an argument array and returns what it printed; no shell. `None` on any failure.
+async fn capture(program: &str, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .kill_on_drop(true)
@@ -438,6 +626,25 @@ pub fn art_data_url(bytes: &[u8]) -> Option<String> {
 impl Source for MacSource {
     fn cpu_ticks(&self) -> Option<Ticks> {
         mac_cpu_ticks()
+    }
+    fn memory(&self) -> Fut<Option<Memory>> {
+        Box::pin(async {
+            let total = capture("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+                .await?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            parse_vm_stat(&capture("/usr/bin/vm_stat", &[]).await?, total)
+        })
+    }
+    fn disk(&self) -> Fut<Option<Disk>> {
+        Box::pin(async { parse_df(&capture("/bin/df", &["-k", "/"]).await?) })
+    }
+    fn battery(&self) -> Fut<Option<Battery>> {
+        Box::pin(async { parse_pmset(&capture("/usr/bin/pmset", &["-g", "batt"]).await?) })
+    }
+    fn net_bytes(&self) -> Fut<Option<NetBytes>> {
+        Box::pin(async { parse_netstat(&capture("/usr/sbin/netstat", &["-ib"]).await?) })
     }
     fn now_playing(&self) -> Fut<Option<Track>> {
         Box::pin(async {
@@ -603,6 +810,108 @@ mod tests {
             &nothing_value(),
             s(600)
         ));
+    }
+
+    struct Counters(std::sync::atomic::AtomicU64);
+    impl Source for Counters {
+        fn cpu_ticks(&self) -> Option<Ticks> {
+            None
+        }
+        fn now_playing(&self) -> Fut<Option<Track>> {
+            Box::pin(async { None::<Track> })
+        }
+        fn artwork(&self, _: &Track) -> Fut<Option<String>> {
+            Box::pin(async { None::<String> })
+        }
+        fn net_bytes(&self) -> Fut<Option<NetBytes>> {
+            let received = self.0.fetch_add(1000, std::sync::atomic::Ordering::SeqCst) + 1000;
+            Box::pin(async move { Some((received, 500)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn network_rate_is_measured_between_two_reads() {
+        let source = Arc::new(Counters(0.into()));
+        let mut sampler = Sampler::new(source, Duration::from_millis(20));
+        let value = sampler.read(Kind::Network).await;
+        assert_eq!(value["kind"], "network");
+        assert!(value["downBps"].as_f64().unwrap() > 0.0, "{value}");
+        assert_eq!(value["upBps"], 0.0);
+        // hidden and shown again: a new baseline, not a rate over the whole gap
+        sampler.reset();
+        assert!(sampler.net.is_none());
+    }
+
+    #[test]
+    fn memory_in_use_is_active_wired_and_compressed_pages() {
+        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+Pages free:                               20000.\n\
+Pages active:                            100000.\n\
+Pages inactive:                           90000.\n\
+Pages wired down:                         50000.\n\
+Pages occupied by compressor:             10000.\n";
+        let total = 16 * 1024 * 1024 * 1024;
+        // (100000 + 50000 + 10000) pages of 16 KiB
+        assert_eq!(parse_vm_stat(out, total), Some((160_000 * 16384, total)));
+        let value = memory_value(parse_vm_stat(out, total));
+        assert_eq!(value["kind"], "memory");
+        assert_eq!(value["percent"], 15.3);
+        assert_eq!(value["totalBytes"], total);
+        // no compressor line: still a reading; garbage and a missing size: none
+        let plain = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages active: 10.\nPages wired down: 5.\n";
+        assert_eq!(parse_vm_stat(plain, 1 << 20), Some((15 * 4096, 1 << 20)));
+        assert_eq!(parse_vm_stat("nonsense", 1 << 20), None);
+        assert_eq!(parse_vm_stat(out, 0), None);
+        assert_eq!(memory_value(None)["percent"], Value::Null);
+    }
+
+    #[test]
+    fn disk_is_what_is_not_available() {
+        let out = "Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n\
+/dev/disk3s1s1   488245288  10500000 122061322     8% 400000 1000000    1%   /\n";
+        let (total, free) = parse_df(out).unwrap();
+        assert_eq!((total, free), (488_245_288 * 1024, 122_061_322 * 1024));
+        let value = disk_value(Some((total, free)));
+        assert_eq!(value["kind"], "disk");
+        assert_eq!(value["percent"], 75.0);
+        assert_eq!(value["freeBytes"], free);
+        assert_eq!(parse_df("Filesystem\n"), None);
+        assert_eq!(parse_df(""), None);
+        assert_eq!(disk_value(None)["percent"], Value::Null);
+    }
+
+    #[test]
+    fn battery_charge_and_power_source() {
+        let on_battery = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=4653155)\t87%; discharging; 5:12 remaining present: true\n";
+        assert_eq!(parse_pmset(on_battery), Some((Some(87.0), false)));
+        let charging = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t100%; charged; 0:00 remaining present: true\n";
+        assert_eq!(parse_pmset(charging), Some((Some(100.0), true)));
+        // a desktop Mac prints only the source
+        assert_eq!(parse_pmset("Now drawing from 'AC Power'\n"), Some((None, true)));
+        assert_eq!(parse_pmset(""), None);
+        let value = battery_value(parse_pmset(on_battery));
+        assert_eq!(value["percent"], 87.0);
+        assert_eq!(value["charging"], false);
+        assert_eq!(battery_value(Some((None, true)))["percent"], Value::Null);
+    }
+
+    #[test]
+    fn network_counts_only_the_link_row_of_physical_interfaces() {
+        let out = "Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n\
+lo0        16384 <Link#1>                            5000     0     900000     5000     0     900000     0\n\
+lo0        16384 127           127.0.0.1             5000     -     900000     5000     -     900000     -\n\
+en0        1500  <Link#6>    aa:bb:cc:dd:ee:ff     80000     0    5000000    60000     0    2000000     0\n\
+en0        1500  192.168.1/24  192.168.1.20        80000     -    5000000    60000     -    2000000     -\n\
+utun3      1380  <Link#18>                          9000     0    7000000     9000     0    7000000     0\n\
+en5        1500  <Link#9>    aa:bb:cc:dd:ee:00      1000     0       1000     1000     0       3000     0\n";
+        assert_eq!(parse_netstat(out), Some((5_001_000, 2_003_000)));
+        assert_eq!(parse_netstat("Name\nlo0 16384 <Link#1> 1 0 2 3 0 4 0\n"), None);
+        assert_eq!(rate(1_000, 3_000, 2.0), 1000.0);
+        assert_eq!(rate(5_000, 1_000, 2.0), 0.0); // a counter that went backwards
+        assert_eq!(rate(0, 100, 0.0), 0.0);
+        let value = network_value(1200.0, 40.0);
+        assert_eq!(value["kind"], "network");
+        assert_eq!(value["downBps"], 1200.0);
     }
 
     #[cfg(target_os = "macos")]

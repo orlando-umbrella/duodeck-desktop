@@ -277,6 +277,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
+| `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
@@ -293,13 +294,17 @@ it. Built-ins are not exposed through the legacy profile surface.
 
 #### Live tile values
 
-`cpu` and `now-playing` are keypad-only, macOS-only, need no Accessibility permission and take no
+`cpu`, `memory`, `disk`, `battery`, `network` and `now-playing` are keypad-only, macOS-only, need no Accessibility permission and take no
 settings. Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
 without a live value has no `value` key):
 
 | Action | `value` |
 |---|---|
 | `cpu` | `{ "kind": "cpu", "percent": 37.2 }`: busy share of all cores since the previous sample, 0–100, one decimal. |
+| `memory` | `{ "kind": "memory", "percent": 62.4, "usedBytes": 10737418240, "totalBytes": 17179869184 }`: active + wired + compressed pages over installed memory (close to Activity Monitor's "Memory Used"). `percent` is `null` when it could not be read. |
+| `disk` | `{ "kind": "disk", "percent": 75.0, "freeBytes": 122061322240, "totalBytes": 500000000000 }`: the startup disk (`df -k /`); used is what is not available. `percent` is `null` when it could not be read. |
+| `battery` | `{ "kind": "battery", "percent": 87.0 \| null, "charging": false }`: `percent` is `null` on a Mac with no battery; `charging` is true on mains power (charging or full). |
+| `network` | `{ "kind": "network", "downBps": 1200.0, "upBps": 40.0 }`: bytes per second received and sent over the physical interfaces (`en*`) since the previous sample. |
 | `now-playing` | `{ "kind": "nowPlaying", "player": "Music" \| "Spotify", "title": "…", "artist": "…", "album": "…", "position": 83.4, "duration": 238.0, "playing": true, "art": "data:image/jpeg;base64,…" \| null }`. Nothing open, nothing playing, or Automation permission refused: `{ "kind": "nowPlaying", "playing": false, "title": null }`. |
 
 `position` and `duration` are seconds. The phone interpolates `position` while `playing`.
@@ -310,7 +315,8 @@ first use asks for macOS Automation permission.
 
 Rates: each kind is sampled every 2 s. A render is sent when the value changed, and while a track plays
 also when the playhead jumps (a seek) and when 5 s have passed since the last render, so in practice
-every 6 s (the check runs on the 2 s poll). The CPU comes from `host_statistics`; the player from `osascript`.
+every 6 s (the check runs on the 2 s poll). The CPU comes from `host_statistics`; the player from `osascript`; memory, disk,
+battery and network from fixed system programs (`vm_stat` and `sysctl`, `df`, `pmset`, `netstat`) run with argument arrays, no shell.
 
 **Battery rule:** a kind is sampled only while at least one connected phone has a slot of that action in
 its current `slots.show`. With none visible the engine runs no timer, reads no counters and starts no
