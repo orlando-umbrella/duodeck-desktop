@@ -13,8 +13,12 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 rcgen = "0.14"
 rustls-pemfile = "2"
 base64 = "0.22"
+chacha20poly1305 = "0.10"
+curve25519-dalek = "4.1"
 futures-util = "0.3"
+getrandom = "0.3"
 hex = "0.4"
+hmac = "0.12"
 mdns-sd = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }

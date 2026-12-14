@@ -105,7 +105,6 @@ provides the WebSocket client) and `cargo build` first. The helpers are in
 ```sh
 node engine/tools/test-counter.mjs              # real counter plugin 0 -> 1, engine restart, 1 -> 2
 node engine/tools/test-counter-slots.mjs        # slot relay, slot.settings, willDisappear, activity
-node engine/tools/test-pair-code.mjs            # pair.request / pair.confirm, limits, deny, QR still works
 node engine/tools/test-connection-resilience.mjs  # rejected slots.show, plugin.install while connected
 node engine/tools/test-apps.mjs                 # engine.apps with icons, open-app by bundle id   (macOS)
 node engine/tools/test-input.mjs                # pointer and keyboard events, logged to a sink  (macOS)
@@ -115,7 +114,8 @@ node engine/tools/test-input.mjs --real         # also moves the real cursor and
 These need extra packages, installed outside the repository:
 
 ```sh
-npm install --prefix /tmp/duodeck-test ws
+npm install --prefix /tmp/duodeck-test ws @noble/curves
+DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-pair-code.mjs  # code pairing (CPace), relay, limits, deny
 DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-pairing.mjs   # TLS pinning, revocation
 DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-dials.mjs     # dials, strip, catalogue OBS plugin
 # test-inspectors.mjs additionally needs Playwright's headless Chromium (see its header)
