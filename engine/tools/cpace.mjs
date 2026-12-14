@@ -1,7 +1,7 @@
 // The phone's side of confirmation-code pairing (docs/PROTOCOL.md): CPace over ristretto255 / SHA-512 with
 // @noble/curves (an independent ristretto255 implementation, so these scripts also cross-check the engine).
 // Needs DUODECK_TEST_MODULES with @noble/curves installed (see engine/README.md).
-import {createCipheriv, createDecipheriv, createHash, createHmac, randomBytes} from 'node:crypto';
+import {createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
 import {dependency} from './engine-test.mjs';
 
 const {ristretto255, ristretto255_hasher} = dependency('@noble/curves/ed25519.js');
@@ -24,10 +24,10 @@ export function generator(prs, ci, sid) {
 }
 const scalarOf = bytes => BigInt('0x' + Buffer.from(bytes).reverse().toString('hex')) % Point.Fn.ORDER;
 export function sampleScalar() { const b = randomBytes(32); b[31] &= 0x0f; return b; }
-export const pairingCi = (fingerprintHex, deviceId) => lvCat('DuoDeck pair v1', Buffer.from(fingerprintHex, 'hex'), deviceId);
+export const pairingCi = (fingerprintHex, deviceId) => lvCat('DuoDeck pair v2', Buffer.from(fingerprintHex, 'hex'), deviceId);
 
-/** Initiator A: start with the code typed on the phone, finish with the engine's reply. */
-export function initiate(code, ci, sid, yaScalar = sampleScalar()) {
+/** Initiator A: start with the code typed on the phone (ADa = its device name), finish with the engine's reply. */
+export function initiate(code, ci, sid, ada = '', yaScalar = sampleScalar()) {
   const y = scalarOf(yaScalar);
   const ya = Buffer.from(generator(code, ci, sid).multiply(y).toBytes());
   return {
@@ -38,17 +38,18 @@ export function initiate(code, ci, sid, yaScalar = sampleScalar()) {
       try { k = Point.fromBytes(Uint8Array.from(ybBytes)).multiply(y); } catch { return null; }
       if (k.is0()) return null;
       const yb = Buffer.from(ybBytes);
-      const isk = sha512(lvCat('CPaceRistretto255_ISK', sid, k.toBytes()), lvCat(ya, ''), lvCat(yb, ''));
-      const keys = sessionKeys(sid, isk);
-      return Buffer.from(tagB).equals(keys.tag(yb)) ? keys : null;
+      const isk = sha512(lvCat('CPaceRistretto255_ISK', sid, k.toBytes()), lvCat(ya, ada), lvCat(yb, ''));
+      const keys = sessionKeys(sid, isk, ada);
+      const expected = keys.tag(yb, '');
+      return tagB.length === expected.length && timingSafeEqual(Buffer.from(tagB), expected) ? keys : null;
     },
   };
 }
-function sessionKeys(sid, isk) {
+function sessionKeys(sid, isk, ada) {
   const macKey = sha512(enc('CPaceMac'), enc(sid), isk).subarray(0, 32);
   const tokenKey = sha512(enc('DuoDeckToken'), enc(sid), isk).subarray(0, 32);
   return {
-    tag: y => createHmac('sha512', macKey).update(lvCat(y, '')).digest(),
+    tag: (y, ad = ada) => createHmac('sha512', macKey).update(lvCat(y, ad)).digest(),
     open(ad, sealed) {
       const d = createDecipheriv('chacha20-poly1305', tokenKey, Buffer.alloc(12), {authTagLength: 16});
       d.setAAD(enc(ad));
@@ -66,7 +67,7 @@ function sessionKeys(sid, isk) {
 /** Pairs `deviceId` by code over a connected client: pair.confirm then pair.finish. Returns the token, or
  *  {rejected: true} when the engine's tag does not verify (the phone then sends nothing more). */
 export async function confirmByCode(client, {requestId, deviceId, deviceName, code, fingerprint}) {
-  const a = initiate(code, pairingCi(fingerprint, deviceId), requestId);
+  const a = initiate(code, pairingCi(fingerprint, deviceId), requestId, deviceName ?? '');
   const reply = await client.raw('pair.confirm', {requestId, deviceId, deviceName, cpace: {ya: a.ya.toString('base64')}});
   if (!reply.ok) return {error: reply.error.code};
   const keys = a.finish(Buffer.from(reply.result.cpace.yb, 'base64'), Buffer.from(reply.result.cpace.tag, 'base64'));
@@ -82,7 +83,7 @@ export function checkVector(v) {
   const ci = pairingCi(v.fingerprint, v.deviceId);
   if (hex(ci) !== v.ci) throw new Error('ci');
   if (hex(generator(v.code, ci, v.requestId).toBytes()) !== v.generator) throw new Error('generator');
-  const a = initiate(v.code, ci, v.requestId, Buffer.from(v.yaScalar, 'hex'));
+  const a = initiate(v.code, ci, v.requestId, v.deviceName, Buffer.from(v.yaScalar, 'hex'));
   if (hex(a.ya) !== v.ya) throw new Error('ya');
   const keys = a.finish(Buffer.from(v.yb, 'hex'), Buffer.from(v.tagB, 'hex'));
   if (!keys) throw new Error('tagB');

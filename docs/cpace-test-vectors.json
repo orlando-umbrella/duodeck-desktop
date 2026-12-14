@@ -1,19 +1,20 @@
 {
-  "about": "CPace pairing test vector (docs/PROTOCOL.md, 'Pairing by confirmation code'). Hex unless noted; code, deviceId, requestId and token are UTF-8 strings. Phone = initiator A (yaScalar), engine = responder B (ybScalar). CI = lv_cat('DuoDeck pair v1', fingerprint, deviceId), sid = requestId, PRS = code, ADa = ADb = empty. sealedToken = ChaCha20-Poly1305(token key, zero nonce, aad = deviceId, token). Any implementation must reproduce every value.",
+  "about": "CPace pairing test vector (docs/PROTOCOL.md, 'Pairing by confirmation code'). Hex unless noted; code, deviceId, deviceName, requestId and token are UTF-8 strings. Phone = initiator A (yaScalar), engine = responder B (ybScalar). CI = lv_cat('DuoDeck pair v2', fingerprint, deviceId), sid = requestId, PRS = code, ADa = deviceName, ADb = empty. sealedToken = ChaCha20-Poly1305(token key, zero nonce, aad = deviceId, token). Any implementation must reproduce every value.",
   "pairing": {
     "code": "531236",
     "fingerprint": "9d3f1c6be2a07455c8e1f0b3d2a96e47518c0b7d3ea2f6c94b17e05a8d3c2f61",
     "deviceId": "4d0c3c2e-7a51-4f0e-9a43-2f0d8b6f1c11",
+    "deviceName": "Alex’s iPhone Duo",
     "requestId": "6f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
-    "ci": "0f44756f4465636b2070616972207631209d3f1c6be2a07455c8e1f0b3d2a96e47518c0b7d3ea2f6c94b17e05a8d3c2f612434643063336332652d376135312d346630652d396134332d326630643862366631633131",
-    "generator": "061711cd09cc72b2314187b696a09d6fb07428497a6f0f41ec2dfb102e16a00b",
+    "ci": "0f44756f4465636b2070616972207632209d3f1c6be2a07455c8e1f0b3d2a96e47518c0b7d3ea2f6c94b17e05a8d3c2f612434643063336332652d376135312d346630652d396134332d326630643862366631633131",
+    "generator": "b2a0611a0d0511d9a2966d5143b7297ee21bf7f5fb9ea855973e2968c2b61f01",
     "yaScalar": "1e2f3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607",
-    "ya": "9c68b95039aa86962ad59e96458340ee3917e65d2d65b8508a1de45bf5839349",
+    "ya": "34d1ab60165571a01921633669b3dd000a77e4b7fa8d800d393af103113f612b",
     "ybScalar": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e80f",
-    "yb": "d0fad0db53fd138412c91fa4e529d4dd877d87c2e8774e348c3fb8acfebacd77",
-    "tagB": "454fcca58307ceec3b985242446df4a2d45b6d447e300b95c7c14aa66226858c9f561f7325d7b9733b523a4007d88d1b1dfa35cedf95ff749b2f96af33443812",
-    "tagA": "8514f1834a5629db0af4b5de4a1865b35d7d9ef7de64011eb9d0453de55e03b0a7471f73c16d01b99d4a7a23bf05e8f5aec73672d9520f49471f670336c8fc6b",
+    "yb": "321f7d949ccd6da6e89a060e9ce72636442922ceaf76681bd16711d1e3340b09",
+    "tagB": "815fee80ad19de21a56fe1a036e461213713c8289c8dc3fd28d11348e6c4b449a50817e71152b11afecbffa0b14161822308b9a4ccdc1820295bff008aa316de",
+    "tagA": "013bef02c5e871dfacfc47d79b2b2376bb759176d468ec849d715b471ab7b5157ce123990121a9456df4d1fafdd4121f580a6aa5865057394da9f79a6bfbc0fb",
     "token": "2b8f4c1e9d7a6b5c3e2f1a0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b",
-    "sealedToken": "ad4c280b1cae79a9c04c996c6eff51883f638dfe82bd84eaefb6cc365f977a1a91b6740a95229fb94f2c57b52d9bf57d3fe90314309e15756fbd5e75841baf1fc0d1cf69c1b358e04c4771bd9af46ce4"
+    "sealedToken": "0d78e803f8cb66b8ecb34b486298ecc42daabee8600aec3b95395a21aad3310282d6f5f7987522f116194c7bf818a353c258a30be7aa083f7899b9a95dbd783c0af81a6b49031115c0a0622c14bc9518"
   }
 }

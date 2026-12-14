@@ -36,14 +36,15 @@ asking and a 6-digit code, the person types the code on the phone:
 | Type | Payload / result |
 |---|---|
 | `pair.request` | `{ "deviceName": "Alex’s iPhone Duo", "deviceId": "stable-uuid" }` → `{ "requestId": "…", "expiresIn": 120, "digits": 6 }`. The code is **not** in the reply. `deviceId` is optional but should be sent: the code is then bound to that device. |
-| `pair.confirm` | `{ "requestId": "…", "deviceId": "stable-uuid", "deviceName": "…", "cpace": { "ya": "<base64>" } }` → `{ "cpace": { "yb": "<base64>", "tag": "<base64>" } }`. The phone's CPace share; the code itself never travels. Nothing secret is returned yet. |
+| `pair.confirm` | `{ "requestId": "…", "deviceId": "stable-uuid", "deviceName": "…", "cpace": { "ya": "<base64>" } }` → `{ "cpace": { "yb": "<base64>", "tag": "<base64>" } }`. The phone's CPace share; the code itself never travels. `deviceName` is the exchange's associated data, so it is authenticated. Nothing secret is returned yet. |
 | `pair.finish` | `{ "requestId": "…", "deviceId": "…", "cpace": { "tag": "<base64>" } }` → `{ "deviceId": "…", "cpace": { "token": "<base64>" } }`. Sent only after the phone verified the engine's `tag`. The token is the same long-lived token `pair.claim` returns, sealed under a key from the exchange. Send `hello` next. |
 | `pair.cancel` | `{ "requestId": "…" }` → `{ "cancelled": true }`. The phone gives up; the Mac can also deny. |
 
 All four are accepted before authentication and fail with these `error.code` values (the socket stays
 open): `wrong_code`, `pairing_expired` (no such request, it expired, was denied, was used, or burned by
-too many wrong codes), `rate_limited`, `invalid_request` (also a `pair.confirm` with a bare `code` and no
-`cpace` share: the unbound exchange is gone). A wrong code shows up on the phone, not the engine: the
+too many wrong codes), `rate_limited`, `pairing_paused` (see below), `invalid_request` (also a
+`pair.confirm` with a bare `code`: the unbound exchange is gone, and because a code sent in clear may have
+reached a relay, that request is destroyed too). A wrong code shows up on the phone, not the engine: the
 engine's `tag` does not verify, and the phone sends no `pair.finish`. `wrong_code` is what a `pair.finish`
 whose tag does not verify gets.
 
@@ -58,10 +59,16 @@ whose tag does not verify gets.
   one `pair.finish` tag; a wrong one burns it. Per source address: at most 5 `pair.request` per minute and
   10 guesses per minute (`rate_limited`); a guess that turns out right is not counted. The limits are
   per address, so a flood from one phone cannot lock the user's phone out.
+- **Global cap:** 20 wrong guesses within 10 minutes, from any mix of addresses, pause code pairing. Every
+  pending request is dropped and `pair.request` / `pair.confirm` / `pair.finish` fail with `pairing_paused`
+  until the person resumes it in the Mac window (control command `pair.resume`; `status` reports
+  `codePairingPaused`, and the window comes forward). Without it an attacker rotating source addresses
+  could guess at about 10 per address per minute. QR pairing is not affected.
 - Confirming replaces an earlier pairing of the same `deviceId`, like a valid QR code does. The QR flow
   (`pair.claim`) is unchanged and keeps working next to it.
 - Audit log events: `pair.requested`, `pair.request.rate_limited`, `pair.confirm.started`,
-  `pair.confirm.accepted`, `pair.confirm.refused`, `pair.confirm.rate_limited`; no codes, tokens or names.
+  `pair.confirm.accepted`, `pair.confirm.refused`, `pair.confirm.rate_limited`, `pair.code.paused`,
+  `pair.code.resumed`; no codes, tokens or names.
 
 #### Binding the code to the certificate
 
@@ -74,15 +81,18 @@ online, and the recorded messages are useless without a secret scalar.
 - The phone records `fp_seen`, the SHA-256 of the DER leaf certificate its TLS connection presented (a phone
   that pins the TXT `fp` has `fp_seen` = that pin). The engine uses its own, `fp_own`.
 - `PRS` = the 6 code digits as ASCII. `sid` = the UTF-8 bytes of `requestId` (fresh, random, from the engine).
-  `CI` = `lv_cat("DuoDeck pair v1", fp, deviceId)`, with `fp` the 32 raw digest bytes (`fp_seen` on the phone,
-  `fp_own` on the engine) and `deviceId` UTF-8. `ADa` = `ADb` = empty.
+  `CI` = `lv_cat("DuoDeck pair v2", fp, deviceId)`, with `fp` the 32 raw digest bytes (`fp_seen` on the phone,
+  `fp_own` on the engine) and `deviceId` UTF-8. `ADa` = the UTF-8 `deviceName` exactly as sent in
+  `pair.confirm` (empty if absent); `ADb` = empty.
 - As in the draft: `g = calculate_generator(SHA-512, PRS, CI, sid)`; scalars are 32 random bytes with the top
   four bits cleared; `Ya = ya·g`, `Yb = yb·g` (32-byte ristretto255 encodings); `K = yb·Ya = ya·Yb`, abort on
   an invalid encoding or the neutral element; `ISK = SHA-512(lv_cat("CPaceRistretto255_ISK", sid, K) ||
-  lv_cat(Ya, "") || lv_cat(Yb, ""))`.
-- Key confirmation (draft section 10.4): `mac_key = SHA-512("CPaceMac" || sid || ISK)[0..32]`,
-  `tag_B = HMAC-SHA512(mac_key, lv_cat(Yb, ""))` (in the `pair.confirm` reply),
-  `tag_A = HMAC-SHA512(mac_key, lv_cat(Ya, ""))` (in `pair.finish`). Both sides compare in constant time.
+  lv_cat(Ya, ADa) || lv_cat(Yb, ADb))`.
+- Key confirmation as in draft section 10.4, with one deliberate deviation: `mac_key =
+  SHA-512("CPaceMac" || sid || ISK)[0..32]`, the first 32 bytes rather than all 64, because that is the
+  key length libsodium's HMAC-SHA512 takes (a uniform 256-bit key loses no strength).
+  `tag_B = HMAC-SHA512(mac_key, lv_cat(Yb, ADb))` (in the `pair.confirm` reply),
+  `tag_A = HMAC-SHA512(mac_key, lv_cat(Ya, ADa))` (in `pair.finish`). Both sides compare in constant time.
 - Token: `token_key = SHA-512("DuoDeckToken" || sid || ISK)[0..32]`; `cpace.token` is
   ChaCha20-Poly1305 (RFC 8439) of the UTF-8 token, all-zero nonce (the key is used once), associated data
   `deviceId`, ciphertext followed by the 16-byte tag.
@@ -92,7 +102,8 @@ online, and the recorded messages are useless without a secret scalar.
 
 The same code with another certificate (a relay), or another code with the right certificate, gives
 different keys: the phone rejects `tag_B` and sends nothing more, and the engine issues nothing. Changing
-any of the above means a new label (`DuoDeck pair v2`).
+any of the above means a new label (v1 had empty `ADa`; v2 authenticates `deviceName`).
+Implementations wipe scalars, `K`, `ISK` and derived keys once they are no longer needed.
 
 Only `pair.claim`, `pair.request`, `pair.confirm`, `pair.finish`, `pair.cancel` and `hello` are accepted before authentication. All other
 requests/events (including plugin installs and inspector URL minting) are
@@ -120,7 +131,7 @@ without codes, tokens, or caller-provided names.
 
 The native macOS menu-bar settings app uses a separate random loopback port and
 an Authorization bearer secret in private `control.json`. Its `/control` POST
-commands (`status`, `pair`, `pair.cancel`, `revoke`) are never routed on the LAN listener and
+commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never routed on the LAN listener and
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The control file is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
