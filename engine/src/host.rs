@@ -600,8 +600,8 @@ impl Host {
             return Some("slotId already visible on another device".into());
         }
         let states = if crate::computer::is_action(&item.action) {
-            if item.controller != "Keypad" {
-                return Some("built-in requires Keypad".into());
+            if !crate::computer::controllers(&item.action).contains(&item.controller.as_str()) {
+                return Some("action does not support controller".into());
             }
             1
         } else {
@@ -694,8 +694,11 @@ impl Host {
             }
             let mut feedback = crate::dials::Feedback::default();
             let (plugin_id, mut visuals) = if crate::computer::is_action(&item.action) {
-                if item.controller != "Keypad" {
-                    bail!("built-in requires Keypad");
+                if !crate::computer::controllers(&item.action).contains(&item.controller.as_str()) {
+                    bail!("action does not support controller");
+                }
+                if let Some(kind) = crate::knobs::Kind::of(&item.action) {
+                    feedback = crate::knobs::initial_feedback(kind);
                 }
                 (
                     crate::computer::PLUGIN_ID.to_owned(),
@@ -870,6 +873,7 @@ impl Host {
             send(&deck.tx, Self::render(&deck, *position));
         }
         self.decks.insert(device.into(), deck);
+        crate::knobs::WAKE.notify_one();
         self.prune_inspectors();
         if let Some(old) = previous {
             let deck = &self.decks[device];

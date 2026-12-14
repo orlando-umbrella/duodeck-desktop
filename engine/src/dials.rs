@@ -11,6 +11,8 @@ pub struct Feedback {
     pub layout: Value,
     pub values: Value,
     pub triggers: Value,
+    /// How far through its range a first-party dial is, 0..1; the phone draws it as an arc around the dial.
+    pub level: Option<f64>,
 }
 impl Default for Feedback {
     fn default() -> Self {
@@ -18,6 +20,7 @@ impl Default for Feedback {
             layout: json!("$A0"),
             values: json!({}),
             triggers: json!({}),
+            level: None,
         }
     }
 }
@@ -39,7 +42,11 @@ impl Feedback {
         Ok(result)
     }
     pub fn render(&self, slot_id: &str) -> Value {
-        json!({"type":"dial.render","data":{"slotId":slot_id,"layout":self.layout,"values":self.values,"triggerDescription":self.triggers}})
+        let mut data = json!({"slotId":slot_id,"layout":self.layout,"values":self.values,"triggerDescription":self.triggers});
+        if let Some(level) = self.level {
+            data["level"] = json!(level);
+        }
+        json!({"type":"dial.render","data":data})
     }
 }
 fn resolve_layout(plugin: &Plugin, layout: &Value) -> Result<Value> {
@@ -76,6 +83,10 @@ impl Host {
             .iter()
             .find(|(_, s)| s.context == id && s.controller == "Encoder")
             .context("unknown encoder slotId")?;
+        if slot.plugin == crate::computer::PLUGIN_ID {
+            let kind_of = crate::knobs::Kind::of(&slot.action).context("unknown dial action")?;
+            return self.knob_event(kind_of, kind, data);
+        }
         let event = match kind {
             "dial.rotate" => "dialRotate",
             "dial.down" => "dialDown",

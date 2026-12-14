@@ -246,7 +246,7 @@ file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME 
 the phone draws its own. The same fields are in `plugin.list`. Images are read once per installed
 plugin and cached, not on every `engine.info`.
 
-`builtins` contains all six built-in action descriptors; the same descriptors
+`builtins` contains every built-in action descriptor (nine); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
 available only on macOS). Bundles installed from outside the engine are discovered at engine startup; plugins installed, updated or removed through the
@@ -454,6 +454,10 @@ rejected without dispatch to a plugin (logged for events without an `id`).
 }
 ```
 
+`level` (optional, 0..1) is how far through its range a first-party dial is. The phone draws it as an arc
+around the dial and may use it for the bump at the ends of the range. Plugin feedback never sets it (the phone
+derives the same from the first `bar` item); it is absent when the dial has no range.
+
 `layout` is one of `$X1`, `$A0`, `$A1`, `$B1`, `$B2`, `$C1`, or the resolved
 custom layout JSON object (`id`, `items`, optional `controller`), never a path
 on the computer. Initial layout/trigger descriptions come from the action's
@@ -483,6 +487,37 @@ The phone renders these layouts; engine support does not imply phone UI support.
   SVG pixmap is left out until a decoder is added.
 - Phone (built-in) dials never touch the network: Flashlight brightness and Home Assistant light brightness / media
   player volume (5% a detent; the level rides on the event, not in the saved settings).
+
+### First-party dial actions on the Mac
+
+Three built-ins under `com.duodeck.computer.` declare `controllers: ["Encoder"]` (all others stay `Keypad`)
+and are placed with `slots.show` like any dial action. They take no settings and run in the engine, not in a
+plugin process.
+
+| Suffix | Rotate (per detent) | Push (`dial.down`) | `dial.render` value |
+|---|---|---|---|
+| `volume` | ±5 % of the default output device's volume (Core Audio `VirtualMainVolume`); turning up from muted unmutes | toggle mute | `62%`, `Muted`, or `No volume control` (HDMI and some DACs have none) |
+| `brightness` | ±5 % of the **built-in** display (private `DisplayServices`, loaded at run time) | none | `70%`, or `No built-in display` |
+| `scrub` | ±5 s in Music or Spotify, whichever is playing (else the one that is open) | play / pause | `1:23 / 3:45`, or `Nothing playing` |
+
+`brightness` reports `available: false` in `engine.info` on a Mac with no built-in display (a Mac mini, a closed
+clamshell); external displays are not supported. Scrub follows only scriptable players: the system-wide
+"now playing" (MediaRemote) is private and restricted from macOS 15.4. Music or Spotify asks for Automation
+permission on first use; a denial shows `Unavailable`.
+
+**Live values.** The engine reads these from the Mac **only for dials a phone has in its current `slots.show`**.
+Volume is read every 400 ms, brightness every 1.5 s, scrub every 1 s (it starts a short script); a rotate or push
+also reads at once. With no such slot visible the sampler task sleeps and does nothing. On every change the engine
+sends a `dial.render` (full snapshot, with `level`) to that phone; unchanged readings send nothing. So a volume set
+on the Mac, in the menu bar or by another app, moves the arc within half a second. A dial's layout is the custom
+`duodeck.level` layout (a title and one large value); the trigger descriptions are `rotate` (the name) and, where
+there is one, `push`.
+
+Follow-up, not built: **per-app volume.** macOS has no "set app volume" API. It needs a Core Audio process tap
+(`AudioHardwareCreateProcessTap`, macOS 14.2+) feeding a private aggregate device that applies the gain, and the
+**System Audio Recording** permission, which the engine would request by `NSAudioCaptureUsageDescription` in its
+Info.plist and which a launch agent cannot show a prompt for without a bundle. Design: `engine.audioApps`
+lists apps currently producing sound; a `per-app-volume` dial takes `{ "bundleId": "…" }`.
 
 ## Plugin settings pages (engine built)
 

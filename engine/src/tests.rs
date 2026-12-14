@@ -444,7 +444,7 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
     assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
     assert_eq!(info["plugins"][0]["connected"], false);
     assert!(info["permissions"]["accessibility"].is_boolean());
-    assert_eq!(info["builtins"].as_array().unwrap().len(), 6);
+    assert_eq!(info["builtins"].as_array().unwrap().len(), 9);
     let (plugin, _rx) = mpsc::unbounded_channel();
     shared
         .lock()
@@ -1423,4 +1423,106 @@ async fn code_pairing_through_a_relay_with_another_certificate_fails() {
     assert_eq!(hello["ok"], true, "{hello}");
     relay_task.abort();
     server.abort();
+}
+
+#[test]
+fn first_party_dials_are_encoder_only_and_sampled_only_while_visible() {
+    use crate::knobs::{Kind, Reading};
+    let (_dir, mut host) = fixture();
+    let info = host.engine_info();
+    let controllers = |suffix: &str| {
+        info["builtins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["uuid"] == format!("com.duodeck.computer.{suffix}"))
+            .unwrap()["controllers"]
+            .clone()
+    };
+    for dial in ["volume", "brightness", "scrub"] {
+        assert_eq!(controllers(dial), json!(["Encoder"]));
+    }
+    assert_eq!(controllers("media"), json!(["Keypad"]));
+    let (tx, mut phone) = mpsc::unbounded_channel();
+    let geometry = json!({"rows":1,"columns":1,"dials":4,"strip":true});
+    let place = |controller: &str, action: &str| json!({"geometry":geometry,"slots":[{"slotId":"d","position":0,"controller":controller,"action":format!("com.duodeck.computer.{action}"),"settings":{},"state":0}]});
+    // A dial action on a key, and a key action on a dial, are refused.
+    assert!(
+        host.show_slots(
+            "phone",
+            "s",
+            "Phone",
+            tx.clone(),
+            &place("Keypad", "volume"),
+            json!(1)
+        )
+        .is_err()
+    );
+    assert!(
+        host.show_slots(
+            "phone",
+            "s",
+            "Phone",
+            tx.clone(),
+            &place("Encoder", "open-link"),
+            json!(1)
+        )
+        .is_err()
+    );
+    assert!(host.visible_knobs().is_empty());
+
+    host.show_slots(
+        "phone",
+        "s",
+        "Phone",
+        tx.clone(),
+        &place("Encoder", "volume"),
+        json!(2),
+    )
+    .unwrap();
+    let frames: Vec<_> = std::iter::from_fn(|| phone.try_recv().ok()).collect();
+    let render = frames.iter().find(|f| f["type"] == "dial.render").unwrap();
+    assert_eq!(render["data"]["values"]["title"], "Volume");
+    assert_eq!(render["data"]["triggerDescription"]["push"], "Mute");
+    assert!(render["data"].get("level").is_none());
+    assert_eq!(
+        host.visible_knobs(),
+        vec![("phone".to_string(), 256, Kind::Volume)]
+    );
+
+    // A reading is sent once with its level; the same reading again sends nothing.
+    let reading = Reading {
+        value: "50%".into(),
+        level: Some(0.5),
+    };
+    host.apply_reading("phone", 256, Kind::Volume, &reading);
+    let sent = phone.try_recv().unwrap();
+    assert_eq!(sent["data"]["level"], 0.5);
+    assert_eq!(sent["data"]["values"]["value"], "50%");
+    host.apply_reading("phone", 256, Kind::Volume, &reading);
+    assert!(phone.try_recv().is_err());
+    // A repeated slots.show keeps the last value; a rotate on the wrong event type is not an error.
+    host.dial_event("phone", "s", "dial.up", &json!({"slotId":"d"}))
+        .unwrap();
+    assert!(
+        host.dial_event(
+            "phone",
+            "s",
+            "dial.rotate",
+            &json!({"slotId":"d","ticks":"x","pressed":false})
+        )
+        .is_err()
+    );
+
+    // Hidden: nothing left to sample.
+    host.show_slots(
+        "phone",
+        "s",
+        "Phone",
+        tx,
+        &json!({"geometry":geometry,"slots":[]}),
+        json!(3),
+    )
+    .unwrap();
+    assert!(host.visible_knobs().is_empty());
 }

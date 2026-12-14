@@ -3,21 +3,35 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 6] = [
+const ACTIONS: [(&str, &str); 9] = [
     ("open-link", "Open link"),
     ("open-app", "Open app"),
     ("shortcut", "Run Apple Shortcut"),
     ("paste", "Paste text"),
     ("hotkey", "Hotkey"),
     ("media", "Media"),
+    ("volume", "System volume"),
+    ("brightness", "Screen brightness"),
+    ("scrub", "Media scrub"),
 ];
+/// Dial-only built-ins (`knobs.rs`); every other built-in is a key.
+fn is_dial(id: &str) -> bool {
+    matches!(id, "volume" | "brightness" | "scrub")
+}
+/// The controllers a built-in action can sit on.
+pub fn controllers(action: &str) -> &'static [&'static str] {
+    match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
+        Some(id) if is_dial(id) => &["Encoder"],
+        _ => &["Keypad"],
+    }
+}
 pub fn is_action(action: &str) -> bool {
     ACTIONS
         .iter()
         .any(|(id, _)| action == format!("{PLUGIN_ID}.{id}"))
 }
 pub fn info() -> Value {
-    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":["Keypad"],"available":cfg!(target_os="macos"),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media")})).collect::<Vec<_>>()})
+    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media")})).collect::<Vec<_>>()})
 }
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -288,6 +302,7 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
             }
             key(code as u16, flags)
         }
+        "volume" | "brightness" | "scrub" => bail!("dial actions run from a dial"),
         "media" => {
             let code = match text(settings, "command")? {
                 "playPause" => 16,
