@@ -18,9 +18,9 @@ This is a native AppKit status item and SwiftUI settings window, using CoreImage
 for QR rendering and SMAppService for Start at login. It needs no Tauri, browser
 runtime, Node frontend, Xcode project or extra Swift package. The small UI has
 one orange accent and uses platform controls, typography, spacing and dark mode.
-The subtraction pass keeps only the QR, paired phones, and the requested Mac
+It shows only the QR, paired phones and the requested Mac
 settings; there are no tabs, transport controls, duplicate totals or QR secrets
-printed as labels.
+printed as labels. The pairing code is minted only while the window is open.
 
 The app launches its bundled Rust engine, directs engine stdout/stderr into
 Application Support/DuoDeck/Logs/engine.log, and accesses its private loopback
@@ -56,7 +56,7 @@ handing the socket to HTTP or WebSocket. It rejects a wrong pin, unpaired hello,
 unauthenticated install, wrong/replayed codes, verifies the real counter and
 HTTPS inspector, then revokes from a second paired phone and checks live closure,
 old-token rejection and inspector invalidation. Unit tests cover expiry,
-claim-rate limiting, hash-only persistence, restart and stable certificate identity.
+hash-only persistence, restart and stable certificate identity, and the per-address limits of confirmation-code pairing. QR codes carry 244 random bits and expire, so claims have no attempt limiter.
 Existing counter/dial/inspector harnesses explicitly request `--insecure-dev`,
 pair through the private local control channel, and include the token in hello.
 

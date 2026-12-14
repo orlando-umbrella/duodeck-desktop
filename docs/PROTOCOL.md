@@ -1,6 +1,6 @@
 # DuoDeck API (v0, draft)
 
-The phone talks to the engine over one WebSocket. JSON text frames; key images may also go as binary frames later (milestone 3, if base64 is too slow).
+The phone talks to the engine over one WebSocket. JSON text frames; key images may also go as binary frames later (if base64 turns out to be too slow).
 
 ## Transport
 
@@ -8,7 +8,7 @@ The phone talks to the engine over one WebSocket. JSON text frames; key images m
 - The phone API is `wss://<host>:<port>/v0`. Plugin settings pages use HTTPS on the same port. Plain WS/HTTP is available **only** with `--insecure-dev`; authentication is still required. The plugin SDK listener stays on loopback with its existing registration contract.
 - The engine generates a self-signed certificate once. Its private identity and hashed device records live in `~/Library/Application Support/DuoDeck` (override security storage with `--data-dir DIR`), with directory mode 0700 and file mode 0600. Restarting preserves the certificate and tokens; deleting the identity requires re-pairing. Do not silently trust a changed certificate.
 - The desktop QR holds `duodeck://pair?host=…&port=…&fp=<cert sha256>&code=<one-time code>`. Query values are URL encoded; `fp` is the lowercase 64-character SHA-256 hex digest of the **DER leaf certificate**. Pin and verify this fingerprint before sending any application bytes, including `pair.claim`; normal public-CA/hostname validation does not establish trust for this self-signed identity. HTTPS inspector loads and their WSS bridge must use the same pin. Never replace this with globally disabled certificate verification.
-- Discovery locates engines; it does not authenticate them. The QR host defaults to the local outbound LAN address; use `--pair-host HOST` for a specific reachable LAN hostname/address on multihomed Macs.
+- Discovery locates engines; it does not authenticate them. Only the QR carries the certificate fingerprint, so only QR pairing pins the certificate before any bytes are sent. Confirmation-code pairing (below) is trust on first use on the local network: an active machine-in-the-middle can present its own certificate and relay `pair.request` / `pair.confirm`, and obtains the token if the code is typed. See [Planned](#planned-binding-the-confirmation-code-to-the-certificate) for the fix. The QR host defaults to the local outbound LAN address; use `--pair-host HOST` for a specific reachable LAN hostname/address on multihomed Macs.
 
 ### Pairing and devices
 
@@ -28,7 +28,7 @@ already paired replaces that pairing (a new token; the old token and its live
 sessions stop working), so a phone that chose "Forget" can pair again. IDs and names are 1–128 UTF-8
 bytes. Tokens have no automatic expiry; removal is the revocation mechanism.
 
-### Pairing by confirmation code (v1.1)
+### Pairing by confirmation code
 
 A phone that found the computer over Bonjour has no QR to scan. It asks to pair, the Mac shows who is
 asking and a 6-digit code, the person types the code on the phone:
@@ -100,7 +100,9 @@ who already owns the engine’s identity files.
 { "type": "key.render", "data": { } }
 ```
 
-## Milestone 1 surface
+## Profile surface (engine-owned profile)
+
+The original surface: the engine owns a hand-written profile and the phone registers its geometry. New clients should use the [slot relay](#slot-relay-phone-owned-profiles) instead.
 
 | Type | Direction | Payload |
 |---|---|---|
@@ -115,15 +117,15 @@ Positions are row-major, starting at 0 top-left, like the Elgato SDK's `coordina
 
 `key.render` fields are independent: a field that is absent keeps its current value, an explicit `null` clears it (the phone then shows the empty key or no title). The phone ignores unknown fields and unknown event types.
 
-## Milestone 2 surface (built)
+## Slot relay (phone-owned profiles)
 
 The phone owns profiles, pages and button settings. After `hello`, a client
 selects the relay path by sending its first successful `slots.show`. It may do
-this directly, without `deck.register` or an engine profile file. Existing M1
-clients retain `deck.register`, the hand-written profile, `deck.snapshot`,
-`key.render`, position input, and legacy persisted instance settings. M1 and M2
-phones can connect to the same engine. Once a session has selected M2,
-`deck.register` is rejected; change geometry through `slots.show` instead.
+this directly, without `deck.register` or an engine profile file. Clients of the
+profile surface retain `deck.register`, the hand-written profile, `deck.snapshot`,
+`key.render`, position input, and legacy persisted instance settings. Both kinds
+of phone can connect to the same engine. Once a session has selected the slot
+relay, `deck.register` is rejected; change geometry through `slots.show` instead.
 
 | Type | Direction | Payload |
 |---|---|---|
@@ -131,8 +133,8 @@ phones can connect to the same engine. Once a session has selected M2,
 | `slot.down` / `slot.up` | phone → engine event | `{ "slotId": "button-uuid" }` in `data`. Executes a built-in on down, or forwards `keyDown` / `keyUp` to its plugin. Position-based `key.down/up` also remain accepted. |
 | `slot.settings` | event | `{ "slotId": "button-uuid", "settings": { "count": 6 } }`. Exact replacement settings from plugin `setSettings`, never a merge. The phone must save them. `rev` counts the engine's settings writes for the slot; the phone echoes the last one it saw in `slots.show`, and the engine ignores the settings of an echo older than its own revision, so two quick plugin writes cannot roll back. |
 | `slot.render` | event | `{ "slotId": "button-uuid", "image": "data:…" | null, "title": "6" | null, "state": 0, "titleStyle": { … } }`. Full current visual, including the selected state; sent after the `slots.show` response and on plugin changes. Null clears a visual. |
-| `alert` | event (M2) | `{ "slotId": "button-uuid", "kind": "ok" | "error", "message": "optional diagnostic" }`. Plugin alerts and built-in completion/failure. M1 alerts keep `position`. |
-| `engine.info` | request | `{}` → capability object below. Requires `hello`; does not switch a deck to M2. |
+| `alert` | event (slot relay) | `{ "slotId": "button-uuid", "kind": "ok" | "error", "message": "optional diagnostic" }`. Plugin alerts and built-in completion/failure. Alerts on the profile surface keep `position`. |
+| `engine.info` | request | `{}` → capability object below. Requires `hello`; does not switch a deck to the slot relay. |
 | `engine.changed` | event | Full capability object in `data`, when the connected-plugin status or Accessibility permission changes. |
 | `engine.activity` | event | `{ "lastInputAt": 1797140000000 }`: Unix epoch milliseconds of the last physical keyboard/mouse input on this Mac, from CoreGraphics HID-system idle time. |
 
@@ -157,12 +159,12 @@ on a retained slot sends `didReceiveSettings`; its selected state follows the
 phone's `state`. New and reconnecting plugins receive `willAppear` with the
 latest in-memory settings. Disconnecting the phone hides all its slots.
 
-On M2, `setSettings` updates the engine's in-memory copy immediately (including
-subsequent key events and `getSettings`) and emits `slot.settings`. No M2 button
+In the slot relay, `setSettings` updates the engine's in-memory copy immediately (including
+subsequent key events and `getSettings`) and emits `slot.settings`. No slot-relay button
 settings are written to disk. On reappearance/reconnect the phone supplies the
 saved settings again. Plugin-wide `setGlobalSettings` / `getGlobalSettings`
-continue using computer-local persistent storage. M1 instance persistence stays
-only for compatibility and does not apply to M2 slots.
+continue using computer-local persistent storage. Instance persistence of the profile surface stays
+only for compatibility and does not apply to relay slots.
 
 ### Capabilities and activity
 
@@ -188,7 +190,7 @@ Example `engine.info` result (icons may be embedded data URLs or null):
 }
 ```
 
-**Icons (v1.1).** Every plugin has `icon` (its manifest `Icon`, else its first action's icon) and every
+**Icons.** Every plugin has `icon` (its manifest `Icon`, else its first action's icon) and every
 action has `icon` (manifest `Actions[].Icon`, else the key image) and `keyImage` (the first
 `States[].Image`, the default look of the key), all PNG data URLs or `null`. The `@2x` file wins over the 1x
 file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME type; an image over
@@ -199,12 +201,12 @@ plugin and cached, not on every `engine.info`.
 `builtins` contains all six built-in action descriptors; the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
-available only on macOS). Installed bundles are discovered at engine startup;
-install/remove and live rediscovery remain M4. `connected` refers to the current
+available only on macOS). Bundles installed from outside the engine are discovered at engine startup; plugins installed, updated or removed through the
+[plugin management surface](#plugin-management-surface) take effect immediately. `connected` refers to the current
 plugin WebSocket, not whether the bundle is installed.
 
 Clients subscribe to capability changes and activity by requesting `engine.info`
-or successfully sending `slots.show`. M1-only clients receive no new engine
+or successfully sending `slots.show`. Clients of the profile surface only receive no new engine
 events. Polling is once per second, so events are throttled to at most one of
 each type per second. The first activity sample is sent even if idle; subsequent
 samples require the estimated input timestamp to change by at least 250 ms.
@@ -237,9 +239,9 @@ arrays; settings are never executed as shell or AppleScript source. Media uses
 a fixed AppKit JavaScript bridge script with numeric media-key constants.
 Failures include a diagnostic in `alert.message`; program actions have a 30s
 timeout. Successful input posting cannot verify that the foreground app handled
-it. Built-ins are not exposed through the legacy M1 profile.
+it. Built-ins are not exposed through the legacy profile surface.
 
-## Installed apps (v1.1)
+## Installed apps
 
 | Type | Direction | Payload |
 |---|---|---|
@@ -254,7 +256,7 @@ once; a cache older than 10 minutes is returned immediately and rescanned in the
 scan on a machine takes about a second (0.6 s for 63 apps measured); `refresh: true` waits for a new
 scan. The scan runs off the socket loop. Pass the chosen `bundleId` to the built-in `open-app` action.
 
-## Pointer and keyboard (v1.1, Duo showcase profiles)
+## Pointer and keyboard
 
 Trackpad and keyboard profiles send input events (phone → engine, `data` payload, no reply). They need
 `hello`; unauthenticated or revoked sockets are ignored. The engine posts them with CGEvent, which needs
@@ -282,7 +284,7 @@ worst under 1 ms over a 250 Hz drag, and worst 3.2–3.8 ms for real CGEvent pos
 The phone should send at most one `pointer.move` per display frame and add up the samples between frames;
 network latency (Wi-Fi, TLS) is on top of the engine figure.
 
-## Rejected `slots.show` and "No connection" (v1.1 investigation)
+## Rejected `slots.show` and connection state
 
 A user reported that, while the engine was running and the phone showed it connected, adding plugin
 actions made the phone show "No connection". `tools/test-connection-resilience.mjs`
@@ -322,7 +324,7 @@ ping timeout dropped the connection. Both are now sampled every 250 ms by one ba
 read by callers, so neither can block a socket. (This also stopped four unit tests from hanging in
 sandboxed sessions.)
 
-## Plugin management surface (M4, built)
+## Plugin management surface
 
 All plugin management requests require `hello` first. Mutating operations
 (`plugin.install`, `plugin.update`, `plugin.remove`) are serialized by the
@@ -372,7 +374,7 @@ independent of key positions. The engine emits SDK coordinates `{row: 0,
 column: position}`, controller `Encoder`, and device type 7 (Stream Deck +)
 when the deck has dials. `willAppear`, `willDisappear`, settings and alerts use
 the same stable `slotId` context and session ownership as keys. Key events
-cannot activate encoder slots. M1 does not expose encoder slots.
+cannot activate encoder slots. The profile surface does not expose encoder slots.
 
 Phone events use `data`, require `hello` and `slots.show`, and have no reply:
 
@@ -513,6 +515,40 @@ their engine/plugin/browser processes. Neither runs Gradle or changes the app.
 |---|---|
 | Profiles & pages | Not in the engine API: they live on the phone. |
 | Pairing and desktop | Built: see Transport above and `engine/desktop/README.md`. |
+| Confirmation-code binding | Designed, not built: see below. |
+
+### Planned: binding the confirmation code to the certificate
+
+Confirmation-code pairing today is trust on first use (see Transport): the 6-digit code proves that the
+person at the Mac is the person at the phone, but it is not tied to the certificate the phone is talking
+to, so an active machine-in-the-middle terminating TLS can relay the exchange. A plain keyed hash of the
+code over the fingerprint (an HMAC, say) is **not** an acceptable fix: a 6-digit secret has only a million
+values, so anyone who records one exchange could brute-force it offline in milliseconds.
+
+The design is a password-authenticated key exchange (PAKE), which gives an attacker exactly one online
+guess per attempt and nothing to test offline. The candidates are CPace (RFC-track, balanced) and SPAKE2;
+the plan is **CPace** over ristretto255 with SHA-512:
+
+1. The phone connects over TLS without a pin and records the SHA-256 fingerprint `fp_seen` of the leaf
+   certificate it actually received. The engine knows its own fingerprint `fp_own`.
+2. `pair.request` is unchanged. The user reads the code on the Mac and types it on the phone.
+3. `pair.confirm` carries the phone's CPace message instead of the bare code:
+   `{ "requestId": "…", "deviceId": "…", "deviceName": "…", "cpace": { "ya": "<base64>" } }`.
+   The CPace password is the code; the channel identifier is the fingerprint (`fp_seen` on the phone,
+   `fp_own` on the engine) plus both device ids, so the two sides derive the same key only if they used the
+   same code **and** the phone saw the engine's real certificate.
+4. The engine answers `{ "yb": "<base64>", "tag": "<base64>" }` with a key-confirmation tag; the phone checks
+   it and replies with its own tag in a second request. The long-lived token is returned only after both tags
+   verify, encrypted under a key derived from the session key.
+5. A machine-in-the-middle holding its own certificate makes `fp_seen` differ from `fp_own`, so the tags do not
+   verify and nothing is issued. A wrong code fails the same way and still counts toward the five-attempt
+   limit, which stays as it is.
+
+The phone app must implement the same exchange; the engine will not treat a `pair.confirm` without a valid
+`cpace` section as bound to the certificate. Because a half-measure would only make the protocol look safer
+than it is, the engine will keep the unbound exchange (and this warning) until a released phone app speaks
+the bound one, and then remove it in a protocol version bump. The QR flow is unaffected: it already pins the
+certificate before any bytes.
 
 The engine implements the Elgato Stream Deck SDK side (plugins connect to it on `127.0.0.1` exactly as they connect to Elgato's app) and translates between that and this API. The phone never speaks the Elgato protocol.
 

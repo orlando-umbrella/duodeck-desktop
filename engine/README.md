@@ -1,71 +1,84 @@
-# DuoDeck engine (Mac)
+# DuoDeck engine
 
-A Rust host for Elgato Node.js Stream Deck plugins, with the LAN WebSocket API
-in [`docs/PROTOCOL.md`](../docs/PROTOCOL.md). Implemented from Elgato's public
-[WebSocket reference](https://docs.elgato.com/streamdeck/sdk/references/websocket/plugin/)
-and manifest documentation. No OpenDeck code was used.
+The Rust engine that runs on the computer. It hosts Elgato Stream Deck SDK
+plugins (Node.js or native executables) and serves the phone over the LAN with
+the API in [`docs/PROTOCOL.md`](../docs/PROTOCOL.md). It is implemented from
+Elgato's public [WebSocket reference](https://docs.elgato.com/streamdeck/sdk/references/websocket/plugin/)
+and manifest documentation, with no code from GPL projects.
+
+The macOS menu-bar app ([`desktop/`](desktop/README.md)) launches and controls
+the engine; this document is about running and testing the engine itself. The
+trust and security model is in the [top-level README](../README.md#trust-and-security-model).
+
+## What it does
+
+- **Plugin host.** Discovers `.sdPlugin` bundles, starts each plugin with a small
+  environment allow-list, and speaks the plugin side of the SDK on a loopback-only
+  WebSocket (random port, per-launch registration token, requests with an `Origin`
+  header refused).
+- **Phone API.** `wss://<host>:7878/v0`, a self-signed certificate kept across
+  restarts, mandatory authentication on every connection. Advertised over Bonjour
+  as `_duodeck._tcp`.
+- **Pairing.** By QR (certificate fingerprint pinned before any bytes) or by a
+  6-digit confirmation code shown only on the Mac. Tokens are stored as SHA-256
+  hashes; phones can be revoked. See the protocol and security notes for the
+  difference in protection between the two ways.
+- **Slot relay.** The phone owns profiles and buttons and sends the visible ones with
+  `slots.show`; the engine routes input to plugins and renders back. A profile
+  file on the engine is optional and only used by older clients.
+- **Dials and touch strip.** Encoder slots, `dialRotate` / `dialDown` / `dialUp` /
+  `touchTap`, feedback layouts and trigger descriptions.
+- **Property inspectors.** Plugin settings pages are served over HTTPS on the same
+  port behind short-lived, slot-bound URLs.
+- **Plugin management.** Browse the [catalogue](../catalogue/), install, update and
+  remove plugins. Downloads are checked against a pinned SHA-256, size-capped and
+  extracted with path containment.
+- **Built-in computer actions.** Open a link, open an app, run a Shortcut, paste text,
+  hotkey, media key, plus pointer and keyboard input and the installed-apps list
+  (macOS; paste, hotkey and input need the Accessibility permission).
 
 ## Build and run
 
-Install Rust stable and Node.js 24+ (`node` must be on PATH). If `cargo` is not found, add `~/.cargo/bin` to your PATH.
-
-From the repository root:
+Requirements: Rust stable, and Node.js 24+ on `PATH` for JavaScript plugins (the
+packaged app bundles Node). If `cargo` is not found, add `~/.cargo/bin` to `PATH`.
 
 ```sh
 cargo build --manifest-path engine/Cargo.toml
 cargo test --manifest-path engine/Cargo.toml
-```
-
-Install the counter plugin below, then run:
-
-```sh
 cargo run --manifest-path engine/Cargo.toml -- --profile engine/examples/profile.json
 ```
 
-The phone connects to `wss://<Mac LAN address>:7878/v0`, with the self-signed
-certificate pinned from the desktop pairing QR and a device token in `hello`.
-Build the native menu-bar settings app with `./engine/desktop/build.sh` and open
-`engine/target/DuoDeck.app` to pair. See [desktop setup](desktop/README.md).
-The engine advertises
-`_duodeck._tcp` with `v=0`, `name`, and a persistent engine `id` via Bonjour.
-Allow incoming network connections if macOS asks. Plain WS/HTTP requires
-`--insecure-dev`; authentication remains mandatory.
+Pairing needs the menu-bar app (it shows the QR and the confirmation code), so for
+day-to-day use build `./engine/desktop/build.sh` and open `engine/target/DuoDeck.app`.
+Allow incoming connections and Local Network access if macOS asks.
 
-Defaults under `~/Library/Application Support/DuoDeck/`:
+### Options
 
-- `Plugins/*.sdPlugin/`: unpacked plugin bundles.
-- `profile.json`: hand-written profile (override with `--profile` above).
-- `settings.json`: engine ID, instance settings, and global plugin settings.
+| Option | Meaning |
+|---|---|
+| `--listen IP:PORT` | Phone API address (default `0.0.0.0:7878`) |
+| `--data-dir DIR` | Where identity, pairing state, plugins, settings and logs live (default `~/Library/Application Support/DuoDeck`). The defaults below follow it. |
+| `--plugins DIR` | Plugin bundles (default `<data dir>/Plugins`) |
+| `--profile FILE` | Optional profile for older clients (default `<data dir>/profile.json`) |
+| `--settings FILE` | Instance and global plugin settings (default `<data dir>/settings.json`) |
+| `--catalogue PATH\|URL` | Plugin catalogue (default: the embedded one; also `DUODECK_CATALOGUE`) |
+| `--pair-host HOST` | LAN host or address to put in the pairing QR on multihomed Macs |
+| `--no-mdns` | Do not advertise over Bonjour |
+| `--log` | Write stdout/stderr to `<data dir>/Logs/engine.log` (used by the launch agent) |
+| `--insecure-dev` | Plain WS/HTTP for local tests only. Authentication stays mandatory. |
 
-The example profile maps position 0 to `com.duodeck.counter.increment`. JSON
-keys in `keys` are row-major slot positions and values are manifest action UUIDs.
-Only positions within the phone's geometry are visible. An unknown action fails
-startup with a diagnostic. Profile edits take effect on engine restart.
+Environment: `DUODECK_NODE` selects the Node executable; `DUODECK_COMPUTER_NAME`
+overrides the advertised computer name (otherwise the name from System Settings,
+`scutil --get ComputerName`); `DUODECK_INPUT_SINK=<file>` logs resolved input events
+as JSON lines instead of posting them (tests). Ctrl-C stops the engine and reaps its
+plugin children.
 
-Other options: `--plugins DIR`, `--settings FILE`, `--listen IP:PORT`,
-`--no-mdns`, `--data-dir DIR` (identity/pairing state), `--pair-host HOST`,
-`--insecure-dev`. Use `--listen 0.0.0.0:17878` if 7878 is occupied. `DUODECK_NODE`
-selects the Node executable; `DUODECK_COMPUTER_NAME` overrides the advertised
-computer name, which otherwise is the friendly name from System Settings > General >
-About (`scutil --get ComputerName`), falling back to the network hostname. Ctrl-C stops the engine and reaps its plugin children.
+## The example counter plugin
 
-## Install a plugin
-
-A bundle must contain `manifest.json`, a `Nodejs` declaration, and built
-JavaScript at `CodePath`. Copy the whole `.sdPlugin` folder into
-`~/Library/Application Support/DuoDeck/Plugins/`, put its action UUIDs in the
-profile, and restart the engine. Plugins execute with the current user's
-permissions. The plugin WebSocket listens only on `127.0.0.1` at a random port;
-Node receives the standard `-port`, `-pluginUUID`, `-registerEvent`, and `-info`
-arguments and runs with the bundle as its working directory.
-
-### Official counter sample
-
-`examples/counter/` is the official counter template (line endings normalized), generated using
-`npx @elgato/cli@1.10.7 create` (author DuoDeck, name Counter, UUID
-`com.duodeck.counter`). Its lockfile resolves `@elgato/streamdeck` 3.0.8. Elgato's
-MIT license is included. Generated bundles and node_modules are not committed.
-Rebuild and install from the repository root:
+`examples/counter/` is Elgato's counter template (author DuoDeck, UUID
+`com.duodeck.counter`), generated with `@elgato/cli`; its lockfile resolves
+`@elgato/streamdeck` 3.0.8 and Elgato's MIT licence is included. Built bundles and
+`node_modules` are not committed. Build and install it:
 
 ```sh
 (cd engine/examples/counter && npm ci && npm run build)
@@ -74,157 +87,74 @@ cp -R engine/examples/counter/com.duodeck.counter.sdPlugin \
   "$HOME/Library/Application Support/DuoDeck/Plugins/"
 ```
 
-To generate a fresh template instead, run `npx @elgato/cli create` in a scratch
-folder, enter the fields above, and build/install the resulting bundle. The
-wizard also enables Stream Deck developer mode and creates an Elgato app plugin
-symlink; neither is required by DuoDeck. See the
-[official creation guide](https://docs.elgato.com/streamdeck/cli/commands/create/).
+`examples/profile.json` maps slot 0 to its increment action (keys are row-major
+positions, values are manifest action UUIDs; an unknown action fails startup).
+Plugins from the catalogue are installed from the phone instead of by hand.
 
-## Verify the real plugin
+## Tests
 
-For a local development engine explicitly started with `--insecure-dev`, use
-its security data directory so the test phone can pair via private local control:
+`cargo test` covers the protocol envelopes, pairing and security, slot routing,
+the plugin lifecycle, settings, dials, inspectors, installation and bundle path
+containment. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`.
 
-```sh
-DUODECK_DATA_DIR="$HOME/Library/Application Support/DuoDeck" node engine/tools/fake-phone.mjs
-# Non-default port:
-DUODECK_DATA_DIR="$HOME/Library/Application Support/DuoDeck" DUODECK_URL=ws://127.0.0.1:17878/v0 node engine/tools/fake-phone.mjs
-```
-
-The client registers a 3×5 deck, checks the default plugin image, waits for the
-counter's title, presses key 0, and asserts that the title increments. Node 22+
-provides the built-in WebSocket used by the test client.
-
-For an automated test with two fresh engine processes, a temporary settings
-file, and an automatically chosen loopback port:
+End-to-end scripts in `tools/` start real engine processes in temporary data
+directories on free loopback ports with `--insecure-dev`, and need Node 22+ (it
+provides the WebSocket client) and `cargo build` first. The helpers are in
+`tools/e2e-lib.mjs` and `tools/engine-test.mjs`.
 
 ```sh
-cargo build --manifest-path engine/Cargo.toml
-node engine/tools/test-counter.mjs
+node engine/tools/test-counter.mjs              # real counter plugin 0 -> 1, engine restart, 1 -> 2
+node engine/tools/test-counter-slots.mjs        # slot relay, slot.settings, willDisappear, activity
+node engine/tools/test-pair-code.mjs            # pair.request / pair.confirm, limits, deny, QR still works
+node engine/tools/test-connection-resilience.mjs  # rejected slots.show, plugin.install while connected
+node engine/tools/test-apps.mjs                 # engine.apps with icons, open-app by bundle id   (macOS)
+node engine/tools/test-input.mjs                # pointer and keyboard events, logged to a sink  (macOS)
+node engine/tools/test-input.mjs --real         # also moves the real cursor and back (needs Accessibility)
 ```
 
-For the fingerprint-pinned TLS pairing/revocation proof, run
-`DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-pairing.mjs`
-after `npm install --prefix /tmp/duodeck-test ws`.
-
-### v1.1 end-to-end scripts
-
-Each starts its own engine on a free loopback port in a temporary data dir (`--insecure-dev`, no mDNS)
-and needs only Node 22 and `cargo build` (macOS for the last three; they use the real Accessibility,
-NSWorkspace and `open`, so run them outside a sandbox):
+These need extra packages, installed outside the repository:
 
 ```sh
-node engine/tools/test-pair-code.mjs              # pair.request / pair.confirm, limits, deny, QR still works
-node engine/tools/test-apps.mjs                   # engine.apps with icons, cache, open-app by bundleId
-node engine/tools/test-input.mjs                  # pointer/keyboard events (logged to a sink, nothing moves)
-node engine/tools/test-input.mjs --real           # also moves the real cursor +40 px and back (needs Accessibility)
-node engine/tools/test-connection-resilience.mjs  # rejected slots.show, plugin.install while connected, partial mode
+npm install --prefix /tmp/duodeck-test ws
+DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-pairing.mjs   # TLS pinning, revocation
+DUODECK_TEST_MODULES=/tmp/duodeck-test node engine/tools/test-dials.mjs     # dials, strip, catalogue OBS plugin
+# test-inspectors.mjs additionally needs Playwright's headless Chromium (see its header)
 ```
 
-`DUODECK_INPUT_SINK=<file>` makes the engine log resolved input events as JSON lines instead of posting
-them. The shared helpers are in `tools/e2e-lib.mjs`.
+The macOS-only scripts use the real Accessibility API, NSWorkspace and `open`, so run
+them outside a sandbox. `tools/fake-phone.mjs` is a minimal client for poking at a
+development engine started with `--insecure-dev`; set `DUODECK_DATA_DIR` to that
+engine's data directory so it can pair through the local control channel.
 
-The counter restart test explicitly opts into insecure transport and uses real
-pairing; it keeps the fake phone token only in its isolated temporary directory.
-This uses the installed official counter plugin and checks `0 → 1`, restarts
-the engine, checks `1 → 2`, verifies settings on disk and the stable engine ID,
-and cleans up both engines. It does not disturb an engine already on port 7878.
-The separate `cargo test` suite covers WebSocket envelopes, geometry validation,
-lifecycle ordering, state-specific renders, alerts, settings request IDs,
-context/device isolation, corrupt settings, and bundle path containment.
+## Supported and unsupported SDK surface
 
-Verified demo output:
+Implemented (see the protocol for how each maps to phone messages):
 
-```text
-hello: engine 0.1.0
-deck.snapshot: 15 keys, key 0 has plugin image
-key.render: position=0 title=0
-key.down + key.up: position=0
-key.render: position=0 title=1
-PASS: official counter incremented 0 -> 1
-disk settings: count=1, stable engine ID
-hello: engine 0.1.0
-deck.snapshot: 15 keys, key 0 has plugin image
-key.render: position=0 title=1
-key.down + key.up: position=0
-key.render: position=0 title=2
-PASS: official counter incremented 1 -> 2
-disk settings: count=2, stable engine ID
-PASS: real plugin survives engine restart with persisted settings
-```
+- Plugin registration; `deviceDidConnect` / `deviceDidDisconnect` / `deviceDidChange`;
+  `willAppear` / `willDisappear`; `keyDown` / `keyUp`; `dialRotate` / `dialDown` /
+  `dialUp` / `touchTap`.
+- `setImage` (bundle file or data URL), `setTitle`, `setState`, `setFeedback`,
+  `setFeedbackLayout`, `setTriggerDescription`; manifest default images, titles and
+  per-state overrides. Software-only targets are ignored.
+- `showOk` / `showAlert`.
+- `setSettings` / `getSettings` / `didReceiveSettings`, `setGlobalSettings` /
+  `getGlobalSettings` / `didReceiveGlobalSettings`, with SDK request IDs. Plugin-wide
+  settings are saved after every write (temporary file and rename); per-button
+  settings belong to the phone and are kept in memory only.
+- `propertyInspectorDidAppear` / `Disappear`, `sendToPlugin`, `sendToPropertyInspector`.
+- `logMessage` to stderr; `openUrl` opens http(s) links in the default browser.
+- Node.js plugins (the engine's Node, not a per-manifest version) and native executables
+  chosen by the manifest's `CodePath` for this OS and architecture.
 
-Bonjour was also verified with `dns-sd -B _duodeck._tcp local.` and
-`dns-sd -L '<instance name>' _duodeck._tcp local.` on macOS.
+Not implemented:
 
-## Supported and missing SDK surface
+- HTML plugin runtimes, DRM, resource management, monitored application
+  launch/termination, deep links, `systemDidWakeUp`, `titleParametersDidChange`,
+  `switchToProfile`, Neo infobar support.
+- Keys only up to 256 slots (at most 32 rows or columns), plus dial and strip slots.
+- Automatic restart of a crashed plugin; logs report unsupported commands.
+- Windows and Linux builds (the engine compiles and its tests run on Linux, but computer
+  actions, input and the menu-bar app are macOS only).
 
-Implemented:
-
-- `registerPlugin`; `deviceDidConnect` / `deviceDidDisconnect`;
-  `willAppear` / `willDisappear`; `keyDown` / `keyUp`.
-- `setImage` (bundle file or data URL), `setTitle`, `setState`; manifest default
-  images/titles and per-state overrides. Software-only targets are ignored.
-- `showOk` / `showAlert` → phone `alert`.
-- `setSettings` / `getSettings` → `didReceiveSettings`;
-  `setGlobalSettings` / `getGlobalSettings` → `didReceiveGlobalSettings`,
-  including optional SDK request IDs. Settings save after every write via
-  temporary file and rename; instance identity uses device, slot and action,
-  independent of transient SDK contexts.
-- `logMessage` → stderr; Mac `openUrl` → default browser (HTTP/HTTPS only).
-- All milestone 1 DuoDeck messages; request errors retain the request ID.
-
-Limits and missing events/commands:
-
-- Keys only (1–256 slots, at most 32 rows/columns); nonzero dials or a strip are
-  rejected. No `dialDown`, `dialUp`, `dialRotate`, `touchTap`, feedback layouts,
-  feedback updates, trigger descriptions, or Neo infobar support.
-- No property inspector hosting/relay (`propertyInspectorDidAppear/Disappear`,
-  `sendToPlugin`, `sendToPropertyInspector`), resource management, monitored
-  application launch/termination, deep links, `systemDidWakeUp`,
-  `titleParametersDidChange`, `deviceDidChange`, or `switchToProfile`.
-  Re-registering geometry emits disappear/disconnect then connect/appear.
-- M1 uses one static profile/page; M2 receives phone-owned slots. No engine
-  profile editor, menu-bar/settings UI, pairing, TLS,
-  native plugins, DRM, plugin installation API, or bundled Node runtime. No
-  automatic restart of a crashed plugin. Logs report unsupported commands.
-- Uses installed Node rather than selecting separate manifest-specific Node
-  versions. SDK host info identifies a compatible Stream Deck 7.1 environment;
-  it is not a claim of full SDK compatibility.
-- M1 instance settings and plugin globals persist; M2 settings stay in memory.
-  Transient images, titles and selected
-  states are rebuilt on registration and can be restored by plugin `willAppear`.
-- Settings and bundle images use synchronous disk I/O, and outgoing queues have
-  no backpressure yet. This is a small LAN proof of concept, not a hardened
-  multi-client runtime. macOS is verified; Windows/Android are not yet built.
-
-
-## M2 relay verification
-
-The phone supplies its visible buttons through `slots.show`; no engine profile
-file is required for M2. See the protocol for capability discovery, slot-keyed
-input/render/settings, macOS activity, and the six built-in computer actions.
-Legacy M1 clients retain their profile and persisted instance settings.
-
-```sh
-cargo build --manifest-path engine/Cargo.toml
-cargo test --manifest-path engine/Cargo.toml
-cargo clippy --manifest-path engine/Cargo.toml --all-targets -- -D warnings
-node engine/tools/test-counter-m2.mjs
-node engine/tools/test-counter.mjs
-```
-
-The M2 script copies the installed real counter bundle to a temporary plugin
-directory and uses an ephemeral loopback port. Override its source with
-`DUODECK_COUNTER_BUNDLE=/path/to/com.duodeck.counter.sdPlugin`. It enables the
-SDK's trace mode via Node's `--inspect-port=0` argument (without opening a
-debugger listener), and confirms the actual plugin received `willDisappear`.
-It checks count 5 → 6, `slot.settings`, `slot.render`, capabilities, activity,
-phone-supplied settings on reappearance, and no per-button disk state. It removes
-all temporary plugins/settings and stops the engine and plugin afterward.
-
-M2 limitations: keys only; installed bundles are discovered at startup. No
-native plugins, live plugin management, property inspectors, pairing/TLS, or
-phone-side changes. Built-in app/link/Shortcut actions and actual
-foreground-app handling of paste/hotkey/media still require interactive Mac
-smoke testing. Program exit status and missing Accessibility permission are
-reported to the phone; input injection cannot confirm app-level handling.
+The SDK host info identifies a Stream Deck 7.1-compatible environment. That is a
+compatibility target, not a claim of full SDK compatibility.

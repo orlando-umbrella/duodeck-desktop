@@ -44,15 +44,14 @@ type Shared = Arc<Mutex<Host>>;
 async fn main() -> Result<()> {
     let home = env::var_os("HOME").context("HOME is required")?;
     let mut base = PathBuf::from(home).join("Library/Application Support/DuoDeck");
-    let mut plugin_dir = base.join("Plugins");
-    let mut profile_path = base.join("profile.json");
-    let mut store_path = base.join("settings.json");
+    let mut plugin_dir: Option<PathBuf> = None;
+    let mut profile_arg: Option<PathBuf> = None;
+    let mut store_arg: Option<PathBuf> = None;
     let mut listen = "0.0.0.0:7878".to_owned();
     let mut mdns = true;
     let mut insecure_dev = false;
     let mut pair_host = None;
     let mut log_to_file = false;
-    let mut explicit_profile = false;
     let mut catalogue_source = env::var("DUODECK_CATALOGUE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -61,12 +60,15 @@ async fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--plugins" => plugin_dir = args.next().context("--plugins requires a path")?.into(),
-            "--profile" => {
-                profile_path = args.next().context("--profile requires a path")?.into();
-                explicit_profile = true;
+            "--plugins" => {
+                plugin_dir = Some(args.next().context("--plugins requires a path")?.into())
             }
-            "--settings" => store_path = args.next().context("--settings requires a path")?.into(),
+            "--profile" => {
+                profile_arg = Some(args.next().context("--profile requires a path")?.into());
+            }
+            "--settings" => {
+                store_arg = Some(args.next().context("--settings requires a path")?.into())
+            }
             "--catalogue" => {
                 catalogue_source = CatalogueSource::from_arg(
                     &args.next().context("--catalogue requires a path or URL")?,
@@ -90,6 +92,12 @@ async fn main() -> Result<()> {
             _ => bail!("unknown argument: {arg}"),
         }
     }
+    // Defaults derive from the data directory, so `--data-dir` moves everything
+    // unless a path was given explicitly.
+    let explicit_profile = profile_arg.is_some();
+    let plugin_dir = plugin_dir.unwrap_or_else(|| base.join("Plugins"));
+    let profile_path = profile_arg.unwrap_or_else(|| base.join("profile.json"));
+    let store_path = store_arg.unwrap_or_else(|| base.join("settings.json"));
     if log_to_file {
         redirect_output(&base.join("Logs/engine.log"))?;
     }

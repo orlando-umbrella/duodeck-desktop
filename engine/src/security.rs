@@ -202,7 +202,7 @@ impl Security {
         code
     }
     pub fn claim(&mut self, params: &Value) -> Result<Value> {
-        // No attempt limiter: codes are 256-bit and expire, so guessing is hopeless, while a global
+        // No attempt limiter: codes are 244-bit and expire, so guessing is hopeless, while a global
         // limiter let any LAN host lock the user out of pairing with five bad claims.
         let now = Instant::now();
         let supplied = params["code"].as_str().unwrap_or("");

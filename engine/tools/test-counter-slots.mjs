@@ -11,12 +11,12 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const engine = fileURLToPath(new URL('..', import.meta.url));
-const temp = await mkdtemp(join(tmpdir(), 'duodeck-m2-'));
+const temp = await mkdtemp(join(tmpdir(), 'duodeck-slots-'));
 const plugins = join(temp, 'Plugins');
 const settings = join(temp, 'settings.json');
 const bundleName = 'com.duodeck.counter.sdPlugin';
 const source = process.env.DUODECK_COUNTER_BUNDLE || join(homedir(), 'Library/Application Support/DuoDeck/Plugins', bundleName);
-const slotId = 'counter-m2-stable';
+const slotId = 'counter-slots-stable';
 let child, ws;
 let output = '';
 const deadline = AbortSignal.timeout(20000);
@@ -50,7 +50,7 @@ try {
       if (index >= 0) return messages.splice(index,1)[0];
       deadline.throwIfAborted();
       await new Promise((resolve,reject) => {
-        const abort = () => reject(new Error('M2 counter timed out'));
+        const abort = () => reject(new Error('slot-relay counter timed out'));
         wake = () => { deadline.removeEventListener('abort',abort); resolve(); };
         deadline.addEventListener('abort',abort,{once:true});
       });
@@ -64,8 +64,8 @@ try {
     assert.equal(response.ok,true,JSON.stringify(response));
     return response.result;
   };
-  const token = await pairDev(temp, request, 'm2-phone', 'M2 Phone');
-  await request('hello',{token,app:'m2-test',version:'0.1',deviceId:'m2-phone',deviceName:'M2 Phone'});
+  const token = await pairDev(temp, request, 'slots-phone', 'Slots Phone');
+  await request('hello',{token,app:'slots-test',version:'0.1',deviceId:'slots-phone',deviceName:'Slots Phone'});
   const info = await request('engine.info');
   assert(info.plugins.some(p => p.id === 'com.duodeck.counter' && p.actions.some(a => a.uuid === 'com.duodeck.counter.increment')));
   assert(info.plugins.some(p => p.id === 'com.duodeck.computer' && p.builtin));
@@ -102,13 +102,13 @@ try {
     deadline.throwIfAborted();
     await delay(50,undefined,{signal:deadline});
   }
-  console.log('slots.show [] -> real plugin trace confirms willDisappear for counter-m2-stable');
+  console.log('slots.show [] -> real plugin trace confirms willDisappear for counter-slots-stable');
   // Reappearance restores settings from the phone; the engine has no per-button disk state.
   await request('slots.show',{slots:[{...slot,settings:saved.data.settings}]});
   await waitFor(m => m.type === 'slot.render' && m.data.slotId === slotId && m.data.title === '6');
   assert.deepEqual(JSON.parse(await readFile(settings,'utf8')).instances,{});
   console.log('phone restores count=6 on reappearance; engine instances on disk remain empty');
-  console.log('PASS: real counter uses the M2 relay and settings round-trip');
+  console.log('PASS: real counter uses the slot relay and settings round-trip');
 } catch (error) {
   console.error(output);
   throw error;

@@ -1024,3 +1024,15 @@ fn extraction_is_capped_by_actual_bytes_and_entries() {
         extract_zip_limited(&archive, &tmp.path().join("many"), u64::MAX / 2, 2).unwrap_err();
     assert!(format!("{too_many}").contains("too many entries"));
 }
+
+#[test]
+fn revoking_plugin_tokens_forgets_only_that_plugin() {
+    let a = super::issue_plugin_token("com.test.a");
+    let b = super::issue_plugin_token("com.test.b");
+    super::revoke_plugin_tokens("com.test.a");
+    assert_eq!(super::resolve_plugin_token(&a), None);
+    assert_eq!(
+        super::resolve_plugin_token(&b).as_deref(),
+        Some("com.test.b")
+    );
+}
