@@ -10,6 +10,7 @@ mod install;
 mod knobs;
 mod model;
 mod security;
+mod tiles;
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
@@ -140,6 +141,11 @@ async fn main() -> Result<()> {
         inspectors: HashMap::new(),
     }));
     tokio::spawn(knobs::run(shared.clone()));
+    tokio::spawn(tiles::run(
+        shared.clone(),
+        Arc::new(tiles::MacSource::new()),
+        tiles::Timing::default(),
+    ));
     let plugin_app = Router::new()
         .route("/", get(plugin_upgrade))
         .with_state(shared.clone());

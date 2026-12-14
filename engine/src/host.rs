@@ -20,6 +20,9 @@ pub struct Slot {
     pub state: usize,
     pub defaults: Vec<Visual>,
     pub visuals: Vec<Visual>,
+    /// Live reading of a first-party tile (`slot.render` `value`); sent only when it changes.
+    pub value: Option<Value>,
+    pub value_at: Option<std::time::Instant>,
 }
 pub struct Deck {
     pub session: String,
@@ -178,6 +181,8 @@ impl Host {
                     state: 0,
                     defaults: visuals.clone(),
                     visuals,
+                    value: None,
+                    value_at: None,
                 },
             );
         }
@@ -451,14 +456,18 @@ impl Host {
 }
 
 impl Host {
-    fn render(deck: &Deck, position: usize) -> Value {
+    pub(crate) fn render(deck: &Deck, position: usize) -> Value {
         let slot = &deck.slots[&position];
         if slot.controller == "Encoder" {
             return slot.feedback.render(&slot.context);
         }
         if deck.relay {
             let visual = &slot.visuals[slot.state];
-            json!({"type":"slot.render","data":{"slotId":slot.context,"image":visual.image,"title":visual.title,"state":slot.state,"titleStyle":visual.style}})
+            let mut render = json!({"type":"slot.render","data":{"slotId":slot.context,"image":visual.image,"title":visual.title,"state":slot.state,"titleStyle":visual.style}});
+            if let Some(value) = &slot.value {
+                render["data"]["value"] = value.clone();
+            }
+            render
         } else {
             json!({"type":"key.render","data":slot.visuals[slot.state].render(position)})
         }
@@ -763,6 +772,8 @@ impl Host {
                 state: item.state,
                 defaults: visuals.clone(),
                 visuals,
+                value: None,
+                value_at: None,
             };
             if slots.insert(position, slot).is_some() {
                 bail!("duplicate position");
@@ -867,13 +878,21 @@ impl Host {
                     slot.visuals = old.visuals.clone();
                 }
                 slot.feedback = old.feedback.clone();
+                slot.value = old.value.clone();
+                slot.value_at = old.value_at;
             }
         }
+        let shows_tile = deck.slots.values().any(|s| {
+            s.plugin == crate::computer::PLUGIN_ID && crate::tiles::Kind::of(&s.action).is_some()
+        });
         for position in deck.slots.keys() {
             send(&deck.tx, Self::render(&deck, *position));
         }
         self.decks.insert(device.into(), deck);
         crate::knobs::WAKE.notify_one();
+        if shows_tile {
+            crate::tiles::WAKE.notify_one();
+        }
         self.prune_inspectors();
         if let Some(old) = previous {
             let deck = &self.decks[device];
