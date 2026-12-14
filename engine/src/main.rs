@@ -1,5 +1,6 @@
 mod apps;
 mod computer;
+mod cpace;
 mod desktop;
 mod dials;
 mod host;
@@ -101,11 +102,12 @@ async fn main() -> Result<()> {
     if log_to_file {
         redirect_output(&base.join("Logs/engine.log"))?;
     }
-    let security = security::Security::load(&base)?;
+    let mut security = security::Security::load(&base)?;
     apps::init(&base);
     input::warm();
     computer::accessibility(); // start the background sampler before any phone connects
     let (tls, fingerprint) = security::certificate(&base).await?;
+    security.set_fingerprint(&fingerprint)?;
     let plugins = Plugin::discover(&plugin_dir)?;
     let profile = if explicit_profile || profile_path.exists() {
         Profile::load(&profile_path, &plugins)?
@@ -345,7 +347,7 @@ async fn phone_socket(
                 if !authorized && text.len() > 64 * 1024 { break; }
                 let msg: Value = match serde_json::from_str(&text) { Ok(msg) => msg, Err(e) => { eprintln!("Invalid phone JSON: {e}"); continue; } };
                 let kind = msg["type"].as_str().unwrap_or("");
-                if !authorized && !matches!(kind, "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.cancel") {
+                if !authorized && !matches!(kind, "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.finish" | "pair.cancel") {
                     let _ = sink.send(Message::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":"authenticated hello required"}}).to_string().into())).await;
                     break;
                 }
@@ -426,7 +428,7 @@ async fn phone_message(
     let kind = msg["type"].as_str().unwrap_or("");
     if !matches!(
         kind,
-        "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.cancel"
+        "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.finish" | "pair.cancel"
     ) && (identity.is_none() || !host.security.active(session))
     {
         bail!("authenticated hello required");
@@ -440,7 +442,7 @@ async fn phone_message(
             let result = host.security.claim(&msg["params"])?;
             let _ = tx.send(json!({"id":id,"ok":true,"result":result}));
         }
-        "pair.request" | "pair.confirm" | "pair.cancel" => {
+        "pair.request" | "pair.confirm" | "pair.finish" | "pair.cancel" => {
             if identity.is_some() {
                 bail!("already authenticated");
             }
@@ -450,6 +452,7 @@ async fn phone_message(
             let result = match kind {
                 "pair.request" => host.security.request_pair(peer, &msg["params"])?,
                 "pair.confirm" => host.security.confirm_pair(peer, &msg["params"])?,
+                "pair.finish" => host.security.finish_pair(peer, &msg["params"])?,
                 _ => {
                     json!({"cancelled":host.security.cancel_pair(msg["params"]["requestId"].as_str().unwrap_or(""))})
                 }

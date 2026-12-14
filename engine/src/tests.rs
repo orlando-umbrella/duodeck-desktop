@@ -1268,3 +1268,152 @@ fn a_rejected_slots_show_keeps_the_deck_and_partial_mode_reports_the_bad_slots()
     );
     assert_eq!(rejected[1]["slotId"], "c");
 }
+
+/// Confirmation-code pairing over real sockets, through a relay that presents its own certificate. The
+/// phone binds the certificate it saw (the relay's), the engine its own: the tags never verify, nothing is
+/// issued, and the code never crosses the wire. The same phone talking to the engine directly pairs and
+/// its token opens a session.
+#[tokio::test]
+async fn code_pairing_through_a_relay_with_another_certificate_fails() {
+    use crate::cpace::{self, tests::Initiator};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message as ClientMessage};
+    type Socket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn call(ws: &mut Socket, id: u64, kind: &str, params: Value) -> Value {
+        let message = json!({"id":id,"type":kind,"params":params}).to_string();
+        ws.send(ClientMessage::Text(message.into())).await.unwrap();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    }
+    let own = [0xab; 32];
+    let relay_cert = [0x11; 32];
+    let (_dir, mut host) = fixture();
+    host.security.insecure_fixture = false;
+    host.security.set_fingerprint(&hex::encode(own)).unwrap();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // The relay forwards every frame both ways and keeps a copy.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = relay_listener.local_addr().unwrap();
+    let log = seen.clone();
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = relay_listener.accept().await.unwrap();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let phone = accept_async(stream).await.unwrap();
+                let upstream = connect_async(format!("ws://{engine}/v0")).await.unwrap().0;
+                let (mut phone_tx, mut phone_rx) = phone.split();
+                let (mut up_tx, mut up_rx) = upstream.split();
+                let up_log = log.clone();
+                let to_engine = async move {
+                    while let Some(Ok(m)) = phone_rx.next().await {
+                        up_log
+                            .lock()
+                            .unwrap()
+                            .push(m.to_text().unwrap_or("").to_owned());
+                        if up_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let to_phone = async move {
+                    while let Some(Ok(m)) = up_rx.next().await {
+                        log.lock()
+                            .unwrap()
+                            .push(m.to_text().unwrap_or("").to_owned());
+                        if phone_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::join!(to_engine, to_phone);
+            });
+        }
+    });
+    let code_shown_on_mac = |shared: Arc<Mutex<Host>>| async move {
+        let pending = shared.lock().await.security.pending_list();
+        pending[0]["code"].as_str().unwrap().to_owned()
+    };
+    // The phone pairs by code with whoever is at `address`, binding the certificate it `saw`.
+    let pair = |address: SocketAddr, saw: [u8; 32], shared: Arc<Mutex<Host>>| async move {
+        let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+        let asked = call(
+            &mut ws,
+            1,
+            "pair.request",
+            json!({"deviceName":"Duo","deviceId":"duo"}),
+        )
+        .await;
+        let request = asked["result"]["requestId"].as_str().unwrap().to_owned();
+        let code = code_shown_on_mac(shared).await; // the person reads it off the Mac
+        let a = Initiator::start(
+            code.as_bytes(),
+            &cpace::pairing_ci(&saw, "duo"),
+            request.as_bytes(),
+            cpace::sample_scalar(),
+        );
+        let reply = call(&mut ws, 2, "pair.confirm", json!({"requestId":request,"deviceId":"duo","deviceName":"Duo","cpace":{"ya":B64.encode(a.ya)}})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let yb = B64
+            .decode(reply["result"]["cpace"]["yb"].as_str().unwrap())
+            .unwrap();
+        let tag = B64
+            .decode(reply["result"]["cpace"]["tag"].as_str().unwrap())
+            .unwrap();
+        let Some(keys) = a.finish(&yb, &tag) else {
+            return (ws, code, None);
+        };
+        let done = call(&mut ws, 3, "pair.finish", json!({"requestId":request,"deviceId":"duo","cpace":{"tag":B64.encode(keys.tag(&a.ya))}})).await;
+        let sealed = B64
+            .decode(done["result"]["cpace"]["token"].as_str().unwrap())
+            .unwrap();
+        let token = String::from_utf8(keys.open(b"duo", &sealed).unwrap()).unwrap();
+        (ws, code, Some(token))
+    };
+    let (_ws, code, token) = pair(relay, relay_cert, shared.clone()).await;
+    assert!(token.is_none(), "the phone must refuse the engine's tag");
+    assert!(
+        shared.lock().await.security.list()["devices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let carried = seen.lock().unwrap().join("\n");
+    assert!(carried.contains("pair.confirm"));
+    assert!(
+        !carried.contains(&format!("\"{code}\"")),
+        "the code must never cross the wire"
+    );
+    assert!(!carried.contains("\"token\""));
+    // Directly, on the engine's own certificate, the same phone pairs and the token opens a session.
+    let (mut ws, _, token) = pair(engine, own, shared.clone()).await;
+    let token = token.expect("pairs on the real certificate");
+    let hello = call(
+        &mut ws,
+        4,
+        "hello",
+        json!({"app":"test","version":"1","deviceId":"duo","deviceName":"Duo","token":token}),
+    )
+    .await;
+    assert_eq!(hello["ok"], true, "{hello}");
+    relay_task.abort();
+    server.abort();
+}

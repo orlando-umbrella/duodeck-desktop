@@ -1,5 +1,7 @@
 //! Computer-local identity and pairing. Secrets never enter logs or device.list.
+use crate::cpace;
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,11 +18,11 @@ use tokio::sync::watch;
 pub const CODE_TTL: Duration = Duration::from_secs(120);
 /// A phone-initiated pairing request (6-digit code shown on the Mac) lives this long.
 pub const REQUEST_TTL: Duration = Duration::from_secs(120);
-/// Wrong codes allowed per request before it is destroyed.
+/// CPace exchanges (code guesses) allowed per request before it is destroyed.
 pub const REQUEST_ATTEMPTS: u8 = 5;
 /// `pair.request` calls allowed per source address per minute.
 const REQUESTS_PER_MINUTE: usize = 5;
-/// Wrong `pair.confirm` codes allowed per source address per minute (across requests).
+/// Code guesses (`pair.confirm` exchanges that did not end in a pairing) per source address per minute.
 const FAILURES_PER_MINUTE: usize = 10;
 /// Requests waiting on the Mac at once; the oldest is dropped, so a flood cannot bury a real one.
 const MAX_PENDING: usize = 4;
@@ -52,7 +54,15 @@ struct PendingPair {
     ip: IpAddr,
     code: String,
     expires: Instant,
+    /// CPace exchanges started (each one is a single guess at the code).
     attempts: u8,
+    /// The engine's half of the latest exchange, kept until the phone's confirmation tag arrives.
+    exchange: Option<Exchange>,
+}
+struct Exchange {
+    device_id: String,
+    device_name: String,
+    responded: cpace::Responded,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
@@ -66,6 +76,8 @@ struct Device {
 }
 pub struct Security {
     path: PathBuf,
+    /// SHA-256 of this engine's DER certificate: the CPace channel identifier for code pairing.
+    fingerprint: Option<[u8; 32]>,
     devices: Vec<Device>,
     code: Option<(String, Instant)>,
     pending: Vec<PendingPair>,
@@ -164,6 +176,7 @@ impl Security {
         };
         Ok(Self {
             path,
+            fingerprint: None,
             devices,
             code: None,
             pending: Vec::new(),
@@ -255,8 +268,8 @@ impl Security {
         Ok(json!({"token":token,"deviceId":id}))
     }
     /// A phone that found this Mac over Bonjour asks to pair. The Mac shows a 6-digit code (settings
-    /// window / control socket only); the person types it on the phone and the phone sends it back in
-    /// `pair.confirm`. The code never travels to the requester.
+    /// window / control socket only); the person types it on the phone, which proves it knows it with
+    /// CPace in `pair.confirm` / `pair.finish`. The code never travels over the network.
     pub fn request_pair(&mut self, ip: IpAddr, params: &Value) -> Result<Value> {
         let name: String = params["deviceName"]
             .as_str()
@@ -295,13 +308,29 @@ impl Security {
             code: six_digits(),
             expires: now + REQUEST_TTL,
             attempts: 0,
+            exchange: None,
         };
         let id = request.id.clone();
         self.pending.push(request);
         self.audit("pair.requested");
         Ok(json!({"requestId":id,"expiresIn":REQUEST_TTL.as_secs(),"digits":6}))
     }
-    /// The phone sends back the code the person read off the Mac.
+    /// The engine's certificate fingerprint (lowercase hex SHA-256 of the DER leaf), bound into every
+    /// confirmation-code exchange.
+    pub fn set_fingerprint(&mut self, hex_digest: &str) -> Result<()> {
+        let bytes = hex::decode(hex_digest).context("fingerprint is not hex")?;
+        self.fingerprint = Some(
+            bytes
+                .try_into()
+                .ok()
+                .context("fingerprint is not 32 bytes")?,
+        );
+        Ok(())
+    }
+    /// Step 1 of binding the code to the certificate: the phone's CPace share `ya`. The engine answers
+    /// with its share and its key-confirmation tag; nothing secret is released yet. The code itself never
+    /// travels: each call is exactly one guess, so it counts against the request's five attempts and
+    /// the address's wrong-code limit before anyone knows whether it was right.
     pub fn confirm_pair(&mut self, ip: IpAddr, params: &Value) -> Result<Value> {
         let now = Instant::now();
         if !within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, false) {
@@ -309,13 +338,114 @@ impl Security {
             return Err(coded("rate_limited", "too many wrong codes; wait a minute"));
         }
         self.prune_pending(now);
-        let supplied = params["code"].as_str().unwrap_or("");
-        let request_id = params["requestId"].as_str();
+        let Some(fingerprint) = self.fingerprint else {
+            bail!("code pairing is not available: no certificate");
+        };
+        let Some(ya) = params["cpace"]["ya"]
+            .as_str()
+            .and_then(|s| B64.decode(s).ok())
+        else {
+            return Err(coded(
+                "invalid_request",
+                "pair.confirm needs a cpace.ya share; update the DuoDeck app",
+            ));
+        };
+        let index = self.find_pending(ip, params, now)?;
+        if self.pending[index].attempts >= REQUEST_ATTEMPTS {
+            self.pending.remove(index);
+            return Err(coded(
+                "pairing_expired",
+                "too many wrong codes; ask to pair again",
+            ));
+        }
+        let device = params["deviceId"].as_str().unwrap_or("").to_owned();
+        within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+        let request = &mut self.pending[index];
+        request.attempts += 1;
+        let sid = request.id.clone().into_bytes();
+        let ci = cpace::pairing_ci(&fingerprint, &device);
+        let Some(responded) = cpace::respond(
+            request.code.as_bytes(),
+            &ci,
+            &sid,
+            &ya,
+            &cpace::sample_scalar(),
+        ) else {
+            request.exchange = None;
+            self.audit("pair.confirm.refused");
+            return Err(coded("invalid_request", "invalid cpace share"));
+        };
+        let reply =
+            json!({"cpace":{"yb":B64.encode(responded.yb),"tag":B64.encode(responded.tag_b)}});
+        let name = params["deviceName"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or(&request.device_name)
+            .to_owned();
+        request.exchange = Some(Exchange {
+            device_id: device,
+            device_name: name,
+            responded,
+        });
+        self.audit("pair.confirm.started");
+        Ok(reply)
+    }
+    /// Step 2: the phone's key-confirmation tag. It verifies only if the phone used the code shown on
+    /// this Mac and saw this engine's certificate; then, and only then, the long-lived token is issued,
+    /// sealed under a key from the exchange.
+    pub fn finish_pair(&mut self, ip: IpAddr, params: &Value) -> Result<Value> {
+        let now = Instant::now();
+        if !within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, false) {
+            self.audit("pair.confirm.rate_limited");
+            return Err(coded("rate_limited", "too many wrong codes; wait a minute"));
+        }
+        self.prune_pending(now);
+        let tag = params["cpace"]["tag"]
+            .as_str()
+            .and_then(|s| B64.decode(s).ok())
+            .unwrap_or_default();
+        let index = self.find_pending(ip, params, now)?;
         let device = params["deviceId"].as_str().unwrap_or("");
-        let Some(index) = self.pending.iter().position(|p| match request_id {
-            Some(id) => p.id == id,
-            None => p.ip == ip && p.device_id == device,
-        }) else {
+        // One tag per exchange: a wrong one burns it, and the attempt was already counted.
+        let verified = match self.pending[index].exchange.take() {
+            Some(e) if e.device_id == device && e.responded.keys.verify(&e.responded.ya, &tag) => e,
+            _ => {
+                within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+                self.audit("pair.confirm.refused");
+                if self.pending[index].attempts >= REQUEST_ATTEMPTS {
+                    self.pending.remove(index);
+                    return Err(coded(
+                        "pairing_expired",
+                        "too many wrong codes; ask to pair again",
+                    ));
+                }
+                return Err(coded("wrong_code", "wrong code"));
+            }
+        };
+        let result = self.register_device(&verified.device_id, &verified.device_name)?;
+        let token = result["token"].as_str().unwrap_or_default();
+        let sealed = verified
+            .responded
+            .keys
+            .seal(verified.device_id.as_bytes(), token.as_bytes());
+        self.pending.remove(index);
+        // The guess this exchange was counted as turned out right: give it back.
+        if let Some(log) = self.failures.get_mut(&ip) {
+            log.pop();
+        }
+        self.audit("pair.confirm.accepted");
+        Ok(json!({"deviceId":verified.device_id,"cpace":{"token":B64.encode(sealed)}}))
+    }
+    /// The pending request a `pair.confirm` / `pair.finish` refers to, checked against the device.
+    fn find_pending(&mut self, ip: IpAddr, params: &Value, now: Instant) -> Result<usize> {
+        let device = params["deviceId"].as_str().unwrap_or("");
+        if device.is_empty() || device.len() > 128 {
+            return Err(coded("invalid_request", "deviceId required (1..128 bytes)"));
+        }
+        let Some(index) = params["requestId"]
+            .as_str()
+            .and_then(|id| self.pending.iter().position(|p| p.id == id))
+        else {
             within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
             self.audit("pair.confirm.refused");
             return Err(coded(
@@ -323,36 +453,13 @@ impl Security {
                 "no pending pairing request; ask to pair again",
             ));
         };
-        if !self.pending[index].device_id.is_empty() && self.pending[index].device_id != device {
+        let request = &self.pending[index];
+        if !request.device_id.is_empty() && request.device_id != device {
             within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
             self.audit("pair.confirm.refused");
             bail!("this request belongs to another device");
         }
-        if supplied.len() != 6 || supplied != self.pending[index].code {
-            within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
-            self.pending[index].attempts += 1;
-            self.audit("pair.confirm.refused");
-            if self.pending[index].attempts >= REQUEST_ATTEMPTS {
-                self.pending.remove(index);
-                return Err(coded(
-                    "pairing_expired",
-                    "too many wrong codes; ask to pair again",
-                ));
-            }
-            return Err(coded("wrong_code", "wrong code"));
-        }
-        let id = (!device.is_empty() && device.len() <= 128)
-            .then_some(device)
-            .context("deviceId required (1..128 bytes)")?;
-        let name = params["deviceName"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .unwrap_or(&self.pending[index].device_name)
-            .to_owned();
-        let result = self.register_device(id, &name)?;
-        self.pending.remove(index);
-        self.audit("pair.confirm.accepted");
-        Ok(result)
+        Ok(index)
     }
     pub fn cancel_pair(&mut self, request_id: &str) -> bool {
         let before = self.pending.len();
@@ -453,6 +560,7 @@ pub async fn certificate(base: &Path) -> Result<(axum_server::tls_rustls::Rustls
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpace::tests::Initiator;
     #[test]
     fn claim_expiry_single_use_hash_restart_and_revoke() {
         let tmp = tempfile::tempdir().unwrap();
@@ -508,6 +616,13 @@ mod tests {
     fn lan(n: u8) -> IpAddr {
         IpAddr::from([192, 168, 1, n])
     }
+    const OWN: [u8; 32] = [0xab; 32];
+    /// A security store that knows its certificate, as the running engine does.
+    fn secured(dir: &Path) -> Security {
+        let mut s = Security::load(dir).unwrap();
+        s.set_fingerprint(&hex::encode(OWN)).unwrap();
+        s
+    }
     fn code_of(s: &mut Security, request: &str) -> String {
         s.pending_list()
             .as_array()
@@ -519,10 +634,57 @@ mod tests {
             .unwrap()
             .to_owned()
     }
+    fn ask(s: &mut Security, ip: IpAddr, device: &str) -> String {
+        s.request_pair(ip, &json!({"deviceName":"Phone","deviceId":device}))
+            .unwrap()["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    fn error_code(e: anyhow::Error) -> String {
+        e.downcast_ref::<CodedError>()
+            .map(|c| c.code.to_owned())
+            .unwrap_or_else(|| e.to_string())
+    }
+    /// The phone's side of code pairing: CPace with `code` over the certificate it `saw`. Ok(token), the
+    /// engine's error code, or "phone_rejected" when the engine's tag does not verify (wrong code or a
+    /// different certificate), in which case the phone sends nothing more.
+    fn phone_pairs(
+        s: &mut Security,
+        ip: IpAddr,
+        request: &str,
+        device: &str,
+        code: &str,
+        saw: &[u8; 32],
+    ) -> Result<String, String> {
+        let a = Initiator::start(
+            code.as_bytes(),
+            &cpace::pairing_ci(saw, device),
+            request.as_bytes(),
+            cpace::sample_scalar(),
+        );
+        let reply = s
+            .confirm_pair(ip, &json!({"requestId":request,"deviceId":device,"deviceName":"Alex’s iPhone","cpace":{"ya":B64.encode(a.ya)}}))
+            .map_err(error_code)?;
+        let yb = B64.decode(reply["cpace"]["yb"].as_str().unwrap()).unwrap();
+        let tag = B64.decode(reply["cpace"]["tag"].as_str().unwrap()).unwrap();
+        let Some(keys) = a.finish(&yb, &tag) else {
+            return Err("phone_rejected".into());
+        };
+        let done = s
+            .finish_pair(ip, &json!({"requestId":request,"deviceId":device,"cpace":{"tag":B64.encode(keys.tag(&a.ya))}}))
+            .map_err(error_code)?;
+        assert_eq!(done["deviceId"], device);
+        assert!(done.get("token").is_none(), "the token only travels sealed");
+        let sealed = B64
+            .decode(done["cpace"]["token"].as_str().unwrap())
+            .unwrap();
+        Ok(String::from_utf8(keys.open(device.as_bytes(), &sealed).unwrap()).unwrap())
+    }
     #[test]
     fn a_phone_request_is_confirmed_with_the_code_shown_on_the_mac() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = Security::load(tmp.path()).unwrap();
+        let mut s = secured(tmp.path());
         let asked = s
             .request_pair(
                 lan(5),
@@ -539,33 +701,27 @@ mod tests {
         let pending = s.pending_list();
         assert_eq!(pending[0]["deviceName"], "Alex’s iPhone");
         assert_eq!(pending[0]["address"], "192.168.1.5");
-        // Another device cannot use the code, even from the same address.
-        assert!(
-            s.confirm_pair(
-                lan(5),
-                &json!({"requestId":id,"code":code,"deviceId":"other"})
-            )
-            .is_err()
-        );
-        let result = s
+        // Another device cannot use the request, even from the same address.
+        assert!(phone_pairs(&mut s, lan(5), id, "other", &code, &OWN).is_err());
+        // The bare code is no longer accepted: only a CPace share binds it to the certificate.
+        let bare = s
             .confirm_pair(
                 lan(5),
-                &json!({"requestId":id,"code":code,"deviceId":"duo","deviceName":"Alex’s iPhone"}),
+                &json!({"requestId":id,"code":code,"deviceId":"duo"}),
             )
-            .unwrap();
-        let token = result["token"].as_str().unwrap();
-        s.authenticate("session", "duo", token).unwrap();
+            .unwrap_err();
+        assert_eq!(error_code(bare), "invalid_request");
+        let token = phone_pairs(&mut s, lan(5), id, "duo", &code, &OWN).unwrap();
+        s.authenticate("session", "duo", &token).unwrap();
+        assert_eq!(s.devices[0].name, "Alex’s iPhone");
         assert_eq!(s.pending_list().as_array().unwrap().len(), 0);
         // Single use.
-        assert!(
-            s.confirm_pair(
-                lan(5),
-                &json!({"requestId":id,"code":code,"deviceId":"duo"})
-            )
-            .is_err()
+        assert_eq!(
+            phone_pairs(&mut s, lan(5), id, "duo", &code, &OWN).unwrap_err(),
+            "pairing_expired"
         );
         // Only the hash of the token reaches disk.
-        assert!(!fs::read_to_string(&s.path).unwrap().contains(token));
+        assert!(!fs::read_to_string(&s.path).unwrap().contains(&token));
         // QR pairing keeps working next to it.
         let qr = s.pair();
         s.claim(&json!({"code":qr,"deviceId":"q","deviceName":"Q"}))
@@ -575,60 +731,124 @@ mod tests {
     #[test]
     fn requests_expire_and_wrong_codes_burn_the_request() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = Security::load(tmp.path()).unwrap();
-        let id = s
-            .request_pair(lan(1), &json!({"deviceName":"P","deviceId":"p"}))
-            .unwrap()["requestId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let mut s = secured(tmp.path());
+        let id = ask(&mut s, lan(1), "p");
         let code = code_of(&mut s, &id);
         let wrong = if code == "000000" { "111111" } else { "000000" };
-        for n in 1..REQUEST_ATTEMPTS {
-            let e = s
-                .confirm_pair(lan(1), &json!({"requestId":id,"code":wrong,"deviceId":"p"}))
-                .unwrap_err();
+        // A wrong code fails on the phone (the engine's tag does not verify) and still uses an attempt.
+        for n in 1..=REQUEST_ATTEMPTS {
             assert_eq!(
-                e.downcast_ref::<CodedError>().unwrap().code,
-                "wrong_code",
+                phone_pairs(&mut s, lan(1), &id, "p", wrong, &OWN).unwrap_err(),
+                "phone_rejected",
                 "attempt {n}"
             );
         }
-        // The last wrong attempt destroys the request: even the right code no longer works.
-        let e = s
-            .confirm_pair(lan(1), &json!({"requestId":id,"code":wrong,"deviceId":"p"}))
-            .unwrap_err();
+        // Five exchanges are spent: even the right code no longer works.
         assert_eq!(
-            e.downcast_ref::<CodedError>().unwrap().code,
+            phone_pairs(&mut s, lan(1), &id, "p", &code, &OWN).unwrap_err(),
             "pairing_expired"
         );
-        assert!(
-            s.confirm_pair(lan(1), &json!({"requestId":id,"code":code,"deviceId":"p"}))
-                .is_err()
-        );
         assert!(s.devices.is_empty());
-        // Expiry.
-        let id = s
-            .request_pair(lan(2), &json!({"deviceName":"P","deviceId":"p"}))
-            .unwrap()["requestId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let code = code_of(&mut s, &id);
-        s.pending[0].expires = Instant::now() - Duration::from_secs(1);
-        let e = s
-            .confirm_pair(lan(2), &json!({"requestId":id,"code":code,"deviceId":"p"}))
-            .unwrap_err();
+        // A tag without an exchange, or a forged one, is refused and issues nothing.
+        let id = ask(&mut s, lan(2), "p");
+        let forged = json!({"requestId":id,"deviceId":"p","cpace":{"tag":B64.encode([7u8; 64])}});
         assert_eq!(
-            e.downcast_ref::<CodedError>().unwrap().code,
+            error_code(s.finish_pair(lan(2), &forged).unwrap_err()),
+            "wrong_code"
+        );
+        // An invalid share (the neutral element) aborts the exchange.
+        let neutral = json!({"requestId":id,"deviceId":"p","cpace":{"ya":B64.encode([0u8; 32])}});
+        assert_eq!(
+            error_code(s.confirm_pair(lan(2), &neutral).unwrap_err()),
+            "invalid_request"
+        );
+        // Expiry.
+        let id = ask(&mut s, lan(3), "p");
+        let code = code_of(&mut s, &id);
+        s.pending
+            .iter_mut()
+            .for_each(|p| p.expires = Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            phone_pairs(&mut s, lan(3), &id, "p", &code, &OWN).unwrap_err(),
             "pairing_expired"
         );
         assert_eq!(s.pending_list().as_array().unwrap().len(), 0);
+        assert!(s.devices.is_empty());
+    }
+    /// A machine in the middle terminates TLS with its own certificate and relays the exchange to the
+    /// real engine. The phone binds the certificate it saw, the engine its own, so the tags never verify,
+    /// nothing is issued, and the relay learns nothing it can test codes against offline: every value it
+    /// carried (Ya, Yb, the engine's tag) depends on a secret scalar it never sees.
+    #[test]
+    fn a_relay_with_another_certificate_gets_no_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = secured(tmp.path());
+        let relay_cert = [0x11; 32];
+        let id = ask(&mut engine, lan(7), "duo");
+        let code = code_of(&mut engine, &id);
+        // Passive relay: the person types the right code, but the phone saw the relay's certificate.
+        assert_eq!(
+            phone_pairs(&mut engine, lan(7), &id, "duo", &code, &relay_cert).unwrap_err(),
+            "phone_rejected"
+        );
+        // The relay now holds the phone's share and the engine's reply. Replaying the phone's share
+        // and inventing a tag for it gets nothing; the exchange is burned after one tag.
+        let phone = Initiator::start(
+            code.as_bytes(),
+            &cpace::pairing_ci(&relay_cert, "duo"),
+            id.as_bytes(),
+            cpace::sample_scalar(),
+        );
+        let reply = engine
+            .confirm_pair(
+                lan(7),
+                &json!({"requestId":id,"deviceId":"duo","cpace":{"ya":B64.encode(phone.ya)}}),
+            )
+            .unwrap();
+        let yb = B64.decode(reply["cpace"]["yb"].as_str().unwrap()).unwrap();
+        let tag_b = B64.decode(reply["cpace"]["tag"].as_str().unwrap()).unwrap();
+        assert!(
+            phone.finish(&yb, &tag_b).is_none(),
+            "the phone refuses the engine's tag"
+        );
+        // Even with the code in hand, keys computed over the relay's certificate do not verify.
+        for forged in [vec![0u8; 64], tag_b.clone()] {
+            let e = engine
+                .finish_pair(
+                    lan(7),
+                    &json!({"requestId":id,"deviceId":"duo","cpace":{"tag":B64.encode(&forged)}}),
+                )
+                .unwrap_err();
+            assert_eq!(error_code(e), "wrong_code");
+        }
+        assert!(engine.devices.is_empty());
+        // Active relay: it runs CPace itself with the engine's certificate, but without the code each
+        // run is one online guess, and five burn the request.
+        let id = ask(&mut engine, lan(8), "duo");
+        let code = code_of(&mut engine, &id);
+        let mut outcomes = Vec::new();
+        for guess in 0..REQUEST_ATTEMPTS + 1 {
+            let guess = format!(
+                "{:06}",
+                (guess as u32 + 1 + code.parse::<u32>().unwrap()) % 1_000_000
+            );
+            outcomes.push(phone_pairs(&mut engine, lan(8), &id, "duo", &guess, &OWN).unwrap_err());
+        }
+        assert_eq!(
+            outcomes.iter().filter(|o| *o == "phone_rejected").count(),
+            5
+        );
+        assert_eq!(outcomes.last().unwrap(), "pairing_expired");
+        assert!(engine.devices.is_empty());
+        // The real phone, on the engine's own certificate, pairs on a fresh request.
+        let id = ask(&mut engine, lan(9), "duo");
+        let code = code_of(&mut engine, &id);
+        assert!(phone_pairs(&mut engine, lan(9), &id, "duo", &code, &OWN).is_ok());
     }
     #[test]
     fn requests_and_wrong_codes_are_rate_limited_per_address() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = Security::load(tmp.path()).unwrap();
+        let mut s = secured(tmp.path());
         for _ in 0..REQUESTS_PER_MINUTE {
             s.request_pair(lan(9), &json!({"deviceName":"P"})).unwrap();
         }
@@ -640,24 +860,14 @@ mod tests {
         s.request_pair(lan(10), &json!({"deviceName":"Mine"}))
             .unwrap();
         // Guessing across many requests from one address is capped too.
-        let mut s = Security::load(tmp.path()).unwrap();
+        let mut s = secured(tmp.path());
         let mut refused = 0;
         let attacker = lan(99);
         for _ in 0..3 {
-            let id = s
-                .request_pair(attacker, &json!({"deviceName":"P","deviceId":"p"}))
-                .unwrap()["requestId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let id = ask(&mut s, attacker, "p");
             for _ in 0..REQUEST_ATTEMPTS {
-                match s.confirm_pair(
-                    attacker,
-                    &json!({"requestId":id,"code":"abcdef","deviceId":"p"}),
-                ) {
-                    Err(e) if e.downcast_ref::<CodedError>().unwrap().code == "rate_limited" => {
-                        refused += 1
-                    }
+                match phone_pairs(&mut s, attacker, &id, "p", "abcdef", &OWN) {
+                    Err(e) if e == "rate_limited" => refused += 1,
                     Err(_) => {}
                     Ok(_) => panic!("must not pair"),
                 }

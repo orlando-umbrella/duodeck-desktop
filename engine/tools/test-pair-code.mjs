@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // e2e: pairing by confirmation code (a phone that found the Mac over Bonjour has no QR).
-//   cargo build && node tools/test-pair-code.mjs
+//   cargo build && DUODECK_TEST_MODULES=/tmp/duodeck-test node tools/test-pair-code.mjs   (needs @noble/curves there)
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {checkVector, confirmByCode} from './cpace.mjs';
 import {startEngine} from './e2e-lib.mjs';
 
 const engine = await startEngine();
@@ -24,32 +26,40 @@ try {
   assert.ok(pending.expiresIn > 100 && pending.expiresIn <= 120);
   console.log(`settings window sees "${pending.deviceName}" with a 6-digit code, expires in ${pending.expiresIn}s: PASS`);
 
-  // 3. A wrong code is refused and the request stays; the right code pairs.
+  // 3. The phone binds the code to the certificate with CPace. A wrong code fails on the phone (the engine's
+  //    tag does not verify) and keeps the request; the right code pairs; the bare code is refused.
+  const fingerprint = new URL((await engine.admin({type: 'pair'})).uri).searchParams.get('fp');
+  checkVector(JSON.parse(await readFile(new URL('../../docs/cpace-test-vectors.json', import.meta.url), 'utf8')).pairing);
   const wrong = pending.code === '000000' ? '111111' : '000000';
-  assert.equal((await phone.raw('pair.confirm', {requestId: asked.requestId, code: wrong, deviceId: 'duo-e2e'})).error.code, 'wrong_code');
+  const by = (code, extra = {}) => ({requestId: asked.requestId, deviceId: 'duo-e2e', deviceName: 'Alex’s iPhone Duo', code, fingerprint, ...extra});
+  assert.deepEqual(await confirmByCode(phone, by(wrong)), {rejected: true});
   assert.equal((await engine.admin({type: 'status'})).pending.length, 1);
-  assert.equal((await phone.raw('pair.confirm', {requestId: asked.requestId, code: pending.code, deviceId: 'other-device'})).ok, false);
-  const {token, deviceId} = await phone.request('pair.confirm', {requestId: asked.requestId, code: pending.code, deviceId: 'duo-e2e', deviceName: 'Alex’s iPhone Duo'});
+  assert.equal((await phone.raw('pair.confirm', {requestId: asked.requestId, code: pending.code, deviceId: 'duo-e2e'})).error.code, 'invalid_request');
+  assert.equal((await confirmByCode(phone, by(pending.code, {deviceId: 'other-device'}))).error, 'invalid_request');
+  // A machine in the middle shows its own certificate: with the right code the tags still do not verify.
+  assert.deepEqual(await confirmByCode(phone, by(pending.code, {fingerprint: 'ee'.repeat(32)})), {rejected: true});
+  const {token, deviceId} = await confirmByCode(phone, by(pending.code));
   assert.ok(token.length >= 32);
   await phone.request('hello', {app: 'e2e', version: '1', deviceId, deviceName: 'Alex’s iPhone Duo', token});
   assert.equal((await phone.request('device.list')).devices.some(d => d.deviceId === 'duo-e2e'), true);
   assert.equal((await engine.admin({type: 'status'})).pending.length, 0);
-  console.log('wrong code refused, right code returns the long-lived token, hello works: PASS');
+  console.log('wrong code and another certificate rejected, bare code refused, right code returns the sealed token, hello works: PASS');
 
   // 4. The code is single use.
   const replay = await engine.connect();
-  assert.equal((await replay.raw('pair.confirm', {requestId: asked.requestId, code: pending.code, deviceId: 'duo-e2e'})).error.code, 'pairing_expired');
+  assert.equal((await confirmByCode(replay, by(pending.code))).error, 'pairing_expired');
   console.log('replaying a used code refused: PASS');
 
-  // 5. Five wrong codes destroy the request, even if the sixth would have been right.
+  // 5. Five exchanges spend the request, even if the sixth would have had the right code.
   const guesser = await engine.connect();
   const second = await guesser.request('pair.request', {deviceName: 'Guesser', deviceId: 'guess'});
   const real = (await engine.admin({type: 'status'})).pending[0].code;
   const bad = real === '123456' ? '654321' : '123456';
-  const codes = [];
-  for (let i = 0; i < 5; i++) codes.push((await guesser.raw('pair.confirm', {requestId: second.requestId, code: bad, deviceId: 'guess'})).error.code);
-  assert.deepEqual(codes, ['wrong_code', 'wrong_code', 'wrong_code', 'wrong_code', 'pairing_expired']);
-  assert.equal((await guesser.raw('pair.confirm', {requestId: second.requestId, code: real, deviceId: 'guess'})).ok, false);
+  const guess = code => confirmByCode(guesser, {requestId: second.requestId, deviceId: 'guess', deviceName: 'Guesser', code, fingerprint});
+  const outcomes = [];
+  for (let i = 0; i < 5; i++) outcomes.push(await guess(bad));
+  assert.deepEqual(outcomes, Array(5).fill({rejected: true}));
+  assert.equal((await guess(real)).error, 'pairing_expired');
   assert.equal((await engine.admin({type: 'status'})).pending.length, 0);
   console.log('5 wrong codes burn the request: PASS');
 
