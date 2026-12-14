@@ -7,6 +7,7 @@ mod host;
 mod input;
 mod inspector;
 mod install;
+mod knobs;
 mod model;
 mod security;
 use anyhow::{Context, Result, bail};
@@ -138,6 +139,7 @@ async fn main() -> Result<()> {
         connections: HashMap::new(),
         inspectors: HashMap::new(),
     }));
+    tokio::spawn(knobs::run(shared.clone()));
     let plugin_app = Router::new()
         .route("/", get(plugin_upgrade))
         .with_state(shared.clone());
