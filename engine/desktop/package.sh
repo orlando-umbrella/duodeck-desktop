@@ -45,7 +45,8 @@ fetch() { # url file sha
   echo "$3  $2" | shasum -a 256 -c - >/dev/null || { echo "checksum mismatch: $2" >&2; rm -f "$2"; exit 1; }
 }
 fetch "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz" "$CACHE/sparkle/Sparkle-$SPARKLE_VERSION.tar.xz" $SPARKLE_SHA256
-[ -d "$CACHE/sparkle/x/Sparkle.framework" ] || { mkdir -p "$CACHE/sparkle/x"; tar -xf "$CACHE/sparkle/Sparkle-$SPARKLE_VERSION.tar.xz" -C "$CACHE/sparkle/x"; }
+# Check the module map, not just the folder: a CI cache restore can bring back the framework without its symlinks.
+[ -f "$CACHE/sparkle/x/Sparkle.framework/Modules/module.modulemap" ] || { rm -rf "$CACHE/sparkle/x"; mkdir -p "$CACHE/sparkle/x"; tar -xf "$CACHE/sparkle/Sparkle-$SPARKLE_VERSION.tar.xz" -C "$CACHE/sparkle/x"; }
 SPARKLE=$CACHE/sparkle/x
 node_for() { # arch -> path of node binary
   local arch=$1 sha; [ "$arch" = arm64 ] && sha=$NODE_SHA256_ARM64 || sha=$NODE_SHA256_X64
