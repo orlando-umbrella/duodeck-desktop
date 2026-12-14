@@ -1,0 +1,639 @@
+mod apps;
+mod computer;
+mod desktop;
+mod dials;
+mod host;
+mod input;
+mod inspector;
+mod install;
+mod model;
+mod security;
+use anyhow::{Context, Result, bail};
+use axum::{
+    Router,
+    extract::{
+        ConnectInfo, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::HeaderMap,
+    response::IntoResponse,
+    routing::get,
+};
+use futures_util::{SinkExt, StreamExt};
+use host::Host;
+use install::{Installer, catalogue::CatalogueSource};
+use model::*;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, mpsc},
+};
+
+type Shared = Arc<Mutex<Host>>;
+#[tokio::main]
+async fn main() -> Result<()> {
+    let home = env::var_os("HOME").context("HOME is required")?;
+    let mut base = PathBuf::from(home).join("Library/Application Support/DuoDeck");
+    let mut plugin_dir = base.join("Plugins");
+    let mut profile_path = base.join("profile.json");
+    let mut store_path = base.join("settings.json");
+    let mut listen = "0.0.0.0:7878".to_owned();
+    let mut mdns = true;
+    let mut insecure_dev = false;
+    let mut pair_host = None;
+    let mut log_to_file = false;
+    let mut explicit_profile = false;
+    let mut catalogue_source = env::var("DUODECK_CATALOGUE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| CatalogueSource::from_arg(&s))
+        .unwrap_or(CatalogueSource::Embedded);
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--plugins" => plugin_dir = args.next().context("--plugins requires a path")?.into(),
+            "--profile" => {
+                profile_path = args.next().context("--profile requires a path")?.into();
+                explicit_profile = true;
+            }
+            "--settings" => store_path = args.next().context("--settings requires a path")?.into(),
+            "--catalogue" => {
+                catalogue_source = CatalogueSource::from_arg(
+                    &args.next().context("--catalogue requires a path or URL")?,
+                );
+            }
+            "--listen" => listen = args.next().context("--listen requires an address")?,
+            "--no-mdns" => mdns = false,
+            // Launch agents cannot expand `~`, so the engine redirects its own output.
+            "--log" => log_to_file = true,
+            "--insecure-dev" => insecure_dev = true,
+            "--data-dir" => base = args.next().context("--data-dir requires a path")?.into(),
+            "--pair-host" => {
+                pair_host = Some(args.next().context("--pair-host requires a LAN hostname")?)
+            }
+            "--help" | "-h" => {
+                println!(
+                    "duodeck-engine [--plugins DIR] [--profile FILE] [--settings FILE] [--catalogue PATH|URL] [--listen IP:PORT] [--no-mdns] [--log] [--insecure-dev] [--data-dir DIR] [--pair-host HOST]"
+                );
+                return Ok(());
+            }
+            _ => bail!("unknown argument: {arg}"),
+        }
+    }
+    if log_to_file {
+        redirect_output(&base.join("Logs/engine.log"))?;
+    }
+    let security = security::Security::load(&base)?;
+    apps::init(&base);
+    input::warm();
+    computer::accessibility(); // start the background sampler before any phone connects
+    let (tls, fingerprint) = security::certificate(&base).await?;
+    let plugins = Plugin::discover(&plugin_dir)?;
+    let profile = if explicit_profile || profile_path.exists() {
+        Profile::load(&profile_path, &plugins)?
+    } else {
+        Profile {
+            name: "Default".into(),
+            keys: Default::default(),
+        }
+    };
+    let store = Store::load(&store_path)?;
+    store.save(&store_path)?;
+    let computer_name =
+        env::var("DUODECK_COMPUTER_NAME").unwrap_or_else(|_| friendly_computer_name());
+    let engine_id = store.engine_id.clone();
+    let plugin_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let plugin_port = plugin_listener.local_addr()?.port();
+    let phone_listener = TcpListener::bind(&listen).await?;
+    let phone_address = phone_listener.local_addr()?;
+    let phone_port = phone_address.port();
+    let shared = Arc::new(Mutex::new(Host {
+        security,
+        plugins: plugins.clone(),
+        profile,
+        store,
+        store_path,
+        computer_name: computer_name.clone(),
+        decks: HashMap::new(),
+        connections: HashMap::new(),
+        inspectors: HashMap::new(),
+    }));
+    let plugin_app = Router::new()
+        .route("/", get(plugin_upgrade))
+        .with_state(shared.clone());
+    let plugin_server = tokio::spawn(async move { axum::serve(plugin_listener, plugin_app).await });
+    let installer = Arc::new(Installer::new(plugin_dir, plugin_port, catalogue_source));
+    installer.launch_all(&plugins).await?;
+    let advertisement = if mdns {
+        let daemon = mdns_sd::ServiceDaemon::new()?;
+        let properties = [
+            ("v", "0"),
+            ("name", computer_name.as_str()),
+            ("id", engine_id.as_str()),
+        ];
+        let hostname = format!("duodeck-{}.local.", engine_id);
+        let service = mdns_sd::ServiceInfo::new(
+            "_duodeck._tcp.local.",
+            &format!("DuoDeck {}", &engine_id[..8]),
+            &hostname,
+            "",
+            phone_port,
+            &properties[..],
+        )?
+        .enable_addr_auto();
+        daemon.register(service)?;
+        Some(daemon)
+    } else {
+        None
+    };
+    eprintln!(
+        "DuoDeck {engine_id}: {}://{phone_address}/v0; plugin host 127.0.0.1:{plugin_port}; {} plugin(s)",
+        if insecure_dev { "ws" } else { "wss" },
+        plugins.len()
+    );
+    let scheme = if insecure_dev { "http" } else { "https" };
+    let control_path = base.join("control.json");
+    let control = desktop::serve(
+        shared.clone(),
+        &control_path,
+        pair_host,
+        phone_port,
+        fingerprint,
+    )
+    .await?;
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade_with_installer))
+        .with_state((shared.clone(), installer.clone(), scheme.to_owned()))
+        .merge(
+            Router::new()
+                .route("/inspector/{token}/{*path}", get(inspector::asset))
+                .route("/inspector-socket/{token}", get(inspector::upgrade))
+                .with_state(shared),
+        );
+    // Drop the listener on Ctrl-C even if phones keep their sockets open.
+    let result = tokio::select! {
+        result = async {
+            if insecure_dev { axum::serve(phone_listener, app.into_make_service_with_connect_info::<SocketAddr>()).await }
+            else { axum_server::from_tcp_rustls(phone_listener.into_std()?, tls)?.serve(app.into_make_service_with_connect_info::<SocketAddr>()).await }
+        } => result,
+        _ = shutdown_signal() => Ok(()),
+    };
+    // Explicitly reap child processes; no plugins survive a normal engine shutdown.
+    installer.stop_all().await;
+    if let Some(daemon) = advertisement {
+        let _ = daemon.shutdown();
+    }
+    plugin_server.abort();
+    control.abort();
+    let _ = std::fs::remove_file(control_path);
+    result?;
+    Ok(())
+}
+#[cfg(test)]
+async fn phone_upgrade(State(shared): State<Shared>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.max_message_size(PHONE_MAX_MESSAGE)
+        .on_upgrade(move |socket| {
+            phone_socket(
+                shared,
+                None,
+                "http://127.0.0.1".into(),
+                PHONE_IDLE_TIMEOUT,
+                IpAddr::from([127, 0, 0, 1]),
+                socket,
+            )
+        })
+}
+#[cfg(test)]
+async fn phone_upgrade_short_idle(
+    State(shared): State<Shared>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| {
+        phone_socket(
+            shared,
+            None,
+            "http://127.0.0.1".into(),
+            std::time::Duration::from_millis(600),
+            IpAddr::from([127, 0, 0, 1]),
+            socket,
+        )
+    })
+}
+async fn phone_upgrade_with_installer(
+    State((shared, installer, scheme)): State<(Shared, Arc<Installer>, String)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let authority = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let origin = format!("{scheme}://{authority}");
+    ws.max_message_size(PHONE_MAX_MESSAGE)
+        .on_upgrade(move |socket| {
+            phone_socket(
+                shared,
+                Some(installer),
+                origin,
+                PHONE_IDLE_TIMEOUT,
+                peer.ip().to_canonical(),
+                socket,
+            )
+        })
+}
+async fn plugin_upgrade(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    // Real plugins are local processes and send no Origin; a browser page always does. Refusing it
+    // stops a web page from scanning 127.0.0.1 ports and registering as a plugin.
+    if headers.contains_key("origin") {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    ws.max_message_size(8 * 1024 * 1024)
+        .on_upgrade(move |socket| plugin_socket(shared, socket))
+        .into_response()
+}
+/// Plugins may store up to 8 MiB of settings and the phone echoes them in `slots.show`; 64 KiB bricked a
+/// connection as soon as a plugin saved an image. Everything but `hello`/`pair.claim` is authenticated.
+const PHONE_MAX_MESSAGE: usize = 4 * 1024 * 1024;
+const MAX_PLUGIN_REQUESTS_IN_FLIGHT: usize = 4;
+const PHONE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+async fn phone_socket(
+    shared: Shared,
+    installer: Option<Arc<Installer>>,
+    origin: String,
+    idle_timeout: std::time::Duration,
+    peer: IpAddr,
+    socket: WebSocket,
+) {
+    let (mut sink, mut source) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut identity: Option<(String, String)> = None;
+    let mut revoked = shared.lock().await.security.changed.subscribe();
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(15));
+    tokio::pin!(deadline);
+    // The phone pings every 15 s; a socket silent for 45 s is a dead one (no FIN after leaving Wi-Fi).
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
+    let mut monitor = tokio::time::interval(std::time::Duration::from_secs(1));
+    monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watching = false;
+    let mut last_info = Value::Null;
+    let mut last_input = None;
+    let mut last_input_error: Option<tokio::time::Instant> = None;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline, if identity.is_none() => break,
+            result = revoked.changed() => {
+                if result.is_err() || (identity.is_some() && !shared.lock().await.security.active(&session)) { let _ = sink.send(Message::Close(None)).await; break; }
+            },
+            _ = monitor.tick(), if watching => {
+                let info = shared.lock().await.engine_info();
+                if info != last_info {
+                    let _ = tx.send(json!({"type":"engine.changed","data":info}));
+                    last_info = info;
+                }
+                if let Some(at) = computer::last_input_at()
+                    && last_input.is_none_or(|previous: u64| at.abs_diff(previous) >= 250) {
+                    let _ = tx.send(json!({"type":"engine.activity","data":{"lastInputAt":at}}));
+                    last_input = Some(at);
+                }
+            },
+            _ = &mut idle => break,
+            item = rx.recv() => match item { Some(v) => { if v["type"] == host::CLOSE_SIGNAL { let _ = sink.send(Message::Close(None)).await; break; } else if sink.send(Message::Text(v.to_string().into())).await.is_err() { break; } }, None => break },
+            frame = source.next() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                let text = match frame { Some(Ok(Message::Text(text))) => text, Some(Ok(Message::Ping(p))) => { if sink.send(Message::Pong(p)).await.is_err() { break; } continue; }, Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => continue };
+                // Pointer/keyboard frames are the latency-critical path: no host lock, no `Value`.
+                // A revoked session wakes the biased `revoked` branch first, so this check is exact.
+                if identity.is_some() && input::looks_like_input(&text) && !revoked.has_changed().unwrap_or(true) {
+                    match input::parse_frame(&text) {
+                        Some(Ok(event)) => {
+                            if matches!(input::submit(event), input::Submitted::AccessibilityRequired)
+                                && last_input_error.is_none_or(|at: tokio::time::Instant| at.elapsed() > std::time::Duration::from_secs(3)) {
+                                last_input_error = Some(tokio::time::Instant::now());
+                                let _ = tx.send(json!({"type":"input.error","data":{"code":"accessibility_required","message":"Allow DuoDeck under System Settings > Privacy & Security > Accessibility to control the pointer and keyboard"}}));
+                            }
+                            continue;
+                        }
+                        Some(Err(e)) => { eprintln!("Phone input event: {e}"); continue; }
+                        None => {}
+                    }
+                }
+                let authorized = identity.is_some() && shared.lock().await.security.active(&session);
+                // The large cap is for authenticated settings echoes; pairing and hello are tiny.
+                if !authorized && text.len() > 64 * 1024 { break; }
+                let msg: Value = match serde_json::from_str(&text) { Ok(msg) => msg, Err(e) => { eprintln!("Invalid phone JSON: {e}"); continue; } };
+                let kind = msg["type"].as_str().unwrap_or("");
+                if !authorized && !matches!(kind, "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.cancel") {
+                    let _ = sink.send(Message::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":"authenticated hello required"}}).to_string().into())).await;
+                    break;
+                }
+                if identity.is_some() && !authorized { break; }
+                if let Some(inst) = &installer
+                    && Installer::is_request(kind)
+                {
+                    // Installs download for minutes: run them off this loop so progress frames,
+                    // pings and revocation keep flowing. A started install is never aborted
+                    // (a half-finished bundle swap is worse than a finished install the phone missed).
+                    if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_PLUGIN_REQUESTS_IN_FLIGHT {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        if let Some(id) = msg.get("id") { let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":"busy","message":"too many plugin requests in progress"}})); }
+                        continue;
+                    }
+                    let (inst, shared, tx, msg, identified, in_flight) = (inst.clone(), shared.clone(), tx.clone(), msg.clone(), identity.is_some(), in_flight.clone());
+                    tokio::spawn(async move {
+                        inst.handle_request(&shared, &tx, identified, &msg).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    continue;
+                }
+                if kind == "engine.apps" {
+                    // A first scan takes a second or two: keep it off this loop (pings, input, revocation).
+                    let Some(id) = msg.get("id").cloned() else { continue };
+                    let refresh = msg["params"]["refresh"].as_bool().unwrap_or(false);
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(match apps::list(refresh).await {
+                            Ok(result) => json!({"id":id,"ok":true,"result":result}),
+                            Err(e) => json!({"id":id,"ok":false,"error":{"code":"apps_unavailable","message":format!("{e:#}")}}),
+                        });
+                    });
+                    continue;
+                }
+                let result = if msg["type"] == "inspector.open" {
+                    let mut host = shared.lock().await;
+                    (|| -> Result<()> {
+                        let (device, _) = identity.as_ref().context("send hello first")?;
+                        let id = msg.get("id").context("inspector.open is a request")?;
+                        let slot = msg["params"]["slotId"].as_str().context("slotId required")?;
+                        let url = host.inspector_open(device, &session, slot, &origin)?;
+                        let _ = tx.send(json!({"id":id,"ok":true,"result":{"url":url}}));
+                        Ok(())
+                    })()
+                } else { phone_message(&shared,&tx,&session,&mut identity,peer,&msg).await };
+                if result.is_ok() && matches!(msg["type"].as_str(),Some("engine.info"|"slots.show")) {
+                    watching = true;
+                    last_info = shared.lock().await.engine_info();
+                }
+                if let Err(e) = result {
+                    if kind == "hello" && identity.is_none() {
+                        let _ = sink.send(Message::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":e.to_string()}}).to_string().into())).await;
+                        break;
+                    }
+                    let code = e.downcast_ref::<security::CodedError>().map_or("invalid_request", |c| c.code);
+                    if let Some(id) = msg.get("id") { let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}})); }
+                    else { eprintln!("Phone event: {e}"); }
+                }
+            }
+        }
+    }
+    let mut h = shared.lock().await;
+    h.security.disconnect(&session);
+    if let Some((device, _)) = identity {
+        h.remove_deck(&device, &session);
+    }
+}
+async fn phone_message(
+    shared: &Shared,
+    tx: &host::Sender,
+    session: &str,
+    identity: &mut Option<(String, String)>,
+    peer: IpAddr,
+    msg: &Value,
+) -> Result<()> {
+    let mut host = shared.lock().await;
+    let kind = msg["type"].as_str().unwrap_or("");
+    if !matches!(
+        kind,
+        "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.cancel"
+    ) && (identity.is_none() || !host.security.active(session))
+    {
+        bail!("authenticated hello required");
+    }
+    match kind {
+        "pair.claim" => {
+            if identity.is_some() {
+                bail!("already authenticated");
+            }
+            let id = msg.get("id").context("pair.claim is a request")?;
+            let result = host.security.claim(&msg["params"])?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":result}));
+        }
+        "pair.request" | "pair.confirm" | "pair.cancel" => {
+            if identity.is_some() {
+                bail!("already authenticated");
+            }
+            let id = msg
+                .get("id")
+                .with_context(|| format!("{kind} is a request"))?;
+            let result = match kind {
+                "pair.request" => host.security.request_pair(peer, &msg["params"])?,
+                "pair.confirm" => host.security.confirm_pair(peer, &msg["params"])?,
+                _ => {
+                    json!({"cancelled":host.security.cancel_pair(msg["params"]["requestId"].as_str().unwrap_or(""))})
+                }
+            };
+            let _ = tx.send(json!({"id":id,"ok":true,"result":result}));
+        }
+        "device.list" => {
+            let id = msg.get("id").context("device.list is a request")?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":host.security.list()}));
+        }
+        "device.revoke" => {
+            let id = msg.get("id").context("device.revoke is a request")?;
+            desktop::revoke(
+                &mut host,
+                msg["params"]["deviceId"]
+                    .as_str()
+                    .context("deviceId required")?,
+            )?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":{"removed":true}}));
+        }
+        "hello" => {
+            let id = msg.get("id").context("hello is a request")?;
+            if identity.is_some() {
+                bail!("hello already received");
+            }
+            let p = &msg["params"];
+            let device = p["deviceId"]
+                .as_str()
+                .filter(|d| !d.is_empty() && d.len() <= 128)
+                .context("deviceId is required (1..128 bytes)")?;
+            let name = p["deviceName"].as_str().context("deviceName is required")?;
+            if !p["app"].is_string() || !p["version"].is_string() {
+                bail!("app and version are required");
+            }
+            if name.is_empty() || name.len() > 128 {
+                bail!("invalid deviceName");
+            }
+            host.security
+                .authenticate(session, device, p["token"].as_str().unwrap_or(""))?;
+            *identity = Some((device.to_owned(), name.to_owned()));
+            let _ = tx.send(json!({"id":id,"ok":true,"result":{"engine":env!("CARGO_PKG_VERSION"),"engineId":host.store.engine_id,"computerName":host.computer_name}}));
+        }
+        "deck.register" => {
+            let (device, name) = identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("deck.register is a request")?;
+            if !msg["params"]["posture"].is_string() {
+                bail!("posture is required");
+            }
+            let geometry: Geometry = serde_json::from_value(msg["params"]["geometry"].clone())?;
+            host.register_deck(device, session, name, geometry, tx.clone(), id.clone())?;
+        }
+        "engine.info" => {
+            identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("engine.info is a request")?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":host.engine_info()}));
+        }
+        "slots.show" => {
+            let (device, name) = identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("slots.show is a request")?;
+            host.show_slots(
+                device,
+                session,
+                name,
+                tx.clone(),
+                &msg["params"],
+                id.clone(),
+            )?;
+        }
+        kind @ ("dial.rotate" | "dial.down" | "dial.up" | "strip.touch") => {
+            let (device, _) = identity.as_ref().context("send hello first")?;
+            host.dial_event(device, session, kind, &msg["data"])?;
+        }
+        kind @ ("slot.down" | "slot.up") => {
+            let (device, _) = identity.as_ref().context("send hello first")?;
+            let slot_id = msg["data"]["slotId"].as_str().context("slotId required")?;
+            host.slot_event(device, session, slot_id, kind == "slot.down")?;
+        }
+        kind @ ("key.down" | "key.up") => {
+            let (device, _) = identity.as_ref().context("send hello first")?;
+            let position = msg["data"]["position"]
+                .as_u64()
+                .context("position must be an unsigned integer")?
+                as usize;
+            host.key_event(device, session, position, kind == "key.down")?;
+        }
+        _ => bail!("unsupported request type"),
+    }
+    Ok(())
+}
+async fn plugin_socket(shared: Shared, socket: WebSocket) {
+    let (mut sink, mut source) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let mut plugin_id: Option<String> = None;
+    loop {
+        tokio::select! {
+            item = rx.recv() => match item { Some(v) => if sink.send(Message::Text(v.to_string().into())).await.is_err() { break; }, None => break },
+            frame = source.next() => {
+                let text = match frame { Some(Ok(Message::Text(text))) => text, Some(Ok(Message::Ping(p))) => { if sink.send(Message::Pong(p)).await.is_err() { break; } continue; }, Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => continue };
+                let msg: Value = match serde_json::from_str(&text) { Ok(msg) => msg, Err(e) => { eprintln!("Invalid plugin JSON: {e}"); continue; } };
+                let mut host = shared.lock().await;
+                if let Some(id) = &plugin_id {
+                    if let Err(e) = host.plugin_command(id,msg) { eprintln!("Plugin command: {e:#}"); }
+                } else {
+                    if msg["event"] != "registerPlugin" { break; }
+                    // `uuid` is the per-launch token handed to the process, not the public manifest id.
+                    let Some(id) = msg["uuid"].as_str().and_then(install::resolve_plugin_token) else { eprintln!("Plugin registration: unknown token"); break; };
+                    let id = id.as_str();
+                    if let Err(e) = host.plugin_registered(id,tx.clone()) { eprintln!("Plugin registration: {e}"); break; }
+                    eprintln!("Registered plugin {id}");
+                    plugin_id = Some(id.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(id) = plugin_id {
+        let mut host = shared.lock().await;
+        // A restarted plugin may already have registered a newer socket under this id.
+        if host
+            .connections
+            .get(&id)
+            .is_some_and(|current| current.same_channel(&tx))
+        {
+            host.connections.remove(&id);
+        }
+        eprintln!("Plugin disconnected: {id}");
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+/// The name the user gave the computer (System Settings > General > About), not its network hostname.
+fn friendly_computer_name() -> String {
+    fn run(program: &str, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()?;
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.status.success() && !name.is_empty()).then_some(name)
+    }
+    let friendly = if cfg!(target_os = "macos") {
+        run("/usr/sbin/scutil", &["--get", "ComputerName"])
+    } else {
+        None
+    };
+    friendly
+        .or_else(|| run("hostname", &[]))
+        .unwrap_or_else(|| "DuoDeck Mac".to_owned())
+}
+
+/// Ctrl-C or SIGTERM (what launchd sends when the login item stops).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Appends stdout and stderr to a private log file (used when launchd starts the engine).
+#[cfg(unix)]
+fn redirect_output(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    unsafe extern "C" {
+        fn dup2(old: i32, new: i32) -> i32;
+    }
+    std::fs::create_dir_all(path.parent().context("log path has no parent")?)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    for fd in [1, 2] {
+        if unsafe { dup2(file.as_raw_fd(), fd) } < 0 {
+            bail!("could not redirect output to {}", path.display());
+        }
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn redirect_output(_: &std::path::Path) -> Result<()> {
+    Ok(())
+}

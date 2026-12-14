@@ -1,0 +1,133 @@
+# Desktop distribution: one download, automatic updates
+
+The macOS part is built and demonstrated locally (ad-hoc signed); official releases are signed with a Developer ID and notarized. Windows is a plan only.
+
+## Recommendation
+
+| Question | Choice | Why |
+|---|---|---|
+| What the user installs | One `DuoDeck.app` (menu-bar app) in a `.dmg` from the project's GitHub releases | Drag to Applications. No installer, no admin prompt, no root. |
+| What is inside | App + Rust engine + Node 24 + Sparkle, all signed with the project's Developer ID | One signature chain, one notarization ticket, one version number. |
+| How the engine runs | A launchd **login-item agent** registered through `SMAppService` | Starts at login with no UI, restarts after a crash, keeps serving the phone when the app is closed. |
+| Updates | **Sparkle 2** (EdDSA-signed appcast, delta updates) | Industry standard for non-App-Store Mac apps. Covers the app, engine and Node in one atomic replace. |
+| Where releases live | This repository's GitHub Releases (`orlando-umbrella/duodeck-desktop`) behind a feed URL on a domain the project owns | Free CDN, large files fine, no server to run. An owned redirect keeps the project free to move later. |
+| Windows | MSIX through the Microsoft Store, with a signed-installer fallback | See [Windows](#windows-later). |
+
+## What ships
+
+```
+DuoDeck.app
+  Contents/
+    MacOS/DuoDeck                      menu-bar app: pairing QR, phones, Start at login, Accessibility, updates, uninstall
+    Helpers/duodeck-engine             the Rust engine (own signature, embedded Info.plist, id com.duodeck.engine)
+    Helpers/node                       Node 24.24.0 for JS plugins (own signature + JIT entitlements)
+    Library/LaunchAgents/com.duodeck.engine.plist   the launchd job SMAppService registers
+    Frameworks/Sparkle.framework       Sparkle 2.11.0 (XPC services removed: DuoDeck is not sandboxed)
+    Resources/AppIcon.icns             converted from `engine/desktop/package/AppIcon.png`
+```
+
+Size: `.dmg` 49 MB, `.zip` 44 MB (Node is about 100 MB unpacked; the engine is a few MB).
+
+Pinned downloads (SHA-256 checked by `package.sh`): Sparkle `2.11.0` and Node `24.24.0` (official tarballs from nodejs.org, arm64 and x64). Bump the version and hash in `engine/desktop/package.sh` to upgrade; a Node bump is a normal app update.
+
+### Why a launch agent, not "the app spawns the engine"
+
+The old arrangement tied the engine to the UI app: quit the app and the phone loses the deck. A launch agent fixes that and gives a clean update story:
+
+- `RunAtLoad` starts the engine at login; `KeepAlive {SuccessfulExit: false}` restarts it after a crash (10 s throttle) but leaves it stopped after a clean exit, which is what **Quit DuoDeck** does.
+- The engine now handles SIGTERM (what launchd sends) as well as Ctrl-C and reaps its plugins first.
+- The agent runs `Contents/Helpers/duodeck-engine --log` straight from the app bundle (`BundleProgram`), so there is no separate install step and the Login Items list shows "DuoDeck". `--log` makes the engine append its own output to `~/Library/Application Support/DuoDeck/Logs/engine.log`, because a launchd plist cannot expand `~`.
+- The engine finds the bundled Node by itself (`Contents/Helpers/node`, next to the engine). `DUODECK_NODE` still overrides it, and `node` on `PATH` is the last fallback, so the dev workflow is unchanged.
+- **Start at login** in the settings window turns the agent (and the menu-bar app's own login item) on or off. First run turns it on. If it is off, or macOS wants approval, the app runs the engine as its own child process, as before (also the mode used by tests and `build.sh`).
+- After an update the helper on disk is new but launchd still holds the old process, so the app restarts the agent once per build (`kickstart -k`).
+
+## Updates: Sparkle 2
+
+How it works: the app embeds the project's EdDSA **public** key (`SUPublicEDKey`) and a feed URL (`SUFeedURL`). Once a day (and from the menu item **Check for Updates…**) Sparkle downloads `appcast.xml`, verifies each item's EdDSA signature against the key, downloads the zip (or a small delta from the installed version), replaces the app atomically and relaunches. macOS then runs the new engine because the app restarts the agent.
+
+| Alternative | Verdict |
+|---|---|
+| Sparkle vs a custom updater | Custom means writing signature verification, atomic replace, rollback, relaunch, deltas and an update UI, and keeping them secure. Sparkle is the maintained answer for this exact case. **Sparkle.** |
+| Mac App Store | Not allowed: it forbids a helper that runs downloaded plugins and posts input events outside the sandbox. |
+| Homebrew cask only | Fine as an extra channel later (`auto_updates true`), not as the main one: most users do not use brew. |
+| `.dmg` vs `.pkg` | A pkg runs as an installer, needs an admin prompt and installs scripts; nothing here needs that. The dmg is a drag install. Sparkle updates use the zip, so the dmg is only for the first install. **DMG.** |
+
+### Verified locally (2026-12-13, ad-hoc signed, throwaway key)
+
+`engine/desktop/update-demo.sh` builds 0.1.0 and 0.1.1, builds an appcast with `generate_appcast`, serves it from `127.0.0.1:8099`, installs 0.1.0 into `~/Applications`, and lets the app update itself:
+
+```
+appcast: DuoDeck-0.1.0.zip, DuoDeck-0.1.1.zip, DuoDeck2-1.delta, appcast.xml
+installed 0.1.0   engine pid before update: 63217
+installed version after update: 0.1.1   engine pid after update: 63455
+server log: GET /appcast.xml 200, GET /DuoDeck2-1.delta 200   (the delta, not the full zip)
+PASS
+```
+
+It then runs the app's own uninstall (below) and leaves nothing behind.
+
+## Release pipeline
+
+All scripts are in `engine/desktop/`. Nothing here publishes anything.
+
+```sh
+# 1. One-time: Sparkle signing key (stored in the login keychain; export a copy for CI/backup)
+engine/target/pkg-cache/sparkle/x/bin/generate_keys            # prints SUPublicEDKey
+engine/target/pkg-cache/sparkle/x/bin/generate_keys -x <sparkle-key-file>
+
+# 2. Build, sign, notarize, staple, make the dmg and the update zip
+engine/desktop/package.sh --version 1.0.0 --build 12 --sign developer-id --notarize \
+    --public-key <SUPublicEDKey> --feed-url https://updates.<project-domain>/appcast.xml
+#    -> engine/target/dist/{DuoDeck.app, DuoDeck-1.0.0.dmg, DuoDeck-1.0.0.zip}
+
+# 3. Appcast: put every released zip in one folder, then
+engine/desktop/appcast.sh <folder> https://github.com/orlando-umbrella/duodeck-desktop/releases/download/v1.0.0/ <sparkle-key-file>
+#    -> appcast.xml + .delta files next to the zips
+
+# 4. Publish (by hand or CI): upload dmg, zip, deltas and appcast.xml to a GitHub release.
+```
+
+- `--build` must increase on every release (Sparkle compares `CFBundleVersion`).
+- `package.sh --universal` builds arm64 + x86_64 (needs `rustup target add x86_64-apple-darwin`). Not exercised yet; the default is Apple silicon only.
+- Signing inside out: Sparkle's Autoupdate, Updater.app and framework, then `node` (with `engine/desktop/package/node.entitlements`: JIT, unsigned executable memory, and disable library validation so plugins can load their own native `.node` addons), then the engine, then the app, all with the hardened runtime. Ad-hoc builds skip the hardened runtime because library validation rejects ad-hoc frameworks.
+- Notarization uses `notarytool` with an App Store Connect API key. `package.sh` reads `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID` from the dotenv file named by `DUODECK_ASC_ENV`, inside a subshell, and never prints them. The app is submitted and stapled first, then the dmg is built from the stapled app, signed, submitted and stapled.
+- `build.sh` stays the quick dev build (debug engine, ad-hoc, child-process engine, `--screenshot` hook).
+
+### Hosting the updates
+
+Recommended: **GitHub Releases of this repository** (`orlando-umbrella/duodeck-desktop`). Free, global CDN, no size problem, and deltas are just more assets. Update checks fetch `https://github.com/orlando-umbrella/duodeck-desktop/releases/latest/download/appcast.xml`, which redirects to the newest release's `appcast.xml` (each release uploads the full appcast).
+
+`SUFeedURL` is baked into every shipped app, so point it at a URL **the project owns** (for example `https://updates.<project-domain>/appcast.xml`) that redirects to GitHub today. Then moving hosts later needs no app update. The build default is the GitHub URL directly until a domain is chosen.
+
+Alternative: self-hosted static files. It works the same, but then the project pays the bandwidth (about 50 MB per install, deltas are small) and its uptime is the update path.
+
+## First run
+
+1. Open `DuoDeck.app` from Applications. Notarized and stapled, so no Gatekeeper warning.
+2. The app registers the engine agent. macOS shows its "item added" notice; the item appears under System Settings → General → Login Items & Extensions as **DuoDeck**. If approval is required the app opens that pane and meanwhile runs the engine itself.
+3. The window shows the pairing QR. The phone scans it and confirms the code.
+4. **Accessibility** (needed for keyboard actions): the row shows **Allow…**. It asks the *engine* (the process that posts the key events) to request access, which makes macOS list "duodeck-engine" under Privacy & Security → Accessibility and shows its prompt; if access is still missing the pane opens. A launch agent has no window, so without this the user would have to add the binary by hand.
+5. **Local network**: the app and the engine both carry `NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_duodeck._tcp`), so macOS can ask once when the engine first advertises and accepts the phone.
+
+Steps 4 and 5 depend on macOS prompts; check them on a clean Mac with the notarized build.
+
+## Uninstall
+
+Menu bar → **Uninstall DuoDeck…** (or `DuoDeck --uninstall [--remove-data]`): stops the engine, unregisters the agent and the login item, resets the engine's Accessibility entry (`tccutil`), optionally deletes `~/Library/Application Support/DuoDeck` (pairing, installed plugins, logs), clears the app's preferences and moves the app to the Trash. Profiles live on the phone, so nothing there is lost. Dragging the app to the Trash by hand skips these steps, so the engine keeps running until restart and its login-item entry may linger (not tested); point people to the menu item.
+
+## Windows (later)
+
+- **Package:** MSIX with the engine and Node as full-trust desktop components (`runFullTrust`), the tray app as its UI, and a startup task (`desktop:StartupTask`) for start at login.
+- **Store:** free individual registration, and the **Store signs the package** (no certificate to buy). Updates come through the Store automatically.
+- **Policy risk to check before building:** Microsoft Store Policy 10.2.2 (v7.20) says a product "must not attempt to fundamentally change or extend its described functionality or introduce features or functionality that are in violation of Store Policies through any form of dynamic inclusion of code", with the example of downloading a remote script and executing it "in a manner that is not consistent with the described functionality". DuoDeck's described purpose is running Stream Deck plugins, so a plugin that does what the listing says is consistent; the risk is a reviewer reading "installs and runs third-party code" as dynamic code. Mitigations: say it plainly in the listing and certification notes, keep the curated [catalogue](../catalogue/), show what a plugin may do before install. Ask Microsoft through the Partner Center pre-submission channel before investing.
+- **Fallback if the Store says no:** a signed MSIX or MSI served from the project's site (code signing through Azure Trusted Signing, a few dollars a month; verify current price and eligibility) with `.appinstaller` auto-update for MSIX, or WinSparkle (Sparkle's Windows sibling) for an EXE installer.
+- Mac-first: nothing here blocks the Mac release.
+
+## Release checklist (maintainers)
+
+| Item | Why | Step |
+|---|---|---|
+| Developer ID key access | The first `codesign` call can wait for a Keychain "Always Allow" dialog, so a headless run hangs. | Run `engine/desktop/package.sh --sign developer-id ...` once at the Mac's screen and click **Always Allow**, or use a dedicated release keychain unlocked by the release script. |
+| Sparkle key | Losing the private key means users cannot be updated without a re-download. | Run `generate_keys` (step 1 above) and keep the exported file in a password manager. Never commit it. |
+| Feed domain | The URL is baked into every build. | Decide the domain before the first public release. |
+| Permission prompts | They need a GUI click. | Install the notarized dmg on a Mac that never ran DuoDeck and follow First run. |

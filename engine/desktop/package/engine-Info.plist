@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.duodeck.engine</string>
+<key>CFBundleName</key><string>DuoDeck Engine</string>
+<key>CFBundleVersion</key><string>@BUILD@</string>
+<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+<key>NSLocalNetworkUsageDescription</key><string>DuoDeck talks to your phone over your local network.</string>
+<key>NSBonjourServices</key><array><string>_duodeck._tcp</string></array>
+</dict></plist>

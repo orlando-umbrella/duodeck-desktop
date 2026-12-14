@@ -1,0 +1,1270 @@
+use super::*;
+use std::fs;
+use tokio::sync::mpsc;
+
+fn fixture() -> (tempfile::TempDir, Host) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("com.test.sdPlugin");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("plugin.js"), "").unwrap();
+    fs::write(
+        root.join("key.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    )
+    .unwrap();
+    fs::write(root.join("manifest.json"),json!({"UUID":"com.test","Version":"1.0.0","Nodejs":{"Version":"24"},"CodePath":"plugin.js","Actions":[{"UUID":"com.test.action","States":[{"Image":"key","Title":"zero"},{"Title":"one"}]}]}).to_string()).unwrap();
+    let plugins = Plugin::discover(dir.path()).unwrap();
+    let store_path = dir.path().join("settings.json");
+    let host = Host {
+        security: {
+            let mut s = crate::security::Security::load(dir.path()).unwrap();
+            s.insecure_fixture = true;
+            s
+        },
+        plugins,
+        profile: Profile {
+            name: "Default".into(),
+            keys: [(0, "com.test.action".into())].into(),
+        },
+        store: Store::load(&store_path).unwrap(),
+        store_path,
+        computer_name: "Test Mac".into(),
+        decks: HashMap::new(),
+        connections: HashMap::new(),
+        inspectors: HashMap::new(),
+    };
+    (dir, host)
+}
+fn register(host: &mut Host, device: &str) -> mpsc::UnboundedReceiver<Value> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    host.register_deck(
+        device,
+        "session",
+        "Phone",
+        Geometry {
+            rows: 3,
+            columns: 5,
+            dials: 0,
+            strip: false,
+        },
+        tx,
+        json!(2),
+    )
+    .unwrap();
+    rx
+}
+fn context(host: &Host) -> String {
+    host.decks["phone"].slots[&0].context.clone()
+}
+fn command(host: &mut Host, event: &str, payload: Value) {
+    host.plugin_command(
+        "com.test",
+        json!({"event":event,"context":context(host),"payload":payload}),
+    )
+    .unwrap();
+}
+#[test]
+fn lifecycle_geometry_and_routing() {
+    let (_dir, mut host) = fixture();
+    let mut phone = register(&mut host, "phone");
+    assert_eq!(phone.try_recv().unwrap()["ok"], true);
+    let snapshot = phone.try_recv().unwrap();
+    assert_eq!(snapshot["data"]["keys"].as_array().unwrap().len(), 15);
+    assert!(
+        snapshot["data"]["keys"][0]["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,")
+    );
+    // Plugin can register after the phone, as well as before it.
+    let (tx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", tx).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "deviceDidConnect");
+    let appear = plugin.try_recv().unwrap();
+    assert_eq!(appear["event"], "willAppear");
+    assert_eq!(
+        appear["payload"]["coordinates"],
+        json!({"row":0,"column":0})
+    );
+    host.key_event("phone", "session", 0, true).unwrap();
+    host.key_event("phone", "session", 0, false).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "keyDown");
+    assert_eq!(plugin.try_recv().unwrap()["event"], "keyUp");
+    assert!(host.key_event("phone", "wrong-session", 0, true).is_err());
+    host.remove_deck("phone", "wrong-session");
+    assert!(host.decks.contains_key("phone"));
+    host.remove_deck("phone", "session");
+    assert_eq!(plugin.try_recv().unwrap()["event"], "willDisappear");
+    assert_eq!(plugin.try_recv().unwrap()["event"], "deviceDidDisconnect");
+}
+#[test]
+fn state_specific_render_and_alerts() {
+    let (_dir, mut host) = fixture();
+    let mut rx = register(&mut host, "phone");
+    rx.try_recv().unwrap();
+    rx.try_recv().unwrap();
+    command(&mut host, "setTitle", json!({"state":1,"title":"changed"}));
+    assert_eq!(rx.try_recv().unwrap()["data"]["title"], "zero");
+    command(&mut host, "setState", json!({"state":1}));
+    assert_eq!(rx.try_recv().unwrap()["data"]["title"], "changed");
+    command(&mut host, "setTitle", json!({}));
+    assert_eq!(rx.try_recv().unwrap()["data"]["title"], "one");
+    command(
+        &mut host,
+        "setImage",
+        json!({"image":"data:image/png;base64,YQ=="}),
+    );
+    assert_eq!(
+        rx.try_recv().unwrap()["data"]["image"],
+        "data:image/png;base64,YQ=="
+    );
+    command(&mut host, "showOk", json!({}));
+    assert_eq!(rx.try_recv().unwrap()["data"]["kind"], "ok");
+    command(&mut host, "showAlert", json!({}));
+    assert_eq!(rx.try_recv().unwrap()["data"]["kind"], "error");
+    assert!(
+        host.plugin_command(
+            "com.test",
+            json!({"event":"setState","context":context(&host),"payload":{"state":99}})
+        )
+        .is_err()
+    );
+    assert!(
+        host.plugin_command(
+            "other.plugin",
+            json!({"event":"setTitle","context":context(&host),"payload":{"title":"bad"}})
+        )
+        .is_err()
+    );
+}
+#[test]
+fn persisted_settings_survive_new_context_and_are_isolated() {
+    let (_dir, mut host) = fixture();
+    let _rx = register(&mut host, "phone");
+    let (tx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", tx).unwrap();
+    plugin.try_recv().unwrap();
+    plugin.try_recv().unwrap();
+    let old_context = context(&host);
+    command(&mut host, "setSettings", json!({"count":42}));
+    command(&mut host, "setGlobalSettings", json!({"theme":"dark"}));
+    host.plugin_command(
+        "com.test",
+        json!({"event":"getSettings","context":context(&host),"id":"request-1"}),
+    )
+    .unwrap();
+    let settings = plugin.try_recv().unwrap();
+    assert_eq!(settings["payload"]["settings"]["count"], 42);
+    assert_eq!(settings["id"], "request-1");
+    host.plugin_command(
+        "com.test",
+        json!({"event":"getGlobalSettings","context":"com.test","id":"request-2"}),
+    )
+    .unwrap();
+    let globals = plugin.try_recv().unwrap();
+    assert_eq!(globals["payload"]["settings"]["theme"], "dark");
+    assert_eq!(globals["id"], "request-2");
+    let engine_id = host.store.engine_id.clone();
+    host.store = Store::load(&host.store_path).unwrap();
+    assert_eq!(host.store.engine_id, engine_id);
+    host.remove_deck("phone", "session");
+    let _rx2 = register(&mut host, "phone");
+    assert_ne!(context(&host), old_context);
+    assert_eq!(host.settings(&host.decks["phone"].slots[&0])["count"], 42);
+    let _other = register(&mut host, "other");
+    assert_eq!(host.settings(&host.decks["other"].slots[&0]), json!({}));
+}
+#[tokio::test]
+async fn rejects_invalid_phone_requests_and_preserves_live_deck() {
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut identity = None;
+    let registration = json!({"id":2,"type":"deck.register","params":{"geometry":{"rows":3,"columns":5,"dials":0,"strip":false},"posture":"flat"}});
+    assert!(
+        phone_message(
+            &shared,
+            &tx,
+            "s",
+            &mut identity,
+            IpAddr::from([127, 0, 0, 1]),
+            &registration
+        )
+        .await
+        .is_err()
+    );
+    phone_message(&shared,&tx,"s",&mut identity, IpAddr::from([127, 0, 0, 1]),&json!({"id":1,"type":"hello","params":{"app":"test","version":"1","deviceId":"phone","deviceName":"Test"}})).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap()["id"], 1);
+    phone_message(
+        &shared,
+        &tx,
+        "s",
+        &mut identity,
+        IpAddr::from([127, 0, 0, 1]),
+        &registration,
+    )
+    .await
+    .unwrap();
+    let mut invalid = registration.clone();
+    invalid["params"]["geometry"]["columns"] = json!(0);
+    assert!(
+        phone_message(
+            &shared,
+            &tx,
+            "s",
+            &mut identity,
+            IpAddr::from([127, 0, 0, 1]),
+            &invalid
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(shared.lock().await.decks["phone"].geometry.columns, 5);
+}
+#[test]
+fn corrupt_store_and_bundle_escape_are_rejected() {
+    let (dir, host) = fixture();
+    fs::write(&host.store_path, "not json").unwrap();
+    assert!(Store::load(&host.store_path).is_err());
+    fs::write(&host.store_path, r#"{"engine_id":""}"#).unwrap();
+    assert!(Store::load(&host.store_path).is_err());
+    fs::write(dir.path().join("outside.png"), "private").unwrap();
+    assert!(host.plugins[0].file("../outside.png").is_err());
+    assert!(
+        Geometry {
+            rows: usize::MAX,
+            columns: usize::MAX,
+            dials: 0,
+            strip: false
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn phone_websocket_uses_v0_envelopes_and_snapshot_order() {
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    async fn receive(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Value {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+    ws.send(ClientMessage::Text(json!({"id":1,"type":"hello","params":{"app":"test","version":"1","deviceId":"wire-phone","deviceName":"Phone"}}).to_string().into())).await.unwrap();
+    let hello = receive(&mut ws).await;
+    assert_eq!(hello["id"], 1);
+    assert_eq!(hello["ok"], true);
+    ws.send(ClientMessage::Text(json!({"id":2,"type":"deck.register","params":{"geometry":{"rows":3,"columns":5,"dials":0,"strip":false},"posture":"flat"}}).to_string().into())).await.unwrap();
+    assert_eq!(receive(&mut ws).await["id"], 2);
+    let snapshot = receive(&mut ws).await;
+    assert_eq!(snapshot["type"], "deck.snapshot");
+    assert_eq!(snapshot["data"]["keys"].as_array().unwrap().len(), 15);
+    ws.send(ClientMessage::Text(
+        json!({"id":3,"type":"unknown","params":{}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let error = receive(&mut ws).await;
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["id"], 3);
+    ws.close(None).await.unwrap();
+    server.abort();
+}
+
+fn visible(id: &str, position: usize, count: usize) -> Value {
+    json!({"slotId":id,"position":position,"controller":"Keypad","action":"com.test.action","settings":{"count":count},"state":0})
+}
+fn show(host: &mut Host, tx: &host::Sender, slots: Value) -> Result<()> {
+    host.show_slots(
+        "phone",
+        "session",
+        "Phone",
+        tx.clone(),
+        &json!({"geometry":{"rows":3,"columns":5,"dials":0,"strip":false},"slots":slots}),
+        json!(3),
+    )
+}
+#[test]
+fn relay_diff_is_atomic_retains_context_and_removes_old_slots() {
+    let (_dir, mut host) = fixture();
+    let (tx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", tx).unwrap();
+    let (phone, mut rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("stable", 0, 5)])).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "deviceDidConnect");
+    let appear = plugin.try_recv().unwrap();
+    assert_eq!(appear["context"], "stable");
+    assert_eq!(appear["payload"]["settings"]["count"], 5);
+    assert_eq!(rx.try_recv().unwrap()["id"], 3);
+    assert_eq!(rx.try_recv().unwrap()["type"], "slot.render");
+    command(&mut host, "setTitle", json!({"title":"override"}));
+    show(&mut host, &phone, json!([visible("stable", 0, 5)])).unwrap();
+    assert!(
+        plugin.try_recv().is_err(),
+        "unchanged set must not churn plugin lifecycle"
+    );
+    assert_eq!(
+        host.decks["phone"].slots[&0].visuals[0].title.as_deref(),
+        Some("override")
+    );
+    show(&mut host, &phone, json!([visible("stable", 0, 7)])).unwrap();
+    let settings = plugin.try_recv().unwrap();
+    assert_eq!(settings["event"], "didReceiveSettings");
+    assert_eq!(settings["payload"]["settings"]["count"], 7);
+    for invalid in [
+        json!([visible("a", 0, 0), visible("b", 0, 0)]),
+        json!([visible("a", 0, 0), visible("a", 1, 0)]),
+        json!([visible("bad", 999, 0)]),
+        json!([{"slotId":"bad"}]),
+    ] {
+        assert!(show(&mut host, &phone, invalid).is_err());
+        assert_eq!(context(&host), "stable");
+        assert!(plugin.try_recv().is_err());
+    }
+    show(&mut host, &phone, json!([visible("stable", 4, 7)])).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "willDisappear");
+    let moved = plugin.try_recv().unwrap();
+    assert_eq!(moved["event"], "willAppear");
+    assert_eq!(moved["payload"]["coordinates"]["column"], 4);
+    host.slot_event("phone", "session", "stable", true).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "keyDown");
+    assert!(host.slot_event("phone", "wrong", "stable", true).is_err());
+    show(&mut host, &phone, json!([])).unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "willDisappear");
+    assert!(host.slot_event("phone", "session", "stable", true).is_err());
+}
+#[test]
+fn relay_settings_are_phone_owned_and_plugin_globals_still_persist() {
+    let (_dir, mut host) = fixture();
+    let (phone, mut rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("stable", 0, 5)])).unwrap();
+    rx.try_recv().unwrap();
+    rx.try_recv().unwrap();
+    let (tx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", tx).unwrap();
+    plugin.try_recv().unwrap();
+    plugin.try_recv().unwrap();
+    command(&mut host, "setSettings", json!({"count":6}));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        json!({"type":"slot.settings","data":{"slotId":"stable","settings":{"count":6},"rev":1}})
+    );
+    command(&mut host, "setTitle", json!({"title":"6"}));
+    let render = rx.try_recv().unwrap();
+    assert_eq!(render["type"], "slot.render");
+    assert_eq!(render["data"]["slotId"], "stable");
+    assert_eq!(render["data"]["title"], "6");
+    command(&mut host, "getSettings", json!({}));
+    assert_eq!(
+        plugin.try_recv().unwrap()["payload"]["settings"]["count"],
+        6
+    );
+    command(&mut host, "setGlobalSettings", json!({"login":"test"}));
+    let saved = Store::load(&host.store_path).unwrap();
+    assert!(saved.instances.is_empty());
+    assert_eq!(saved.globals["com.test"]["login"], "test");
+    host.remove_deck("phone", "session");
+    show(&mut host, &phone, json!([visible("stable", 0, 20)])).unwrap();
+    assert_eq!(host.settings(&host.decks["phone"].slots[&0])["count"], 20);
+}
+#[test]
+fn m1_and_m2_clients_coexist_and_relay_mode_cannot_be_downgraded() {
+    let (_dir, mut host) = fixture();
+    let _m1 = register(&mut host, "legacy");
+    let (phone, _rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("stable", 0, 5)])).unwrap();
+    assert!(!host.decks["legacy"].relay);
+    assert!(host.decks["phone"].relay);
+    assert!(
+        host.register_deck(
+            "phone",
+            "session",
+            "Phone",
+            host.decks["phone"].geometry.clone(),
+            phone.clone(),
+            json!(4)
+        )
+        .is_err()
+    );
+    assert!(
+        host.show_slots(
+            "other",
+            "s",
+            "Phone",
+            phone,
+            &json!({"slots":[visible("stable",0,0)]}),
+            json!(5)
+        )
+        .is_err()
+    );
+    assert_eq!(context(&host), "stable");
+}
+#[tokio::test]
+async fn engine_info_envelope_actions_permissions_and_connection_changes() {
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut identity = Some(("phone".into(), "Phone".into()));
+    phone_message(
+        &shared,
+        &tx,
+        "s",
+        &mut identity,
+        IpAddr::from([127, 0, 0, 1]),
+        &json!({"id":9,"type":"engine.info","params":{}}),
+    )
+    .await
+    .unwrap();
+    let response = rx.try_recv().unwrap();
+    assert_eq!(response["id"], 9);
+    assert_eq!(response["ok"], true);
+    let info = &response["result"];
+    assert_eq!(info["computerName"], "Test Mac");
+    assert_eq!(info["os"], std::env::consts::OS);
+    assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
+    assert_eq!(info["plugins"][0]["connected"], false);
+    assert!(info["permissions"]["accessibility"].is_boolean());
+    assert_eq!(info["builtins"].as_array().unwrap().len(), 6);
+    let (plugin, _rx) = mpsc::unbounded_channel();
+    shared
+        .lock()
+        .await
+        .plugin_registered("com.test", plugin)
+        .unwrap();
+    assert_eq!(
+        shared.lock().await.engine_info()["plugins"][0]["connected"],
+        true
+    );
+    assert_ne!(shared.lock().await.engine_info(), *info);
+}
+#[tokio::test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "hangs in a headless macOS session (real CGEvent/Accessibility calls); runs on Linux CI where every path bails with 'macOS required'"
+)]
+async fn builtins_reject_invalid_input_and_missing_permission_cleanly() {
+    assert!(
+        computer::execute(
+            "com.duodeck.computer.open-link",
+            &json!({"url":"file:///tmp/a"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        computer::execute("com.duodeck.computer.hotkey", &json!({"keyCode":999}))
+            .await
+            .is_err()
+    );
+    if !computer::accessibility() {
+        let error = computer::execute(
+            "com.duodeck.computer.paste",
+            &json!({"text":"must not reach clipboard"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Accessibility") || !cfg!(target_os = "macos"));
+    }
+    #[cfg(target_os = "macos")]
+    assert!(computer::last_input_at().is_some());
+}
+
+#[tokio::test]
+async fn builtin_failure_is_reported_to_its_slot() {
+    let (_dir, mut host) = fixture();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut slot = visible("builtin", 0, 0);
+    slot["action"] = json!("com.duodeck.computer.open-link");
+    slot["settings"] = json!({"url":"file:///must-not-open"});
+    show(&mut host, &tx, json!([slot])).unwrap();
+    rx.try_recv().unwrap();
+    rx.try_recv().unwrap();
+    host.slot_event("phone", "session", "builtin", false)
+        .unwrap();
+    assert!(rx.try_recv().is_err(), "key up must not execute a built-in");
+    host.slot_event("phone", "session", "builtin", true)
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["type"], "alert");
+    assert_eq!(event["data"]["slotId"], "builtin");
+    assert_eq!(event["data"]["kind"], "error");
+    assert!(!event["data"]["message"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn engine_changed_is_emitted_over_websocket_on_plugin_connect_and_disconnect() {
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .route("/", get(plugin_upgrade))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut phone = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    phone.send(ClientMessage::Text(json!({"id":1,"type":"hello","params":{"app":"test","version":"1","deviceId":"p","deviceName":"Phone"}}).to_string().into())).await.unwrap();
+    phone.next().await.unwrap().unwrap();
+    phone
+        .send(ClientMessage::Text(
+            json!({"id":2,"type":"engine.info","params":{}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let baseline: Value =
+        serde_json::from_str(phone.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(baseline["result"]["plugins"][0]["connected"], false);
+    let mut plugin = connect_async(format!("ws://{address}/")).await.unwrap().0;
+    plugin
+        .send(ClientMessage::Text(
+            json!({"event":"registerPlugin","uuid":install::issue_plugin_token("com.test")})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    for connected in [true, false] {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let event: Value =
+                    serde_json::from_str(phone.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                if event["type"] == "engine.changed" {
+                    assert_eq!(event["data"]["plugins"][0]["connected"], connected);
+                    assert_eq!(event["data"]["computerName"], "Test Mac");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if connected {
+            plugin.close(None).await.unwrap();
+        }
+    }
+    phone.close(None).await.unwrap();
+    server.abort();
+}
+
+#[test]
+fn encoders_have_independent_positions_and_validated_events_and_feedback() {
+    let (dir, mut host) = fixture();
+    let plugin = &mut host.plugins[0];
+    plugin.manifest.actions[0]
+        .controllers
+        .push("Encoder".into());
+    plugin.manifest.actions[0].encoder = json!({"layout":"$B1"});
+    fs::write(
+        dir.path().join("com.test.sdPlugin/layout.json"),
+        json!({"id":"custom","items":[]}).to_string(),
+    )
+    .unwrap();
+    let (tx, mut phone) = mpsc::unbounded_channel();
+    let slots = json!([
+        {"slotId":"key","position":0,"controller":"Keypad","action":"com.test.action","settings":{},"state":0},
+        {"slotId":"dial","position":0,"controller":"Encoder","action":"com.test.action","settings":{"v":1},"state":0}
+    ]);
+    let params = json!({"geometry":{"rows":1,"columns":1,"dials":1,"strip":true},"slots":slots});
+    host.show_slots("phone", "s", "Phone", tx.clone(), &params, json!(1))
+        .unwrap();
+    let (ptx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", ptx).unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| plugin.try_recv().ok()).collect();
+    let dial = events.iter().find(|e| e["context"] == "dial").unwrap();
+    assert_eq!(dial["payload"]["controller"], "Encoder");
+    assert_eq!(dial["payload"]["coordinates"], json!({"row":0,"column":0}));
+    host.dial_event(
+        "phone",
+        "s",
+        "dial.rotate",
+        &json!({"slotId":"dial","ticks":-2,"pressed":true}),
+    )
+    .unwrap();
+    let event = plugin.try_recv().unwrap();
+    assert_eq!(event["event"], "dialRotate");
+    assert_eq!(event["payload"]["ticks"], -2);
+    assert_eq!(event["payload"]["pressed"], true);
+    host.dial_event(
+        "phone",
+        "s",
+        "strip.touch",
+        &json!({"slotId":"dial","x":100,"y":50,"long":true}),
+    )
+    .unwrap();
+    let event = plugin.try_recv().unwrap();
+    assert_eq!(event["payload"]["hold"], true);
+    assert_eq!(event["payload"]["tapPos"], json!([100, 50]));
+    for kind in ["dial.down", "dial.up"] {
+        host.dial_event("phone", "s", kind, &json!({"slotId":"dial"}))
+            .unwrap();
+    }
+    assert_eq!(plugin.try_recv().unwrap()["event"], "dialDown");
+    assert_eq!(plugin.try_recv().unwrap()["event"], "dialUp");
+    assert!(
+        host.dial_event("phone", "wrong", "dial.down", &json!({"slotId":"dial"}))
+            .is_err()
+    );
+    assert!(
+        host.dial_event("phone", "s", "dial.down", &json!({"slotId":"key"}))
+            .is_err()
+    );
+    assert!(host.slot_event("phone", "s", "dial", true).is_err());
+    assert!(
+        host.dial_event(
+            "phone",
+            "s",
+            "dial.rotate",
+            &json!({"slotId":"dial","ticks":1.5,"pressed":false})
+        )
+        .is_err()
+    );
+    assert!(
+        host.dial_event(
+            "phone",
+            "s",
+            "strip.touch",
+            &json!({"slotId":"dial","x":200,"y":0,"long":false})
+        )
+        .is_err()
+    );
+    for layout in ["$X1", "$A0", "$A1", "$B1", "$B2", "$C1", "layout.json"] {
+        host.plugin_command(
+            "com.test",
+            json!({"event":"setFeedbackLayout","context":"dial","payload":{"layout":layout}}),
+        )
+        .unwrap();
+    }
+    host.plugin_command("com.test", json!({"event":"setFeedback","context":"dial","payload":{"title":"Volume","indicator":{"value":7,"bar_fill_c":"red"}}})).unwrap();
+    host.plugin_command(
+        "com.test",
+        json!({"event":"setFeedback","context":"dial","payload":{"indicator":{"value":8}}}),
+    )
+    .unwrap();
+    host.plugin_command(
+        "com.test",
+        json!({"event":"setFeedback","context":"dial","payload":{"indicator":8}}),
+    )
+    .unwrap();
+    host.plugin_command(
+        "com.test",
+        json!({"event":"setTriggerDescription","context":"dial","payload":{"rotate":"Volume"}}),
+    )
+    .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| phone.try_recv().ok()).collect();
+    let render = events.last().unwrap();
+    assert_eq!(render["type"], "dial.render");
+    assert_eq!(render["data"]["layout"]["id"], "custom");
+    assert_eq!(render["data"]["values"]["title"], "Volume");
+    assert_eq!(render["data"]["values"]["indicator"]["bar_fill_c"], "red");
+    host.show_slots("phone", "s", "Phone", tx, &params, json!(2))
+        .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| phone.try_recv().ok()).collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "dial.render" && e["data"]["values"]["indicator"]["value"] == 8)
+    );
+    assert!(
+        host.plugin_command(
+            "other",
+            json!({"event":"setFeedback","context":"dial","payload":{}})
+        )
+        .is_err()
+    );
+    assert!(host.plugin_command("com.test",json!({"event":"setFeedbackLayout","context":"dial","payload":{"layout":"../settings.json"}})).is_err());
+}
+
+#[tokio::test]
+async fn inspectors_scope_settings_messages_assets_and_revocation() {
+    let (dir, mut host) = fixture();
+    let plugin = &mut host.plugins[0];
+    plugin.manifest.property_inspector_path = Some("pi.html".into());
+    fs::write(
+        dir.path().join("com.test.sdPlugin/pi.html"),
+        "<!doctype html><html><head></head><body>PI</body></html>",
+    )
+    .unwrap();
+    let (tx, mut phone) = mpsc::unbounded_channel();
+    let params = json!({"slots":[{"slotId":"pi-slot","position":0,"controller":"Keypad","action":"com.test.action","settings":{"count":1},"state":0}]});
+    host.show_slots("phone", "s", "Phone", tx.clone(), &params, json!(1))
+        .unwrap();
+    let (ptx, mut plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", ptx).unwrap();
+    while plugin.try_recv().is_ok() {}
+    let url = host
+        .inspector_open("phone", "s", "pi-slot", "http://192.168.1.2:7878")
+        .unwrap();
+    assert!(url.starts_with("http://192.168.1.2:7878/inspector/"));
+    let token = url.split('/').nth(4).unwrap().to_owned();
+    assert!(host.inspector_valid(&token));
+    assert!(
+        host.inspector_open("phone", "wrong", "pi-slot", "http://host")
+            .is_err()
+    );
+    let (itx, mut inspector) = mpsc::unbounded_channel();
+    host.inspector_command(
+        &token,
+        json!({"event":"getSettings","context":token,"id":"read"}),
+        &itx,
+    )
+    .unwrap();
+    let settings = inspector.try_recv().unwrap();
+    assert_eq!(settings["payload"]["settings"]["count"], 1);
+    assert_eq!(settings["id"], "read");
+    host.inspector_command(
+        &token,
+        json!({"event":"setSettings","context":token,"payload":{"count":9}}),
+        &itx,
+    )
+    .unwrap();
+    assert_eq!(plugin.try_recv().unwrap()["event"], "didReceiveSettings");
+    let phone_events: Vec<_> = std::iter::from_fn(|| phone.try_recv().ok()).collect();
+    assert!(
+        phone_events
+            .iter()
+            .any(|e| e["type"] == "slot.settings" && e["data"]["settings"] == json!({"count":9}))
+    );
+    assert!(host.store.instances.is_empty());
+    host.inspector_command(
+        &token,
+        json!({"event":"sendToPlugin","context":token,"action":"fake","payload":{"hi":true}}),
+        &itx,
+    )
+    .unwrap();
+    let event = plugin.try_recv().unwrap();
+    assert_eq!(event["context"], "pi-slot");
+    assert_eq!(event["action"], "com.test.action");
+    assert!(
+        host.inspector_command(
+            &token,
+            json!({"event":"setSettings","context":"another-slot","payload":{}}),
+            &itx
+        )
+        .is_err()
+    );
+    let expired_url = host
+        .inspector_open("phone", "s", "pi-slot", "http://host")
+        .unwrap();
+    let expired_token = expired_url.split('/').nth(4).unwrap();
+    host.inspectors.get_mut(expired_token).unwrap().expires =
+        std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert!(!host.inspector_valid(expired_token));
+    assert!(
+        host.inspector_command(expired_token, json!({"event":"getSettings"}), &itx)
+            .is_err()
+    );
+    let shared = Arc::new(Mutex::new(host));
+    let result = inspector::asset(
+        State(shared.clone()),
+        axum::extract::Path((token.clone(), "pi.html".into())),
+    )
+    .await;
+    assert_eq!(result.status(), 200);
+    let bytes = axum::body::to_bytes(result.into_body(), 10000)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .contains("__duodeck.js")
+    );
+    let result = inspector::asset(
+        State(shared.clone()),
+        axum::extract::Path((token.clone(), "../settings.json".into())),
+    )
+    .await;
+    assert_eq!(result.status(), 404);
+    let result = inspector::asset(
+        State(shared.clone()),
+        axum::extract::Path(("invalid".into(), "pi.html".into())),
+    )
+    .await;
+    assert_eq!(result.status(), 401);
+    let mut host = shared.lock().await;
+    host.show_slots(
+        "phone",
+        "s",
+        "Phone",
+        tx.clone(),
+        &json!({"slots":[]}),
+        json!(2),
+    )
+    .unwrap();
+    assert!(!host.inspector_valid(&token));
+    host.show_slots("phone", "s", "Phone", tx, &params, json!(3))
+        .unwrap();
+    assert!(
+        !host.inspector_valid(&token),
+        "hidden tokens must not revive"
+    );
+}
+
+#[tokio::test]
+async fn pairing_is_required_before_any_phone_operation() {
+    let (_dir, mut h) = fixture();
+    h.security.insecure_fixture = false;
+    let code = h.security.pair();
+    let shared = Arc::new(Mutex::new(h));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut identity = None;
+    let hello = json!({"id":1,"type":"hello","params":{"app":"test","version":"1","deviceId":"secure","deviceName":"Phone","token":"wrong"}});
+    assert!(
+        phone_message(
+            &shared,
+            &tx,
+            "secure-session",
+            &mut identity,
+            IpAddr::from([127, 0, 0, 1]),
+            &hello
+        )
+        .await
+        .is_err()
+    );
+    assert!(identity.is_none());
+    assert!(
+        phone_message(
+            &shared,
+            &tx,
+            "secure-session",
+            &mut identity,
+            IpAddr::from([127, 0, 0, 1]),
+            &json!({"id":2,"type":"device.list"})
+        )
+        .await
+        .is_err()
+    );
+    phone_message(&shared, &tx, "secure-session", &mut identity, IpAddr::from([127, 0, 0, 1]), &json!({"id":3,"type":"pair.claim","params":{"code":code,"deviceId":"secure","deviceName":"Phone"}})).await.unwrap();
+    let token = rx.try_recv().unwrap()["result"]["token"].clone();
+    let mut hello = hello;
+    hello["params"]["token"] = token;
+    phone_message(
+        &shared,
+        &tx,
+        "secure-session",
+        &mut identity,
+        IpAddr::from([127, 0, 0, 1]),
+        &hello,
+    )
+    .await
+    .unwrap();
+    shared.lock().await.security.revoke("secure").unwrap();
+    assert!(
+        phone_message(
+            &shared,
+            &tx,
+            "secure-session",
+            &mut identity,
+            IpAddr::from([127, 0, 0, 1]),
+            &json!({"id":4,"type":"engine.info"})
+        )
+        .await
+        .is_err()
+    );
+}
+
+fn rewrite_plugin(dir: &tempfile::TempDir, actions: Value) -> Plugin {
+    let root = dir.path().join("com.test.sdPlugin");
+    fs::write(root.join("manifest.json"), json!({"UUID":"com.test","Version":"2.0.0","Nodejs":{"Version":"24"},"CodePath":"plugin.js","Actions":actions}).to_string()).unwrap();
+    Plugin::discover_one(&root).unwrap()
+}
+
+#[test]
+fn removing_a_plugin_drops_its_slots_and_a_stale_profile_does_not_panic() {
+    let (dir, mut host) = fixture();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    show(&mut host, &tx, json!([visible("a", 0, 1)])).unwrap();
+    let mut phone = register(&mut host, "legacy");
+    assert!(host.decks["legacy"].slots.contains_key(&0));
+    host.remove_plugin("com.test").unwrap();
+    assert!(
+        host.decks.values().all(|d| d.slots.is_empty()),
+        "slots of the removed plugin must go"
+    );
+    // profile.keys still names the removed plugin's action: connecting a new phone must not panic.
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    host.register_deck(
+        "fresh",
+        "s2",
+        "Phone",
+        Geometry {
+            rows: 3,
+            columns: 5,
+            dials: 0,
+            strip: false,
+        },
+        tx2,
+        json!(4),
+    )
+    .unwrap();
+    assert!(host.decks["fresh"].slots.is_empty());
+    let _ = (&mut phone, dir);
+}
+
+#[test]
+fn updating_a_plugin_that_drops_an_action_or_changes_state_count_is_safe() {
+    let (dir, mut host) = fixture();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    show(&mut host, &tx, json!([visible("a", 0, 1)])).unwrap();
+    host.show_slots("phone", "session", "Phone", tx.clone(), &json!({"slots":[{"slotId":"a","position":0,"controller":"Keypad","action":"com.test.action","settings":{},"state":1}]}), json!(5)).unwrap();
+    assert_eq!(host.decks["phone"].slots[&0].state, 1);
+    // Update keeps the action but now has ONE state.
+    host.add_plugin(rewrite_plugin(
+        &dir,
+        json!([{"UUID":"com.test.action","States":[{"Title":"only"}]}]),
+    ));
+    let slot = &host.decks["phone"].slots[&0];
+    assert_eq!(slot.state, 0);
+    assert_eq!(slot.visuals.len(), 1);
+    // Re-sending the same slot at state 0 and rendering must not index out of range.
+    show(&mut host, &tx, json!([visible("a", 0, 1)])).unwrap();
+    while rx.try_recv().is_ok() {}
+    // Update drops the action: the slot goes and opening its inspector is an error, not a panic.
+    host.add_plugin(rewrite_plugin(
+        &dir,
+        json!([{"UUID":"com.test.other","States":[{"Title":"x"}]}]),
+    ));
+    assert!(host.decks["phone"].slots.is_empty());
+    let err = host
+        .inspector_open("phone", "session", "a", "http://x")
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("unknown slotId"));
+}
+
+#[test]
+fn stale_visuals_with_a_different_state_count_are_not_carried_over() {
+    let (dir, mut host) = fixture();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    show(&mut host, &tx, json!([visible("a", 0, 1)])).unwrap();
+    assert_eq!(host.decks["phone"].slots[&0].visuals.len(), 2);
+    // The plugin is replaced behind the host's back (no reconcile), then the phone re-sends the layout.
+    host.plugins = vec![rewrite_plugin(
+        &dir,
+        json!([{"UUID":"com.test.action","States":[{"Title":"only"}]}]),
+    )];
+    show(&mut host, &tx, json!([visible("a", 0, 1)])).unwrap();
+    let slot = &host.decks["phone"].slots[&0];
+    assert!(slot.state < slot.visuals.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_json_is_private_and_atomic() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, mut host) = fixture();
+    host.store
+        .instances
+        .insert("k".into(), json!({"token":"secret"}));
+    host.store.save(&host.store_path).unwrap();
+    let mode = fs::metadata(&host.store_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let leftovers = fs::read_dir(host.store_path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn a_stale_settings_echo_does_not_roll_back_a_newer_plugin_write() {
+    let (_dir, mut host) = fixture();
+    let (tx, _plugin) = mpsc::unbounded_channel();
+    host.plugin_registered("com.test", tx).unwrap();
+    let (phone, mut rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("s", 0, 0)])).unwrap();
+    let ctx = "s".to_string();
+    host.plugin_command(
+        "com.test",
+        json!({"event":"setSettings","context":ctx,"payload":{"count":1}}),
+    )
+    .unwrap();
+    host.plugin_command(
+        "com.test",
+        json!({"event":"setSettings","context":ctx,"payload":{"count":2}}),
+    )
+    .unwrap();
+    let mut revs = vec![];
+    while let Ok(m) = rx.try_recv() {
+        if m["type"] == "slot.settings" {
+            revs.push(m["data"]["rev"].as_u64().unwrap());
+        }
+    }
+    assert_eq!(revs, vec![1, 2]);
+    // The phone echoes S1 (rev 1) after the engine is already at S2.
+    let mut echo = visible("s", 0, 1);
+    echo["rev"] = json!(1);
+    show(&mut host, &phone, json!([echo])).unwrap();
+    assert_eq!(
+        host.decks["phone"].slots[&0].phone_settings,
+        Some(json!({"count":2}))
+    );
+    // The up-to-date echo and a genuine phone edit (same rev) are both accepted.
+    let mut edit = visible("s", 0, 9);
+    edit["rev"] = json!(2);
+    show(&mut host, &phone, json!([edit])).unwrap();
+    assert_eq!(
+        host.decks["phone"].slots[&0].phone_settings,
+        Some(json!({"count":9}))
+    );
+}
+
+#[test]
+fn a_new_session_for_the_same_device_takes_over_and_closes_the_dead_one() {
+    let (_dir, mut host) = fixture();
+    let geometry = || Geometry {
+        rows: 3,
+        columns: 5,
+        dials: 0,
+        strip: false,
+    };
+    let (dead, mut dead_rx) = mpsc::unbounded_channel();
+    host.register_deck("phone", "old", "Phone", geometry(), dead, json!(1))
+        .unwrap();
+    let (fresh, mut fresh_rx) = mpsc::unbounded_channel();
+    host.register_deck("phone", "new", "Phone", geometry(), fresh, json!(2))
+        .unwrap();
+    assert_eq!(host.decks["phone"].session, "new");
+    let mut closed = false;
+    while let Ok(m) = dead_rx.try_recv() {
+        closed |= m["type"] == host::CLOSE_SIGNAL;
+    }
+    assert!(closed, "the old session is told to close");
+    assert!(fresh_rx.try_recv().is_ok());
+    // The dead session's late events and cleanup cannot touch the new deck.
+    assert!(host.key_event("phone", "old", 0, true).is_err());
+    host.remove_deck("phone", "old");
+    assert_eq!(host.decks["phone"].session, "new");
+    // slots.show from a newer session takes over too.
+    let (third, _rx) = mpsc::unbounded_channel();
+    host.show_slots(
+        "phone",
+        "third",
+        "Phone",
+        third,
+        &json!({"geometry":{"rows":3,"columns":5,"dials":0,"strip":false},"slots":[]}),
+        json!(3),
+    )
+    .unwrap();
+    assert_eq!(host.decks["phone"].session, "third");
+}
+
+#[tokio::test]
+async fn a_silent_phone_socket_is_dropped_by_the_idle_timeout() {
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade_short_idle))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    ws.send(ClientMessage::Text(json!({"id":1,"type":"hello","params":{"app":"t","version":"1","deviceId":"idle","deviceName":"P"}}).to_string().into())).await.unwrap();
+    ws.next().await.unwrap().unwrap();
+    // Pings keep it alive past the 600 ms timeout...
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ws.send(ClientMessage::Ping(vec![].into())).await.unwrap();
+    }
+    // ...silence ends it.
+    let end = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(ClientMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "idle socket must be closed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn plugin_socket_rejects_browser_origins_and_the_public_manifest_uuid() {
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message as ClientMessage, client::IntoClientRequest},
+    };
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/", get(plugin_upgrade))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let token = install::issue_plugin_token("com.test");
+    // A web page (always sends Origin) cannot connect, even with a valid token.
+    let mut request = format!("ws://{address}/").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    assert!(connect_async(request).await.is_err());
+    // The manifest UUID alone does not register.
+    let mut ws = connect_async(format!("ws://{address}/")).await.unwrap().0;
+    ws.send(ClientMessage::Text(
+        json!({"event":"registerPlugin","uuid":"com.test"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!shared.lock().await.connections.contains_key("com.test"));
+    // The launch token does.
+    let mut ok = connect_async(format!("ws://{address}/")).await.unwrap().0;
+    ok.send(ClientMessage::Text(
+        json!({"event":"registerPlugin","uuid":token})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(shared.lock().await.connections.contains_key("com.test"));
+    let _ = ws.close(None).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn phone_socket_accepts_large_authenticated_messages() {
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    ws.send(ClientMessage::Text(json!({"id":1,"type":"hello","params":{"app":"t","version":"1","deviceId":"big","deviceName":"P"}}).to_string().into())).await.unwrap();
+    ws.next().await.unwrap().unwrap();
+    eprintln!("A hello ok");
+    let blob = "x".repeat(200 * 1024);
+    ws.send(ClientMessage::Text(json!({"id":2,"type":"slots.show","params":{"geometry":{"rows":3,"columns":5,"dials":0,"strip":false},"slots":[{"slotId":"a","position":0,"controller":"Keypad","action":"com.test.action","settings":{"blob":blob},"state":0}]}}).to_string().into())).await.unwrap();
+    eprintln!("B sent");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .expect("no reply to slots.show")
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["ok"], true);
+    server.abort();
+}
+
+#[test]
+fn engine_info_icons_prefer_2x_png_and_carry_a_plugin_icon() {
+    let (dir, _host) = fixture();
+    let root = dir.path().join("com.icons.sdPlugin");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("plugin.js"), "").unwrap();
+    for (name, bytes) in [
+        ("action.png", &b"small"[..]),
+        ("action@2x.png", &b"retina"[..]),
+        ("key.png", &b"keyimage"[..]),
+        ("plugin.png", &b"plugin"[..]),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    fs::write(root.join("huge.png"), vec![0u8; 300 * 1024]).unwrap();
+    fs::write(root.join("manifest.json"), json!({"UUID":"com.icons","Version":"1.0.0","Icon":"plugin","Nodejs":{"Version":"24"},"CodePath":"plugin.js","Actions":[
+        {"UUID":"com.icons.a","Name":"A","Icon":"action","States":[{"Image":"key"}]},
+        {"UUID":"com.icons.b","Name":"B","Icon":"missing","States":[{"Image":"key"}]},
+        {"UUID":"com.icons.c","Name":"C","Icon":"huge","States":[]}]}).to_string()).unwrap();
+    let plugin = Plugin::discover_one(&root).unwrap();
+    let b64 = |bytes: &[u8]| {
+        use base64::Engine as _;
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    };
+    assert_eq!(plugin.plugin_icon().unwrap(), b64(b"plugin"));
+    let [a, b, c] = &plugin.manifest.actions[..] else {
+        panic!()
+    };
+    // @2x wins over the 1x file; a missing Icon falls back to the key image; an oversized one is dropped.
+    assert_eq!(plugin.action_icon(a).unwrap(), b64(b"retina"));
+    assert_eq!(plugin.key_image(a).unwrap(), b64(b"keyimage"));
+    assert_eq!(plugin.action_icon(b).unwrap(), b64(b"keyimage"));
+    assert!(plugin.action_icon(c).is_none());
+    // Path traversal stays contained.
+    assert!(plugin.image("../manifest").is_none());
+}
+
+#[test]
+fn a_rejected_slots_show_keeps_the_deck_and_partial_mode_reports_the_bad_slots() {
+    let (_dir, mut host) = fixture();
+    let (tx, mut phone) = mpsc::unbounded_channel();
+    let slot = |id: &str, position: usize, action: &str| json!({"slotId":id,"position":position,"controller":"Keypad","action":action,"settings":{},"state":0});
+    let geometry = json!({"rows":3,"columns":4,"dials":0,"strip":false});
+    let good = json!({"geometry":geometry,"slots":[slot("a",0,"com.test.action")]});
+    host.show_slots("phone", "s", "Phone", tx.clone(), &good, json!(1))
+        .unwrap();
+    assert_eq!(phone.try_recv().unwrap()["result"]["slots"], 1);
+    while phone.try_recv().is_ok() {}
+    // Strict (default): one unknown action refuses the whole replacement and the live deck stays.
+    let mixed = json!({"geometry":geometry,"slots":[
+        slot("a",0,"com.test.action"), slot("b",1,"com.nobody.action"), slot("c",99,"com.test.action")]});
+    assert!(
+        host.show_slots("phone", "s", "Phone", tx.clone(), &mixed, json!(2))
+            .is_err()
+    );
+    assert_eq!(host.decks["phone"].slots.len(), 1);
+    // Partial: the valid slot is shown, the others come back with the reason.
+    let mut partial = mixed.clone();
+    partial["partial"] = json!(true);
+    host.show_slots("phone", "s", "Phone", tx, &partial, json!(3))
+        .unwrap();
+    let reply = phone.try_recv().unwrap();
+    assert_eq!(reply["result"]["slots"], 1);
+    let rejected = reply["result"]["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0]["slotId"], "b");
+    assert!(
+        rejected[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not installed")
+    );
+    assert_eq!(rejected[1]["slotId"], "c");
+}

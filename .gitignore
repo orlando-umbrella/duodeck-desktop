@@ -1,0 +1,8 @@
+target/
+node_modules/
+.DS_Store
+*.dmg
+*.key
+*.p12
+.env
+.env.*

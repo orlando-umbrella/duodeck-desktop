@@ -1,0 +1,332 @@
+import AppKit
+import Combine
+import SwiftUI
+import CoreImage.CIFilterBuiltins
+import ServiceManagement
+import Sparkle
+
+@MainActor
+final class SettingsModel: ObservableObject {
+    struct Phone: Decodable, Identifiable { let deviceId: String; let deviceName: String; var id: String { deviceId } }
+    /// A phone that found this Mac over Bonjour and asked to pair: read `code` out on the phone.
+    struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool }
+    @Published var phones: [Phone] = []
+    @Published var requests: [Request] = []
+    /// Called when a request appears that was not there before, so the window can come forward.
+    var onNewRequest: (() -> Void)?
+    @Published var qr: NSImage?
+    @Published var link: String?
+    @Published var copied = false
+    @Published var accessibility = false
+    @Published var version = ""
+    @Published var error: String?
+    @Published var login = false
+    private var expires = Date.distantPast
+    private var refreshing = false
+    private var engine: Process?
+    /// Installed copy: launchd runs the engine (starts at login, survives quitting this app).
+    /// Dev builds and tests (DUODECK_DATA_DIR, --spawn-engine) run the engine as a child process instead.
+    private let agent = SMAppService.agent(plistName: "com.duodeck.engine.plist")
+    private let agentAvailable = FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.duodeck.engine.plist").path)
+        && ProcessInfo.processInfo.environment["DUODECK_DATA_DIR"] == nil && !CommandLine.arguments.contains("--spawn-engine")
+    var canStartAtLogin: Bool { agentAvailable }
+    let base = ProcessInfo.processInfo.environment["DUODECK_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DuoDeck")
+    var control: URL { base.appendingPathComponent("control.json") }
+
+    func start() {
+        do {
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let logs = base.appendingPathComponent("Logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let log = logs.appendingPathComponent("engine.log")
+            if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+            if agentAvailable { configureAgent() } else { try spawnEngine(log: log) }
+        } catch { self.error = error.localizedDescription }
+        Task {
+            while !Task.isCancelled {
+                await refresh()
+                // Poll fast while someone is waiting at the phone with a code.
+                try? await Task.sleep(for: .seconds(requests.isEmpty ? 2 : 0.7))
+            }
+        }
+    }
+    func stop() { engine?.interrupt(); engine = nil }
+    private func spawnEngine(log: URL? = nil) throws {
+        guard engine == nil else { return }
+        let log = log ?? base.appendingPathComponent("Logs/engine.log")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+        let handle = try FileHandle(forWritingTo: log); try handle.seekToEnd()
+        let process = Process()
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/duodeck-engine")
+        process.arguments = ["--data-dir", base.path, "--settings", base.appendingPathComponent("settings.json").path]
+        // Finder/login items do not inherit a shell's Homebrew PATH. The engine itself prefers the bundled Node.
+        var environment = ProcessInfo.processInfo.environment
+        if environment["DUODECK_NODE"] == nil, !FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/node").path),
+           let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            environment["DUODECK_NODE"] = node
+        }
+        process.environment = environment
+        process.standardOutput = handle; process.standardError = handle
+        try process.run(); engine = process
+    }
+    private func launchctl(_ arguments: [String]) {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = arguments
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+    }
+    private var agentTarget: String { "gui/\(getuid())/com.duodeck.engine" }
+    /// First run turns Start at login on; later runs respect the user's choice.
+    private func configureAgent() {
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "setupDone") {
+            defaults.set(true, forKey: "setupDone")
+            try? agent.register(); try? SMAppService.mainApp.register()
+        }
+        switch agent.status {
+        case .enabled:
+            // An update replaces the helper on disk but launchd keeps the old process: restart it once per build.
+            let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+            let updated = defaults.string(forKey: "engineBuild") != build
+            defaults.set(build, forKey: "engineBuild")
+            launchctl(updated ? ["kickstart", "-k", agentTarget] : ["kickstart", agentTarget])
+        case .requiresApproval:
+            SMAppService.openSystemSettingsLoginItems()
+            try? spawnEngine()
+        default:
+            try? spawnEngine()
+        }
+        login = agent.status == .enabled
+    }
+    /// Quit DuoDeck from the menu also stops a launchd-run engine (until next login or next open).
+    func stopEngine() {
+        stop()
+        if agentAvailable, agent.status == .enabled { launchctl(["kill", "SIGTERM", agentTarget]) }
+    }
+    private func command(_ body: [String: String]) async throws -> Data {
+        struct Control: Decodable { let url: URL; let secret: String }
+        let c = try JSONDecoder().decode(Control.self, from: Data(contentsOf: control))
+        var request = URLRequest(url: c.url)
+        request.httpMethod = "POST"; request.httpBody = try JSONEncoder().encode(body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(c.secret)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.userAuthenticationRequired) }
+        return data
+    }
+    func refresh() async {
+        guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
+        do {
+            let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status"]))
+            if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
+            phones = status.devices; accessibility = status.accessibility; version = status.version
+            let known = Set(requests.map(\.id))
+            requests = status.pending
+            if requests.contains(where: { !known.contains($0.id) }) { onNewRequest?() }
+            login = agentAvailable ? agent.status == .enabled : false
+            if expires < Date() {
+                struct Pair: Decodable { let uri: String; let expiresIn: Double }
+                let pair = try JSONDecoder().decode(Pair.self, from: await command(["type":"pair"]))
+                link = pair.uri
+                let filter = CIFilter.qrCodeGenerator(); filter.message = Data(pair.uri.utf8); filter.correctionLevel = "M"
+                if let output = filter.outputImage, let image = CIContext().createCGImage(output.transformed(by: .init(scaleX: 8, y: 8)), from: output.extent.applying(.init(scaleX: 8, y: 8))) {
+                    qr = NSImage(cgImage: image, size: NSSize(width: 240, height: 240))
+                }
+                expires = Date().addingTimeInterval(pair.expiresIn - 3)
+            }
+            error = nil
+        } catch { self.error = "Engine unavailable. Check logs." }
+    }
+    func copyLink() {
+        guard let link else { return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(link, forType: .string)
+        copied = true
+        Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+    }
+    func deny(_ request: Request) { Task { _ = try? await command(["type":"pair.cancel","requestId":request.id]); await refresh() } }
+    func remove(_ phone: Phone) { Task { do { _ = try await command(["type":"revoke","deviceId":phone.id]); await refresh() } catch { self.error = "Could not remove phone." } } }
+    func setLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                stop()
+                try agent.register(); try? SMAppService.mainApp.register()
+                if agent.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+                else { launchctl(["kickstart", agentTarget]) }
+            } else {
+                try agent.unregister(); try? SMAppService.mainApp.unregister()
+                try spawnEngine()
+            }
+            login = agent.status == .enabled
+        } catch { self.error = "Login item: \(error.localizedDescription)" }
+    }
+    func allowAccessibility() {
+        Task {
+            _ = try? await command(["type": "accessibility-prompt"])
+            await refresh()
+            if !accessibility { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!) }
+        }
+    }
+    /// Removes the login items, the app and (optionally) pairing + settings. Layouts live on the phone, so nothing is lost there.
+    func uninstall(removeData: Bool) {
+        stop()
+        try? agent.unregister(); try? SMAppService.mainApp.unregister()
+        let tcc = Process(); tcc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); tcc.arguments = ["reset", "Accessibility", "com.duodeck.engine"]; tcc.standardError = FileHandle.nullDevice
+        try? tcc.run(); tcc.waitUntilExit()
+        if removeData { try? FileManager.default.removeItem(at: base) }
+        UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.duodeck.desktop")
+        try? FileManager.default.trashItem(at: Bundle.main.bundleURL, resultingItemURL: nil)
+        NSApp.terminate(nil)
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        VStack(spacing: 22) {
+            ForEach(model.requests) { request in
+                VStack(spacing: 10) {
+                    Text("\(request.deviceName) wants to pair").font(.headline).lineLimit(1)
+                    Text(request.code).font(.system(size: 44, weight: .semibold, design: .monospaced)).kerning(6).foregroundStyle(.tint)
+                        .textSelection(.enabled).accessibilityIdentifier("pairing-code")
+                    Text("Type this code on your phone.").font(.caption).foregroundStyle(.secondary)
+                    Button("Not me") { model.deny(request) }.buttonStyle(.borderless).font(.caption)
+                }.frame(maxWidth: .infinity).padding(16).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
+            }
+            VStack(spacing: 8) {
+                Text("Connect your phone").font(.system(size: 23, weight: .semibold))
+                Text("Scan with DuoDeck to pair with this Mac.").foregroundStyle(.secondary)
+            }
+            Group {
+                if let qr = model.qr { Image(nsImage: qr).interpolation(.none).resizable().scaledToFit() }
+                else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            }.padding(18).frame(width: 264, height: 264).background(.white, in: RoundedRectangle(cornerRadius: 16))
+            Button(model.copied ? "Copied" : "Copy link") { model.copyLink() }
+                .buttonStyle(.borderless).disabled(model.link == nil)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Paired phones").font(.headline)
+                if model.phones.isEmpty { Text("No phones paired yet").foregroundStyle(.secondary) }
+                ScrollView {
+                    VStack(spacing: 10) {
+                        ForEach(model.phones) { phone in
+                            HStack {
+                                Image(systemName: "iphone").foregroundStyle(.secondary)
+                                Text(phone.deviceName).lineLimit(1)
+                                Spacer()
+                                Button("Remove") { model.remove(phone) }.buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }.frame(height: model.phones.isEmpty ? 0 : min(CGFloat(model.phones.count) * 30, 90))
+                Divider().padding(.vertical, 4)
+                if model.canStartAtLogin {
+                    Toggle("Start at login", isOn: Binding(get: { model.login }, set: { model.setLogin($0) })).toggleStyle(.switch).controlSize(.small)
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Accessibility")
+                        Text(model.accessibility ? "Allowed" : "Needed for keyboard actions").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !model.accessibility { Button("Allow…") { model.allowAccessibility() } }
+                }
+            }
+            if let error = model.error { Text(error).font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Text("DuoDeck \(model.version)").foregroundStyle(.tertiary)
+                Spacer()
+                Button("Open logs") { NSWorkspace.shared.open(model.base.appendingPathComponent("Logs")) }.buttonStyle(.borderless)
+            }.font(.caption)
+        }.padding(28).frame(width: 410).background(Color(nsColor: .windowBackgroundColor)).tint(.orange).preferredColorScheme(.dark)
+    }
+}
+
+/// `--install-updates-now` (demos/tests): install a downloaded update immediately instead of on next quit.
+final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock: @escaping () -> Void) -> Bool {
+        guard CommandLine.arguments.contains("--install-updates-now") else { return false }
+        immediateInstallationBlock(); return true
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = SettingsModel()
+    let updateDelegate = UpdateDelegate()
+    lazy var updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: updateDelegate, userDriverDelegate: nil)
+    var status: NSStatusItem!
+    var window: NSWindow!
+    var hosting: NSHostingView<SettingsView>!
+    var sizing: AnyCancellable?
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Scripted uninstall (same code as the menu item): `DuoDeck --uninstall [--remove-data]`.
+        if CommandLine.arguments.contains("--uninstall") { model.uninstall(removeData: CommandLine.arguments.contains("--remove-data")); return }
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status.button?.image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "DuoDeck")
+        let menu = NSMenu()
+        let settings = menu.addItem(withTitle: "DuoDeck Settings…", action: #selector(show), keyEquivalent: ","); settings.target = self
+        let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: ""); check.target = updater
+        menu.addItem(.separator())
+        let uninstall = menu.addItem(withTitle: "Uninstall DuoDeck…", action: #selector(confirmUninstall), keyEquivalent: ""); uninstall.target = self
+        let quit = menu.addItem(withTitle: "Quit DuoDeck", action: #selector(quit), keyEquivalent: "q"); quit.target = self
+        status.menu = menu
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 620), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.title = "DuoDeck"; window.isReleasedWhenClosed = false
+        hosting = NSHostingView(rootView: SettingsView(model: model))
+        window.contentView = hosting
+        // The pairing-code card makes the content taller; follow it.
+        sizing = model.$requests.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.main.async { self.window.setContentSize(NSSize(width: 410, height: max(620, self.hosting.fittingSize.height))) }
+        }
+        model.onNewRequest = { [weak self] in self?.show() }
+        window.center(); show(); model.start()
+        // Dev builds ship no update key; Sparkle refuses to start without one.
+        if !((Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? "").isEmpty { updater.startUpdater() }
+        if CommandLine.arguments.contains("--install-updates-now") { updater.updater.automaticallyDownloadsUpdates = true }
+        if CommandLine.arguments.contains("--check-for-updates") { updater.updater.checkForUpdatesInBackground() }
+        #if DEBUG
+        // Debug builds only: the screenshot contains the live pairing QR.
+        if let index = CommandLine.arguments.firstIndex(of: "--screenshot"), CommandLine.arguments.count > index + 1 {
+            let path = CommandLine.arguments[index + 1]
+            Task {
+                for _ in 0..<30 { if model.qr != nil { break }; try? await Task.sleep(for: .seconds(1)) }
+                try? await Task.sleep(for: .seconds(3))
+                await model.refresh()
+                if let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        #endif
+    }
+    @objc func quit() { model.stopEngine(); NSApp.terminate(nil) }
+    @objc func confirmUninstall() {
+        let alert = NSAlert()
+        alert.messageText = "Uninstall DuoDeck?"
+        alert.informativeText = "DuoDeck stops running on this Mac and moves itself to the Trash. Your profiles live on your phone and are not affected."
+        alert.addButton(withTitle: "Uninstall and remove settings")
+        alert.addButton(withTitle: "Uninstall, keep pairing")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: model.uninstall(removeData: true)
+        case .alertSecondButtonReturn: model.uninstall(removeData: false)
+        default: break
+        }
+    }
+    @objc func show() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    func applicationWillTerminate(_ notification: Notification) { model.stop() }
+}
+@main
+struct DuoDeckMain {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
