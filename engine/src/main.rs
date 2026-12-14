@@ -144,11 +144,7 @@ async fn main() -> Result<()> {
     installer.launch_all(&plugins).await?;
     let advertisement = if mdns {
         let daemon = mdns_sd::ServiceDaemon::new()?;
-        let properties = [
-            ("v", "0"),
-            ("name", computer_name.as_str()),
-            ("id", engine_id.as_str()),
-        ];
+        let properties = bonjour_txt(&computer_name, &engine_id, &fingerprint);
         let hostname = format!("duodeck-{}.local.", engine_id);
         let service = mdns_sd::ServiceInfo::new(
             "_duodeck._tcp.local.",
@@ -156,7 +152,7 @@ async fn main() -> Result<()> {
             &hostname,
             "",
             phone_port,
-            &properties[..],
+            properties,
         )?
         .enable_addr_auto();
         daemon.register(service)?;
@@ -644,4 +640,39 @@ fn redirect_output(path: &std::path::Path) -> Result<()> {
 #[cfg(not(unix))]
 fn redirect_output(_: &std::path::Path) -> Result<()> {
     Ok(())
+}
+
+/// The Bonjour TXT record. `fp` is the certificate's SHA-256, so a phone that found the computer by name can pin it for
+/// confirmation-code pairing. It is public information (the certificate is shown to every client) and carries no secret.
+fn bonjour_txt(
+    computer_name: &str,
+    engine_id: &str,
+    fingerprint: &str,
+) -> std::collections::HashMap<String, String> {
+    [
+        ("v", "0"),
+        ("name", computer_name),
+        ("id", engine_id),
+        ("fp", fingerprint),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+#[cfg(test)]
+mod bonjour_tests {
+    use super::bonjour_txt;
+
+    #[test]
+    fn txt_record_carries_the_certificate_fingerprint() {
+        let fp = "ab".repeat(32);
+        let txt = bonjour_txt("Gio's Mac", "engine-1", &fp);
+        assert_eq!(txt.get("fp"), Some(&fp));
+        assert_eq!(txt.get("v").map(String::as_str), Some("0"));
+        assert_eq!(txt.get("name").map(String::as_str), Some("Gio's Mac"));
+        assert_eq!(txt.get("id").map(String::as_str), Some("engine-1"));
+        // One TXT entry is at most 255 bytes: "fp=" plus 64 hex characters fits with room to spare.
+        assert!(txt.iter().all(|(k, v)| k.len() + 1 + v.len() <= 255));
+    }
 }
