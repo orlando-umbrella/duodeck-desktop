@@ -327,7 +327,7 @@ slot (or disconnecting) stops sampling at the next wake-up. A retained slot keep
 macOS only (other systems return an empty list). Apps come from `/Applications`, `~/Applications` and
 `/System/Applications`, one folder level down (so `Utilities` is included); background-only helpers
 (`LSUIElement`, `LSBackgroundOnly`) are left out; sorted by name. `iconPngBase64` is the plain base64 of a
-PNG (no `data:` prefix), 64 pt wide (64 px, or 128 px on a Retina session): the icon NSWorkspace shows in Finder.
+PNG (no `data:` prefix), 64 x 64 px whatever the display scale (so the reply stays small): the icon NSWorkspace shows in Finder.
 The list is cached in memory and in `apps.json` next to the other engine data, so the picker opens at
 once; a cache older than 10 minutes is returned immediately and rescanned in the background. The first
 scan on a machine takes about a second (0.6 s for 63 apps measured); `refresh: true` waits for a new

@@ -19,7 +19,7 @@ try {
   }
   const withIcon = apps.filter(a => a.iconPngBase64);
   const sizes = new Set(withIcon.map(a => pngSize(a.iconPngBase64).join('x')));
-  for (const s of sizes) { const [w, h] = s.split('x').map(Number); assert.ok(w >= 64 && w <= 128 && w === h, `icon size ${s}`); }
+  for (const s of sizes) { const [w, h] = s.split('x').map(Number); assert.ok(w === 64 && h === 64, `icon size ${s}`); }
   const distinct = new Set(withIcon.map(a => a.iconPngBase64)).size;
   assert.ok(distinct > withIcon.length / 2, `icons look generic: ${distinct} distinct of ${withIcon.length}`);
   console.log(`engine.apps: ${apps.length} apps, ${withIcon.length} icons (${[...sizes]} px, ${distinct} distinct), first scan ${firstMs} ms: PASS`);

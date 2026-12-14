@@ -2,7 +2,7 @@
 //!
 //! macOS only. One `osascript` (JXA) process walks /Applications, ~/Applications and
 //! /System/Applications (one folder level down, so Utilities is included) and asks NSWorkspace for each
-//! icon, resized to 64 pt (64-128 px depending on the display). The result is cached in memory and in
+//! icon, drawn at exactly 64 x 64 px (whatever the display's scale), so the reply stays small. The result is cached in memory and in
 //! `apps.json` in the data dir, so the picker opens instantly; `refresh: true` rescans.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
