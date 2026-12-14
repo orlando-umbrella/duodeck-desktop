@@ -92,7 +92,7 @@ pub fn isk(sid: &[u8], k: &[u8; 32], ya: &[u8; 32], yb: &[u8; 32]) -> [u8; 64] {
 /// Keys derived from one CPace run. Only the engine and the phone that typed the right code, while
 /// talking to the engine's certificate, hold them.
 pub struct Keys {
-    mac_key: [u8; 64],
+    mac_key: [u8; 32],
     token_key: [u8; 32],
 }
 impl Keys {
@@ -104,12 +104,12 @@ impl Keys {
             h.update(isk);
             h.finalize().into()
         };
-        let mut token_key = [0u8; 32];
-        token_key.copy_from_slice(&derive(b"DuoDeckToken")[..32]);
+        let first32 = |label: &[u8]| -> [u8; 32] { derive(label)[..32].try_into().unwrap() };
         Keys {
-            // Draft section 10.4: mac_key = H(b"CPaceMac" || sid || ISK).
-            mac_key: derive(b"CPaceMac"),
-            token_key,
+            // Draft section 10.4: mac_key = H.hash(b"CPaceMac" || sid || ISK, 32). 32 bytes, the
+            // HMAC-SHA512 key length libsodium's crypto_auth_hmacsha512 takes.
+            mac_key: first32(b"CPaceMac"),
+            token_key: first32(b"DuoDeckToken"),
         }
     }
     fn mac(&self, y: &[u8; 32]) -> Hmac<Sha512> {

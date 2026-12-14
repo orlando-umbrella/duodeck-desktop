@@ -45,7 +45,7 @@ export function initiate(code, ci, sid, yaScalar = sampleScalar()) {
   };
 }
 function sessionKeys(sid, isk) {
-  const macKey = sha512(enc('CPaceMac'), enc(sid), isk);
+  const macKey = sha512(enc('CPaceMac'), enc(sid), isk).subarray(0, 32);
   const tokenKey = sha512(enc('DuoDeckToken'), enc(sid), isk).subarray(0, 32);
   return {
     tag: y => createHmac('sha512', macKey).update(lvCat(y, '')).digest(),

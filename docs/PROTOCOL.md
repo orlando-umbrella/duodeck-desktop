@@ -80,7 +80,7 @@ online, and the recorded messages are useless without a secret scalar.
   four bits cleared; `Ya = ya·g`, `Yb = yb·g` (32-byte ristretto255 encodings); `K = yb·Ya = ya·Yb`, abort on
   an invalid encoding or the neutral element; `ISK = SHA-512(lv_cat("CPaceRistretto255_ISK", sid, K) ||
   lv_cat(Ya, "") || lv_cat(Yb, ""))`.
-- Key confirmation (draft section 10.4): `mac_key = SHA-512("CPaceMac" || sid || ISK)`,
+- Key confirmation (draft section 10.4): `mac_key = SHA-512("CPaceMac" || sid || ISK)[0..32]`,
   `tag_B = HMAC-SHA512(mac_key, lv_cat(Yb, ""))` (in the `pair.confirm` reply),
   `tag_A = HMAC-SHA512(mac_key, lv_cat(Ya, ""))` (in `pair.finish`). Both sides compare in constant time.
 - Token: `token_key = SHA-512("DuoDeckToken" || sid || ISK)[0..32]`; `cpace.token` is
