@@ -112,6 +112,7 @@ pub fn clock(seconds: f64) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
+#[cfg(target_os = "macos")]
 fn percent(level: f64) -> String {
     format!("{}%", (level * 100.0).round() as i64)
 }
