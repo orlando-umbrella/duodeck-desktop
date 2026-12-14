@@ -39,12 +39,18 @@ function run(argv) {
     const img = ws.iconForFile($(path));
     let png = '';
     if (img && !img.isNil()) {
-      img.setSize($.NSMakeSize(size, size));
-      img.lockFocus;
-      const rep = $.NSBitmapImageRep.alloc.initWithFocusedViewRect($.NSMakeRect(0, 0, size, size));
-      img.unlockFocus;
+      // Draw into a bitmap of exactly size x size pixels. lockFocus would follow the display's backing scale (128 px on a
+      // Retina Mac), which made engine.apps four times bigger than it needs to be.
+      const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+        null, size, size, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+      rep.setSize($.NSMakeSize(size, size));
+      $.NSGraphicsContext.saveGraphicsState;
+      $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+      // A zero source rect draws the whole image; 2 is NSCompositingOperationSourceOver.
+      img.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, size, size), $.NSMakeRect(0, 0, 0, 0), 2, 1);
+      $.NSGraphicsContext.restoreGraphicsState;
       const data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
-      png = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
+      if (data && !data.isNil()) png = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
     }
     out.push({name: display, bundleId: bid, path: path, iconPngBase64: png});
   }

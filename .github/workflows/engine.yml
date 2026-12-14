@@ -43,6 +43,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
+      - name: App icons for engine.apps are 64 x 64 px
+        # The JXA scan behind engine.apps (src/apps.jxa.js), run as the engine runs it, on the system apps.
+        run: |
+          osascript -l JavaScript engine/src/apps.jxa.js /System/Applications > "$RUNNER_TEMP/apps.json"
+          python3 -I - "$RUNNER_TEMP/apps.json" <<'PY'
+          import base64, json, struct, sys
+          apps = json.load(open(sys.argv[1]))
+          icons = [a for a in apps if a["iconPngBase64"]]
+          assert len(icons) >= 5, f"only {len(icons)} icons of {len(apps)} apps"
+          for a in icons:
+              png = base64.b64decode(a["iconPngBase64"])
+              assert png[:8] == b"\x89PNG\r\n\x1a\n", a["name"]
+              w, h = struct.unpack(">II", png[16:24])
+              assert (w, h) == (64, 64), f'{a["name"]}: {w}x{h}'
+          total = sum(len(a["iconPngBase64"]) for a in icons)
+          print(f"{len(icons)} icons, all 64x64, {total // 1024} KiB of base64")
+          PY
       - name: Package ad-hoc signed, without notarization
         run: ./engine/desktop/package.sh --version 0.0.0 --build 1 --sign adhoc
       - name: Check the bundle
