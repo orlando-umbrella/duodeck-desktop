@@ -52,6 +52,27 @@ async function sinkMode() {
     assert.deepEqual(events.filter(e => e.kind === 'combo').map(e => [e.flags, e.key]), [[(1 << 20) | (1 << 17), 21], [1 << 18, 123]]);
     console.log(`motion preserved: 300 samples became ${before.filter(e => e.kind === 'move').length} OS event(s); order, scroll, text and combos correct: PASS`);
 
+    // 1b. Held modifiers: real key.modifiers state that mouse buttons and combos carry (control-click, cmd+tab), and system keys.
+    const mark = (await lines(sink)).length;
+    phone.event('key.modifiers', {keys: ['ctrl']});
+    phone.event('pointer.button', {button: 'left', down: true});
+    phone.event('pointer.button', {button: 'left', down: false});
+    phone.event('key.modifiers', {keys: ['cmd']});
+    phone.event('key.combo', {keys: ['tab']});
+    phone.event('key.combo', {keys: ['tab']});
+    phone.event('key.modifiers', {keys: []});
+    phone.event('key.combo', {keys: ['tab']});
+    phone.event('key.system', {key: 'volumeup'});
+    phone.ws.send('{"type":"key.modifiers","data":{"keys":["tab"]}}');
+    phone.ws.send('{"type":"key.system","data":{"key":"eject"}}');
+    phone.event('key.system', {key: 'playpause'});
+    const held = await until(async () => { const l = (await lines(sink)).slice(mark); return l.some(e => e.key === 'playpause') ? l : undefined; }, 'modifier events');
+    const CTRL = 1 << 18, CMD = 1 << 20;
+    assert.deepEqual(held.map(e => e.kind === 'button' ? `${e.button}:${e.down}:${e.flags}` : e.kind === 'combo' ? `combo:${e.key}:${e.flags}` : e.kind === 'modifiers' ? `mods:${e.flags}` : `system:${e.key}`), [
+      `mods:${CTRL}`, `left:true:${CTRL}`, `left:false:${CTRL}`, `mods:${CMD}`, `combo:48:${CMD}`, `combo:48:${CMD}`, 'mods:0', 'combo:48:0', 'system:volumeup', 'system:playpause',
+    ]);
+    console.log('held modifiers reach clicks and combos until released; system keys and bad modifiers handled: PASS');
+
     // 2. Latency (engine side: frame received -> event posted), from the engine's own counters.
     const stats = (await engine.admin({type: 'status'})).input;
     console.log(`engine latency: ${stats.events} events, mean ${stats.meanUs} us, max ${stats.maxUs} us, over the ${stats.targetUs} us target: ${stats.overTarget}, coalesced away: ${stats.coalesced}`);

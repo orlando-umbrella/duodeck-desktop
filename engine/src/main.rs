@@ -410,6 +410,8 @@ async fn phone_socket(
             }
         }
     }
+    // A phone that vanishes while it holds a modifier would leave it down on the computer.
+    if identity.is_some() { input::release_modifiers(); }
     let mut h = shared.lock().await;
     h.security.disconnect(&session);
     if let Some((device, _)) = identity {
