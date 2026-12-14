@@ -31,9 +31,18 @@ pub enum Button {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Move { dx: f64, dy: f64 },
-    Button { button: Button, down: bool },
-    Scroll { dx: f64, dy: f64 },
+    Move {
+        dx: f64,
+        dy: f64,
+    },
+    Button {
+        button: Button,
+        down: bool,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
     Text(String),
     Combo(Combo),
     /// The modifiers held down now (the whole set; empty releases them all).
@@ -652,7 +661,13 @@ mod mac {
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
     /// The modifier keys in the order they are pressed, with their virtual key codes.
-    const MODIFIER_KEYS: [(u64, u16); 5] = [(CMD, 55), (SHIFT, 56), (OPTION, 58), (CONTROL, 59), (FN, 63)];
+    const MODIFIER_KEYS: [(u64, u16); 5] = [
+        (CMD, 55),
+        (SHIFT, 56),
+        (OPTION, 58),
+        (CONTROL, 59),
+        (FN, 63),
+    ];
     const SESSION_TAP: u32 = 1;
     const HID_TAP: u32 = 0;
     const MOUSE_MOVED: u32 = 5;
@@ -903,7 +918,17 @@ mod mac {
         }
         fn system(&mut self, key: SystemKey) -> Result<()> {
             type MakeEvent = unsafe extern "C" fn(
-                *mut c_void, *mut c_void, u64, Point, u64, f64, i64, *mut c_void, i16, i64, i64,
+                *mut c_void,
+                *mut c_void,
+                u64,
+                Point,
+                u64,
+                f64,
+                i64,
+                *mut c_void,
+                i16,
+                i64,
+                i64,
             ) -> *mut c_void;
             type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
             unsafe {
@@ -911,14 +936,31 @@ mod mac {
                 let class = objc_getClass(c"NSEvent".as_ptr());
                 let make = sel_registerName(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:".as_ptr());
                 let cg = sel_registerName(c"CGEvent".as_ptr());
-                let make_event: MakeEvent = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let make_event: MakeEvent =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
                 let cg_event: Send0 = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
                 let mut result = Ok(());
                 // data1: the key in the high half, and 0xA00 for down or 0xB00 for up in the low half.
                 for state in [0xA_i64, 0xB] {
                     let data1 = (key.nx() << 16) | (state << 8);
-                    let ns = make_event(class, make, 14, Point::default(), self.flags, 0.0, 0, std::ptr::null_mut(), 8, data1, -1);
-                    let event = if ns.is_null() { std::ptr::null_mut() } else { cg_event(ns, cg) };
+                    let ns = make_event(
+                        class,
+                        make,
+                        14,
+                        Point::default(),
+                        self.flags,
+                        0.0,
+                        0,
+                        std::ptr::null_mut(),
+                        8,
+                        data1,
+                        -1,
+                    );
+                    let event = if ns.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        cg_event(ns, cg)
+                    };
                     if event.is_null() {
                         result = Err(anyhow::anyhow!("could not create system key event"));
                     } else {
