@@ -18,12 +18,13 @@ use curve25519_dalek::{
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha512};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const DSI: &[u8] = b"CPaceRistretto255";
 /// SHA-512 input block size (H.s_in_bytes).
 const BLOCK: usize = 128;
 /// Domain label at the start of DuoDeck's channel identifier; bump it with any change to the exchange.
-pub const PAIRING_LABEL: &[u8] = b"DuoDeck pair v1";
+pub const PAIRING_LABEL: &[u8] = b"DuoDeck pair v2";
 
 /// LEB128 length prefix followed by the data.
 fn prepend_len(out: &mut Vec<u8>, data: &[u8]) {
@@ -66,7 +67,9 @@ pub fn sample_scalar() -> Scalar {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the OS random source failed");
     bytes[31] &= 0x0f;
-    Scalar::from_bytes_mod_order(bytes)
+    let scalar = Scalar::from_bytes_mod_order(bytes);
+    bytes.zeroize();
+    scalar
 }
 
 pub fn scalar_mult(y: &Scalar, g: &RistrettoPoint) -> [u8; 32] {
@@ -80,51 +83,61 @@ pub fn scalar_mult_vfy(y: &Scalar, x: &[u8]) -> Option<[u8; 32]> {
     (!product.is_identity()).then(|| product.compress().to_bytes())
 }
 
-/// ISK = H(lv_cat(DSI || "_ISK", sid, K) || transcript_ir(Ya, ADa, Yb, ADb)), with empty ADa / ADb.
-pub fn isk(sid: &[u8], k: &[u8; 32], ya: &[u8; 32], yb: &[u8; 32]) -> [u8; 64] {
+/// ISK = H(lv_cat(DSI || "_ISK", sid, K) || transcript_ir(Ya, ADa, Yb, ADb)).
+pub fn isk(
+    sid: &[u8],
+    k: &[u8; 32],
+    ya: &[u8; 32],
+    ada: &[u8],
+    yb: &[u8; 32],
+    adb: &[u8],
+) -> [u8; 64] {
     let mut h = Sha512::new();
-    h.update(lv_cat(&[b"CPaceRistretto255_ISK", sid, k]));
-    h.update(lv_cat(&[ya, b""]));
-    h.update(lv_cat(&[yb, b""]));
+    h.update(Zeroizing::new(lv_cat(&[b"CPaceRistretto255_ISK", sid, k])));
+    h.update(lv_cat(&[ya, ada]));
+    h.update(lv_cat(&[yb, adb]));
     h.finalize().into()
 }
 
 /// Keys derived from one CPace run. Only the engine and the phone that typed the right code, while
 /// talking to the engine's certificate, hold them.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Keys {
     mac_key: [u8; 32],
     token_key: [u8; 32],
 }
 impl Keys {
     pub fn new(sid: &[u8], isk: &[u8; 64]) -> Self {
-        let derive = |label: &[u8]| -> [u8; 64] {
+        let first32 = |label: &[u8]| -> [u8; 32] {
             let mut h = Sha512::new();
             h.update(label);
             h.update(sid);
             h.update(isk);
-            h.finalize().into()
+            let full = Zeroizing::new(<[u8; 64]>::from(h.finalize()));
+            full[..32].try_into().unwrap()
         };
-        let first32 = |label: &[u8]| -> [u8; 32] { derive(label)[..32].try_into().unwrap() };
         Keys {
-            // Draft section 10.4: mac_key = H.hash(b"CPaceMac" || sid || ISK, 32). 32 bytes, the
-            // HMAC-SHA512 key length libsodium's crypto_auth_hmacsha512 takes.
+            // Deliberate deviation from draft-21 section 10.4, which uses the full 64-byte
+            // H.hash(b"CPaceMac" || sid || ISK): we keep the first 32 bytes, the key length
+            // libsodium's crypto_auth_hmacsha512 takes. A uniform 256-bit HMAC-SHA512 key loses no
+            // strength; other CPace implementations must truncate the same way to interoperate.
             mac_key: first32(b"CPaceMac"),
             token_key: first32(b"DuoDeckToken"),
         }
     }
-    fn mac(&self, y: &[u8; 32]) -> Hmac<Sha512> {
+    fn mac(&self, y: &[u8; 32], ad: &[u8]) -> Hmac<Sha512> {
         let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&self.mac_key)
             .expect("HMAC takes any key length");
-        mac.update(&lv_cat(&[y, b""]));
+        mac.update(&lv_cat(&[y, ad]));
         mac
     }
-    /// The key-confirmation tag of the party that sent `y`: HMAC-SHA512(mac_key, lv_cat(Y, AD)).
-    pub fn tag(&self, y: &[u8; 32]) -> [u8; 64] {
-        self.mac(y).finalize().into_bytes().into()
+    /// The key-confirmation tag of the party that sent `y` with `ad`: HMAC-SHA512(mac_key, lv_cat(Y, AD)).
+    pub fn tag(&self, y: &[u8; 32], ad: &[u8]) -> [u8; 64] {
+        self.mac(y, ad).finalize().into_bytes().into()
     }
     /// Constant-time check of the other side's tag.
-    pub fn verify(&self, y: &[u8; 32], tag: &[u8]) -> bool {
-        self.mac(y).verify_slice(tag).is_ok()
+    pub fn verify(&self, y: &[u8; 32], ad: &[u8], tag: &[u8]) -> bool {
+        self.mac(y, ad).verify_slice(tag).is_ok()
     }
     /// The long-lived token sealed with ChaCha20-Poly1305 under a key used for this one message only
     /// (so the all-zero nonce is safe); `ad` is the device id.
@@ -153,36 +166,47 @@ impl Keys {
     }
 }
 
-/// CI = lv_cat("DuoDeck pair v1", certificate SHA-256 (32 raw bytes), phone device id).
+/// CI = lv_cat("DuoDeck pair v2", certificate SHA-256 (32 raw bytes), phone device id).
 pub fn pairing_ci(fingerprint: &[u8; 32], device_id: &str) -> Vec<u8> {
     lv_cat(&[PAIRING_LABEL, fingerprint, device_id.as_bytes()])
 }
 
 /// The engine's half of one exchange: what it sends back and what it keeps to check the phone's tag.
+/// ADa is the phone's device name, ADb is empty.
 pub struct Responded {
     pub yb: [u8; 32],
     pub tag_b: [u8; 64],
     pub ya: [u8; 32],
+    pub ada: Vec<u8>,
     pub keys: Keys,
 }
+impl Responded {
+    /// The phone's tag over (Ya, ADa), in constant time.
+    pub fn verify_a(&self, tag: &[u8]) -> bool {
+        self.keys.verify(&self.ya, &self.ada, tag)
+    }
+}
 
-/// Responder B: from the phone's `Ya`, with the code shown on the Mac. None when `Ya` is not a valid
-/// non-neutral element (the protocol aborts).
+/// Responder B: from the phone's `Ya` and `ADa`, with the code shown on the Mac. None when `Ya` is not
+/// a valid non-neutral element (the protocol aborts).
 pub fn respond(
     prs: &[u8],
     ci: &[u8],
     sid: &[u8],
     ya: &[u8],
+    ada: &[u8],
     yb_scalar: &Scalar,
 ) -> Option<Responded> {
     let ya: [u8; 32] = ya.try_into().ok()?;
     let yb = scalar_mult(yb_scalar, &generator(prs, ci, sid));
-    let k = scalar_mult_vfy(yb_scalar, &ya)?;
-    let keys = Keys::new(sid, &isk(sid, &k, &ya, &yb));
+    let k = Zeroizing::new(scalar_mult_vfy(yb_scalar, &ya)?);
+    let isk = Zeroizing::new(isk(sid, &k, &ya, ada, &yb, b""));
+    let keys = Keys::new(sid, &isk);
     Some(Responded {
         yb,
-        tag_b: keys.tag(&yb),
+        tag_b: keys.tag(&yb, b""),
         ya,
+        ada: ada.to_vec(),
         keys,
     })
 }
@@ -201,23 +225,32 @@ pub mod tests {
     /// Initiator A, as the phone runs it; used by the tests and the MITM simulation.
     pub struct Initiator {
         pub ya: [u8; 32],
+        pub ada: Vec<u8>,
         y: Scalar,
         sid: Vec<u8>,
     }
     impl Initiator {
-        pub fn start(prs: &[u8], ci: &[u8], sid: &[u8], y: Scalar) -> Self {
+        pub fn start(prs: &[u8], ci: &[u8], sid: &[u8], ada: &[u8], y: Scalar) -> Self {
             Initiator {
                 ya: scalar_mult(&y, &generator(prs, ci, sid)),
+                ada: ada.to_vec(),
                 y,
                 sid: sid.to_vec(),
             }
+        }
+        /// The phone's own tag over (Ya, ADa).
+        pub fn tag(&self, keys: &Keys) -> [u8; 64] {
+            keys.tag(&self.ya, &self.ada)
         }
         /// Keys after checking B's tag; None on an invalid `Yb` or a tag that does not verify.
         pub fn finish(&self, yb: &[u8], tag_b: &[u8]) -> Option<Keys> {
             let yb: [u8; 32] = yb.try_into().ok()?;
             let k = scalar_mult_vfy(&self.y, &yb)?;
-            let keys = Keys::new(&self.sid, &isk(&self.sid, &k, &self.ya, &yb));
-            keys.verify(&yb, tag_b).then_some(keys)
+            let keys = Keys::new(
+                &self.sid,
+                &isk(&self.sid, &k, &self.ya, &self.ada, &yb, b""),
+            );
+            keys.verify(&yb, b"", tag_b).then_some(keys)
         }
     }
 
@@ -274,27 +307,13 @@ pub mod tests {
             k.to_vec(),
             unhex("80b69a8a76457ab6a4d7f887a4bf6b55a2f80ac19c333f917a05fc9887c8b40f")
         );
-        // The draft's vector uses ADa = "ADa" and ADb = "ADb"; ours are empty, so recompute its ISK
-        // input here to check the hash layout, then check our empty-AD form separately.
-        let mut h = Sha512::new();
-        h.update(lv_cat(&[b"CPaceRistretto255_ISK", &sid, &k]));
-        h.update(lv_cat(&[&ya_pub, b"ADa"]));
-        h.update(lv_cat(&[&yb_pub, b"ADb"]));
         assert_eq!(
-            h.finalize().to_vec(),
+            isk(&sid, &k, &ya_pub, b"ADa", &yb_pub, b"ADb").to_vec(),
             unhex(
                 "b69effbf61b51d56401c0f65601abe428de8206feaaf0e32198896dc
                  ae7b35cd2b38950a39dfd5d4a79164614c2984f7daa460b588c1e80c
                  3fa2068af7900447"
             )
-        );
-        let mut h = Sha512::new();
-        h.update(lv_cat(&[b"CPaceRistretto255_ISK", &sid, &k]));
-        h.update(lv_cat(&[&ya_pub, b""]));
-        h.update(lv_cat(&[&yb_pub, b""]));
-        assert_eq!(
-            isk(&sid, &k, &ya_pub, &yb_pub),
-            <[u8; 64]>::from(h.finalize())
         );
     }
 
@@ -310,7 +329,7 @@ pub mod tests {
         assert!(scalar_mult_vfy(&s, &invalid).is_none());
         assert!(scalar_mult_vfy(&s, &[0; 32]).is_none());
         assert!(scalar_mult_vfy(&s, &[1; 31]).is_none());
-        assert!(respond(b"123456", b"ci", b"sid", &[0; 32], &s).is_none());
+        assert!(respond(b"123456", b"ci", b"sid", &[0; 32], b"", &s).is_none());
     }
 
     #[test]
@@ -338,15 +357,20 @@ pub mod tests {
             generator(&code, &ci, &sid).compress().to_bytes().to_vec(),
             unhex(&s("generator"))
         );
-        let a = Initiator::start(&code, &ci, &sid, scalar(&s("yaScalar")));
+        let name = s("deviceName").into_bytes();
+        let a = Initiator::start(&code, &ci, &sid, &name, scalar(&s("yaScalar")));
         assert_eq!(a.ya.to_vec(), unhex(&s("ya")));
-        let b = respond(&code, &ci, &sid, &a.ya, &scalar(&s("ybScalar"))).unwrap();
+        let b = respond(&code, &ci, &sid, &a.ya, &name, &scalar(&s("ybScalar"))).unwrap();
         assert_eq!(b.yb.to_vec(), unhex(&s("yb")));
         assert_eq!(b.tag_b.to_vec(), unhex(&s("tagB")));
         let keys = a.finish(&b.yb, &b.tag_b).unwrap();
-        let tag_a = keys.tag(&a.ya);
+        let tag_a = a.tag(&keys);
         assert_eq!(tag_a.to_vec(), unhex(&s("tagA")));
-        assert!(b.keys.verify(&b.ya, &tag_a));
+        assert!(b.verify_a(&tag_a));
+        // ADa is authenticated: a name changed in transit makes the phone's tag fail.
+        let renamed =
+            respond(&code, &ci, &sid, &a.ya, b"Mallory", &scalar(&s("ybScalar"))).unwrap();
+        assert!(!renamed.verify_a(&tag_a));
         let sealed = b.keys.seal(s("deviceId").as_bytes(), s("token").as_bytes());
         assert_eq!(sealed, unhex(&s("sealedToken")));
         assert_eq!(
@@ -356,8 +380,16 @@ pub mod tests {
         // Each input matters: another code or another certificate gives a tag the phone rejects.
         let other_fp = pairing_ci(&[0xee; 32], &s("deviceId"));
         for (prs, ci) in [(&b"000000"[..], &ci[..]), (&code[..], &other_fp[..])] {
-            let a = Initiator::start(prs, ci, &sid, scalar(&s("yaScalar")));
-            let b = respond(&code, &ci_of(v), &sid, &a.ya, &scalar(&s("ybScalar"))).unwrap();
+            let a = Initiator::start(prs, ci, &sid, &name, scalar(&s("yaScalar")));
+            let b = respond(
+                &code,
+                &ci_of(v),
+                &sid,
+                &a.ya,
+                &name,
+                &scalar(&s("ybScalar")),
+            )
+            .unwrap();
             assert!(a.finish(&b.yb, &b.tag_b).is_none());
         }
     }

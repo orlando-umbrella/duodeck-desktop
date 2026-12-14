@@ -10,9 +10,11 @@ final class SettingsModel: ObservableObject {
     struct Phone: Decodable, Identifiable { let deviceId: String; let deviceName: String; var id: String { deviceId } }
     /// A phone that found this Mac over Bonjour and asked to pair: read `code` out on the phone.
     struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
-    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool? }
     @Published var phones: [Phone] = []
     @Published var requests: [Request] = []
+    /// Too many wrong codes were tried from the network: code pairing waits for the person here.
+    @Published var paused = false
     /// Called when a request appears that was not there before, so the window can come forward.
     var onNewRequest: (() -> Void)?
     /// A pairing code is minted only while the window is on screen, so a closed window does not fill `security.log`.
@@ -125,7 +127,9 @@ final class SettingsModel: ObservableObject {
             phones = status.devices; accessibility = status.accessibility; version = status.version
             let known = Set(requests.map(\.id))
             requests = status.pending
-            if requests.contains(where: { !known.contains($0.id) }) { onNewRequest?() }
+            let wasPaused = paused
+            paused = status.codePairingPaused ?? false
+            if requests.contains(where: { !known.contains($0.id) }) || (paused && !wasPaused) { onNewRequest?() }
             login = agentAvailable ? agent.status == .enabled : false
             if expires < Date() && qrWanted() {
                 struct Pair: Decodable { let uri: String; let expiresIn: Double }
@@ -146,6 +150,7 @@ final class SettingsModel: ObservableObject {
         copied = true
         Task { try? await Task.sleep(for: .seconds(2)); copied = false }
     }
+    func resume() { Task { _ = try? await command(["type":"pair.resume"]); await refresh() } }
     func deny(_ request: Request) { Task { _ = try? await command(["type":"pair.cancel","requestId":request.id]); await refresh() } }
     func remove(_ phone: Phone) { Task { do { _ = try await command(["type":"revoke","deviceId":phone.id]); await refresh() } catch { self.error = "Could not remove phone." } } }
     func setLogin(_ enabled: Bool) {
@@ -186,6 +191,13 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
         VStack(spacing: 22) {
+            if model.paused {
+                VStack(spacing: 10) {
+                    Text("Pairing by code is paused").font(.headline)
+                    Text("Too many wrong codes were tried from your network.").font(.caption).foregroundStyle(.secondary)
+                    Button("Allow pairing by code") { model.resume() }.accessibilityIdentifier("resume-code-pairing")
+                }.frame(maxWidth: .infinity).padding(16).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
+            }
             ForEach(model.requests) { request in
                 VStack(spacing: 10) {
                     Text("\(request.deviceName) wants to pair").font(.headline).lineLimit(1)
@@ -278,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting = NSHostingView(rootView: SettingsView(model: model))
         window.contentView = hosting
         // The pairing-code card makes the content taller; follow it.
-        sizing = model.$requests.receive(on: RunLoop.main).sink { [weak self] _ in
+        sizing = model.$requests.combineLatest(model.$paused).receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             DispatchQueue.main.async { self.window.setContentSize(NSSize(width: 410, height: max(620, self.hosting.fittingSize.height))) }
         }

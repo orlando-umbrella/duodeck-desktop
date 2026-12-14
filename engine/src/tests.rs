@@ -1368,6 +1368,7 @@ async fn code_pairing_through_a_relay_with_another_certificate_fails() {
             code.as_bytes(),
             &cpace::pairing_ci(&saw, "duo"),
             request.as_bytes(),
+            b"Duo",
             cpace::sample_scalar(),
         );
         let reply = call(&mut ws, 2, "pair.confirm", json!({"requestId":request,"deviceId":"duo","deviceName":"Duo","cpace":{"ya":B64.encode(a.ya)}})).await;
@@ -1381,7 +1382,13 @@ async fn code_pairing_through_a_relay_with_another_certificate_fails() {
         let Some(keys) = a.finish(&yb, &tag) else {
             return (ws, code, None);
         };
-        let done = call(&mut ws, 3, "pair.finish", json!({"requestId":request,"deviceId":"duo","cpace":{"tag":B64.encode(keys.tag(&a.ya))}})).await;
+        let done = call(
+            &mut ws,
+            3,
+            "pair.finish",
+            json!({"requestId":request,"deviceId":"duo","cpace":{"tag":B64.encode(a.tag(&keys))}}),
+        )
+        .await;
         let sealed = B64
             .decode(done["result"]["cpace"]["token"].as_str().unwrap())
             .unwrap();

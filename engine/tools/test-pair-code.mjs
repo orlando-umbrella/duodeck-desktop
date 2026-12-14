@@ -27,14 +27,13 @@ try {
   console.log(`settings window sees "${pending.deviceName}" with a 6-digit code, expires in ${pending.expiresIn}s: PASS`);
 
   // 3. The phone binds the code to the certificate with CPace. A wrong code fails on the phone (the engine's
-  //    tag does not verify) and keeps the request; the right code pairs; the bare code is refused.
+  //    tag does not verify) and keeps the request; the right code pairs.
   const fingerprint = new URL((await engine.admin({type: 'pair'})).uri).searchParams.get('fp');
   checkVector(JSON.parse(await readFile(new URL('../../docs/cpace-test-vectors.json', import.meta.url), 'utf8')).pairing);
   const wrong = pending.code === '000000' ? '111111' : '000000';
   const by = (code, extra = {}) => ({requestId: asked.requestId, deviceId: 'duo-e2e', deviceName: 'Alex’s iPhone Duo', code, fingerprint, ...extra});
   assert.deepEqual(await confirmByCode(phone, by(wrong)), {rejected: true});
   assert.equal((await engine.admin({type: 'status'})).pending.length, 1);
-  assert.equal((await phone.raw('pair.confirm', {requestId: asked.requestId, code: pending.code, deviceId: 'duo-e2e'})).error.code, 'invalid_request');
   assert.equal((await confirmByCode(phone, by(pending.code, {deviceId: 'other-device'}))).error, 'invalid_request');
   // A machine in the middle shows its own certificate: with the right code the tags still do not verify.
   assert.deepEqual(await confirmByCode(phone, by(pending.code, {fingerprint: 'ee'.repeat(32)})), {rejected: true});
@@ -43,7 +42,7 @@ try {
   await phone.request('hello', {app: 'e2e', version: '1', deviceId, deviceName: 'Alex’s iPhone Duo', token});
   assert.equal((await phone.request('device.list')).devices.some(d => d.deviceId === 'duo-e2e'), true);
   assert.equal((await engine.admin({type: 'status'})).pending.length, 0);
-  console.log('wrong code and another certificate rejected, bare code refused, right code returns the sealed token, hello works: PASS');
+  console.log('wrong code and another certificate rejected, right code returns the sealed token, hello works: PASS');
 
   // 4. The code is single use.
   const replay = await engine.connect();
@@ -62,6 +61,14 @@ try {
   assert.equal((await guess(real)).error, 'pairing_expired');
   assert.equal((await engine.admin({type: 'status'})).pending.length, 0);
   console.log('5 wrong codes burn the request: PASS');
+
+  // 5b. A bare code (an app without CPace) is refused and destroys its request: a relay may have seen it.
+  const old = await guesser.request('pair.request', {deviceName: 'Old app', deviceId: 'old'});
+  const oldCode = (await engine.admin({type: 'status'})).pending[0].code;
+  assert.equal((await guesser.raw('pair.confirm', {requestId: old.requestId, code: oldCode, deviceId: 'old'})).error.code, 'invalid_request');
+  assert.equal((await engine.admin({type: 'status'})).pending.length, 0);
+  assert.equal((await engine.admin({type: 'status'})).codePairingPaused, false);
+  console.log('bare code refused and its request destroyed: PASS');
 
   // 6. Cancel from the Mac.
   const third = await guesser.request('pair.request', {deviceName: 'Denied', deviceId: 'denied'});

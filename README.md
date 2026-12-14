@@ -24,7 +24,7 @@ You should not have to take our word for any of this; each claim points at the c
 The two ways do **not** give the same protection against someone on your network:
 
 - QR pairing is certificate-pinned from the first byte (see TLS pinning below).
-- Confirmation-code pairing binds the code to the certificate with a password-authenticated key exchange (CPace over ristretto255). The code never crosses the network. The phone and the Mac agree only if the phone used the code shown on the Mac **and** saw the Mac's own certificate, so a machine in the middle on your Wi-Fi cannot obtain the token even if you type the right code, and a recorded exchange cannot be used to try codes offline. Each attempt is one guess; five use up the request. The token is released only after both sides prove they hold the same key, sealed under that key.
+- Confirmation-code pairing binds the code to the certificate with a password-authenticated key exchange (CPace over ristretto255). The code never crosses the network. The phone and the Mac agree only if the phone used the code shown on the Mac **and** saw the Mac's own certificate, so a machine in the middle on your Wi-Fi cannot obtain the token even if you type the right code, and a recorded exchange cannot be used to try codes offline. Each attempt is one guess; five use up the request, and 20 wrong guesses in 10 minutes from anywhere on the network pause pairing by code until you allow it again in the menu-bar window. The token is released only after both sides prove they hold the same key, sealed under that key.
 
 See [Pairing and devices](docs/PROTOCOL.md#pairing-and-devices) and [Pairing by confirmation code](docs/PROTOCOL.md#pairing-by-confirmation-code).
 

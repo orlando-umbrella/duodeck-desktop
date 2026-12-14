@@ -44,11 +44,15 @@ async fn command(
     let mut h = c.shared.lock().await;
     match msg["type"].as_str().unwrap_or("") {
         "status" => Ok(Json(
-            json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"version":env!("CARGO_PKG_VERSION"),"accessibility":crate::computer::accessibility(),"input":crate::input::stats()}),
+            json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":env!("CARGO_PKG_VERSION"),"accessibility":crate::computer::accessibility(),"input":crate::input::stats()}),
         )),
         "accessibility-prompt" => Ok(Json(
             json!({"accessibility":crate::computer::request_accessibility()}),
         )),
+        "pair.resume" => {
+            h.security.resume_code_pairing();
+            Ok(Json(json!({"codePairingPaused":false})))
+        }
         "pair.cancel" => {
             let id = msg["requestId"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
             Ok(Json(json!({"cancelled":h.security.cancel_pair(id)})))

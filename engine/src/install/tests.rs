@@ -559,9 +559,10 @@ async fn install_update_remove_round_trip_from_local_fixture() {
             .any(|e| e["type"] == "plugin.installed" && e["data"]["id"] == plugin_id)
     );
 
-    // Wait briefly for the real Node.js fixture plugin to connect over SDK WebSocket
+    // Wait for the real Node.js fixture plugin to connect over SDK WebSocket. Starting Node on a
+    // shared CI runner while the rest of the suite runs in parallel can take seconds.
     let mut connected = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         if shared.lock().await.connections.contains_key(plugin_id) {
             connected = true;
             break;

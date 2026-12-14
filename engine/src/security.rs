@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+use zeroize::Zeroize;
 
 pub const CODE_TTL: Duration = Duration::from_secs(120);
 /// A phone-initiated pairing request (6-digit code shown on the Mac) lives this long.
@@ -24,6 +25,11 @@ pub const REQUEST_ATTEMPTS: u8 = 5;
 const REQUESTS_PER_MINUTE: usize = 5;
 /// Code guesses (`pair.confirm` exchanges that did not end in a pairing) per source address per minute.
 const FAILURES_PER_MINUTE: usize = 10;
+/// Code guesses allowed across all addresses in [GLOBAL_WINDOW]; then code pairing pauses until the
+/// person resumes it in the Mac window. Per-address limits alone let an attacker who rotates source
+/// addresses guess without bound.
+pub const GLOBAL_GUESSES: usize = 20;
+pub const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
 /// Requests waiting on the Mac at once; the oldest is dropped, so a flood cannot bury a real one.
 const MAX_PENDING: usize = 4;
 
@@ -83,6 +89,10 @@ pub struct Security {
     pending: Vec<PendingPair>,
     requests: HashMap<IpAddr, Vec<Instant>>,
     failures: HashMap<IpAddr, Vec<Instant>>,
+    /// Every code guess from any address, for [GLOBAL_GUESSES].
+    guesses: Vec<Instant>,
+    /// Set when [GLOBAL_GUESSES] is reached; only the control channel (the Mac window) clears it.
+    paused: bool,
     sessions: HashMap<String, String>,
     pub changed: watch::Sender<u64>,
     // Unit fixtures opt in explicitly; production never bypasses authentication.
@@ -182,6 +192,8 @@ impl Security {
             pending: Vec::new(),
             requests: HashMap::new(),
             failures: HashMap::new(),
+            guesses: Vec::new(),
+            paused: false,
             sessions: HashMap::new(),
             changed: watch::channel(0).0,
             #[cfg(test)]
@@ -285,6 +297,7 @@ impl Security {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .unwrap_or("")
             .to_owned();
+        self.check_paused()?;
         let now = Instant::now();
         if !within_rate(&mut self.requests, ip, now, REQUESTS_PER_MINUTE, true) {
             self.audit("pair.request.rate_limited");
@@ -332,6 +345,7 @@ impl Security {
     /// travels: each call is exactly one guess, so it counts against the request's five attempts and
     /// the address's wrong-code limit before anyone knows whether it was right.
     pub fn confirm_pair(&mut self, ip: IpAddr, params: &Value) -> Result<Value> {
+        self.check_paused()?;
         let now = Instant::now();
         if !within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, false) {
             self.audit("pair.confirm.rate_limited");
@@ -341,6 +355,18 @@ impl Security {
         let Some(fingerprint) = self.fingerprint else {
             bail!("code pairing is not available: no certificate");
         };
+        if params.get("code").is_some() {
+            // An app that sends the code in clear may be talking to a relay, which now knows it: the
+            // request must not outlive this message.
+            if let Some(id) = params["requestId"].as_str() {
+                self.cancel_pair(id);
+            }
+            self.audit("pair.confirm.refused");
+            return Err(coded(
+                "invalid_request",
+                "pair.confirm needs a cpace.ya share; update the DuoDeck app",
+            ));
+        }
         let Some(ya) = params["cpace"]["ya"]
             .as_str()
             .and_then(|s| B64.decode(s).ok())
@@ -359,18 +385,17 @@ impl Security {
             ));
         }
         let device = params["deviceId"].as_str().unwrap_or("").to_owned();
-        within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+        self.count_guess(ip, now);
         let request = &mut self.pending[index];
         request.attempts += 1;
         let sid = request.id.clone().into_bytes();
         let ci = cpace::pairing_ci(&fingerprint, &device);
-        let Some(responded) = cpace::respond(
-            request.code.as_bytes(),
-            &ci,
-            &sid,
-            &ya,
-            &cpace::sample_scalar(),
-        ) else {
+        // ADa: the name exactly as the phone sent it, so it is authenticated by the exchange.
+        let ada = params["deviceName"].as_str().unwrap_or("").as_bytes();
+        let mut yb = cpace::sample_scalar();
+        let responded = cpace::respond(request.code.as_bytes(), &ci, &sid, &ya, ada, &yb);
+        yb.zeroize();
+        let Some(responded) = responded else {
             request.exchange = None;
             self.audit("pair.confirm.refused");
             return Err(coded("invalid_request", "invalid cpace share"));
@@ -394,6 +419,7 @@ impl Security {
     /// this Mac and saw this engine's certificate; then, and only then, the long-lived token is issued,
     /// sealed under a key from the exchange.
     pub fn finish_pair(&mut self, ip: IpAddr, params: &Value) -> Result<Value> {
+        self.check_paused()?;
         let now = Instant::now();
         if !within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, false) {
             self.audit("pair.confirm.rate_limited");
@@ -408,9 +434,9 @@ impl Security {
         let device = params["deviceId"].as_str().unwrap_or("");
         // One tag per exchange: a wrong one burns it, and the attempt was already counted.
         let verified = match self.pending[index].exchange.take() {
-            Some(e) if e.device_id == device && e.responded.keys.verify(&e.responded.ya, &tag) => e,
+            Some(e) if e.device_id == device && e.responded.verify_a(&tag) => e,
             _ => {
-                within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+                self.count_guess(ip, now);
                 self.audit("pair.confirm.refused");
                 if self.pending[index].attempts >= REQUEST_ATTEMPTS {
                     self.pending.remove(index);
@@ -433,6 +459,7 @@ impl Security {
         if let Some(log) = self.failures.get_mut(&ip) {
             log.pop();
         }
+        self.guesses.pop();
         self.audit("pair.confirm.accepted");
         Ok(json!({"deviceId":verified.device_id,"cpace":{"token":B64.encode(sealed)}}))
     }
@@ -446,7 +473,7 @@ impl Security {
             .as_str()
             .and_then(|id| self.pending.iter().position(|p| p.id == id))
         else {
-            within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+            self.count_guess(ip, now);
             self.audit("pair.confirm.refused");
             return Err(coded(
                 "pairing_expired",
@@ -455,11 +482,44 @@ impl Security {
         };
         let request = &self.pending[index];
         if !request.device_id.is_empty() && request.device_id != device {
-            within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+            self.count_guess(ip, now);
             self.audit("pair.confirm.refused");
             bail!("this request belongs to another device");
         }
         Ok(index)
+    }
+    /// One code guess (or a refused confirm): counts per address and globally. Reaching
+    /// [GLOBAL_GUESSES] pauses code pairing; the exchange in progress still finishes.
+    fn count_guess(&mut self, ip: IpAddr, now: Instant) {
+        within_rate(&mut self.failures, ip, now, FAILURES_PER_MINUTE, true);
+        self.guesses
+            .retain(|t| now.duration_since(*t) < GLOBAL_WINDOW);
+        self.guesses.push(now);
+        if self.guesses.len() >= GLOBAL_GUESSES && !self.paused {
+            self.paused = true;
+            self.audit("pair.code.paused");
+        }
+    }
+    fn check_paused(&mut self) -> Result<()> {
+        if self.paused {
+            self.pending.clear();
+            return Err(coded(
+                "pairing_paused",
+                "pairing by code is paused after too many wrong codes; resume it in DuoDeck on the Mac",
+            ));
+        }
+        Ok(())
+    }
+    pub fn code_pairing_paused(&self) -> bool {
+        self.paused
+    }
+    /// The person resumed code pairing in the Mac window (control channel only).
+    pub fn resume_code_pairing(&mut self) {
+        if self.paused {
+            self.audit("pair.code.resumed");
+        }
+        self.paused = false;
+        self.guesses.clear();
     }
     pub fn cancel_pair(&mut self, request_id: &str) -> bool {
         let before = self.pending.len();
@@ -473,6 +533,9 @@ impl Security {
     pub fn pending_list(&mut self) -> Value {
         let now = Instant::now();
         self.prune_pending(now);
+        if self.paused {
+            self.pending.clear();
+        }
         json!(
             self.pending
                 .iter()
@@ -661,6 +724,7 @@ mod tests {
             code.as_bytes(),
             &cpace::pairing_ci(saw, device),
             request.as_bytes(),
+            "Alex’s iPhone".as_bytes(),
             cpace::sample_scalar(),
         );
         let reply = s
@@ -672,7 +736,7 @@ mod tests {
             return Err("phone_rejected".into());
         };
         let done = s
-            .finish_pair(ip, &json!({"requestId":request,"deviceId":device,"cpace":{"tag":B64.encode(keys.tag(&a.ya))}}))
+            .finish_pair(ip, &json!({"requestId":request,"deviceId":device,"cpace":{"tag":B64.encode(a.tag(&keys))}}))
             .map_err(error_code)?;
         assert_eq!(done["deviceId"], device);
         assert!(done.get("token").is_none(), "the token only travels sealed");
@@ -711,6 +775,13 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error_code(bare), "invalid_request");
+        // A code sent in clear may have reached a relay: that request is gone, even for CPace.
+        assert_eq!(
+            phone_pairs(&mut s, lan(5), id, "duo", &code, &OWN).unwrap_err(),
+            "pairing_expired"
+        );
+        let id = &ask(&mut s, lan(5), "duo");
+        let code = code_of(&mut s, id);
         let token = phone_pairs(&mut s, lan(5), id, "duo", &code, &OWN).unwrap();
         s.authenticate("session", "duo", &token).unwrap();
         assert_eq!(s.devices[0].name, "Alex’s iPhone");
@@ -797,6 +868,7 @@ mod tests {
             code.as_bytes(),
             &cpace::pairing_ci(&relay_cert, "duo"),
             id.as_bytes(),
+            b"",
             cpace::sample_scalar(),
         );
         let reply = engine
@@ -844,6 +916,58 @@ mod tests {
         let id = ask(&mut engine, lan(9), "duo");
         let code = code_of(&mut engine, &id);
         assert!(phone_pairs(&mut engine, lan(9), &id, "duo", &code, &OWN).is_ok());
+    }
+    /// Per-address limits alone let an attacker who rotates addresses guess without bound: after
+    /// GLOBAL_GUESSES wrong guesses from anywhere, code pairing stops until the person resumes it.
+    #[test]
+    fn guesses_from_many_addresses_pause_code_pairing_until_the_mac_resumes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = secured(tmp.path());
+        // A right pairing is not a wrong guess: it gives its count back.
+        let id = ask(&mut s, lan(200), "mine");
+        let code = code_of(&mut s, &id);
+        phone_pairs(&mut s, lan(200), &id, "mine", &code, &OWN).unwrap();
+        let mut guessed = 0;
+        'attack: for n in 1..=GLOBAL_GUESSES as u8 {
+            let id = ask(&mut s, lan(n), &format!("p{n}"));
+            let code = code_of(&mut s, &id);
+            let wrong = if code == "000000" { "111111" } else { "000000" };
+            for _ in 0..2 {
+                assert_eq!(
+                    phone_pairs(&mut s, lan(n), &id, &format!("p{n}"), wrong, &OWN).unwrap_err(),
+                    "phone_rejected"
+                );
+                guessed += 1;
+                if guessed == GLOBAL_GUESSES {
+                    break 'attack;
+                }
+            }
+        }
+        assert!(s.code_pairing_paused());
+        // Nothing code-related works from any address, the Mac shows no codes, QR pairing still works.
+        let e = s
+            .request_pair(lan(250), &json!({"deviceName":"Mine","deviceId":"mine"}))
+            .unwrap_err();
+        assert_eq!(error_code(e), "pairing_paused");
+        assert_eq!(s.pending_list().as_array().unwrap().len(), 0);
+        let late = json!({"requestId":"x","deviceId":"p1","cpace":{"ya":B64.encode([1u8; 32])}});
+        assert_eq!(
+            error_code(s.confirm_pair(lan(1), &late).unwrap_err()),
+            "pairing_paused"
+        );
+        assert_eq!(
+            error_code(s.finish_pair(lan(1), &late).unwrap_err()),
+            "pairing_paused"
+        );
+        let qr = s.pair();
+        s.claim(&json!({"code":qr,"deviceId":"q","deviceName":"Q"}))
+            .unwrap();
+        // The person resumes it in the Mac window; their phone pairs.
+        s.resume_code_pairing();
+        assert!(!s.code_pairing_paused());
+        let id = ask(&mut s, lan(250), "mine");
+        let code = code_of(&mut s, &id);
+        phone_pairs(&mut s, lan(250), &id, "mine", &code, &OWN).unwrap();
     }
     #[test]
     fn requests_and_wrong_codes_are_rate_limited_per_address() {
