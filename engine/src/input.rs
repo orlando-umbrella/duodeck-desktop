@@ -11,7 +11,7 @@ use std::{
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
 };
@@ -31,11 +31,78 @@ pub enum Button {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Move { dx: f64, dy: f64 },
-    Button { button: Button, down: bool },
-    Scroll { dx: f64, dy: f64 },
+    Move {
+        dx: f64,
+        dy: f64,
+    },
+    Button {
+        button: Button,
+        down: bool,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
     Text(String),
     Combo(Combo),
+    /// The modifiers held down now (the whole set; empty releases them all).
+    Modifiers(u64),
+    System(SystemKey),
+}
+
+/// Keys that are not keyboard keys to macOS: brightness, volume and media. Posted as system-defined events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemKey {
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    BrightnessUp,
+    BrightnessDown,
+    PlayPause,
+    Next,
+    Previous,
+}
+impl SystemKey {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_lowercase().as_str() {
+            "volumeup" => Self::VolumeUp,
+            "volumedown" => Self::VolumeDown,
+            "mute" => Self::Mute,
+            "brightnessup" => Self::BrightnessUp,
+            "brightnessdown" => Self::BrightnessDown,
+            "playpause" => Self::PlayPause,
+            "next" => Self::Next,
+            "previous" => Self::Previous,
+            _ => return None,
+        })
+    }
+    /// The name on the wire, which the file sink logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VolumeUp => "volumeup",
+            Self::VolumeDown => "volumedown",
+            Self::Mute => "mute",
+            Self::BrightnessUp => "brightnessup",
+            Self::BrightnessDown => "brightnessdown",
+            Self::PlayPause => "playpause",
+            Self::Next => "next",
+            Self::Previous => "previous",
+        }
+    }
+    /// IOKit's NX_KEYTYPE_* number for this key.
+    #[cfg(target_os = "macos")]
+    fn nx(self) -> i64 {
+        match self {
+            Self::VolumeUp => 0,
+            Self::VolumeDown => 1,
+            Self::BrightnessUp => 2,
+            Self::BrightnessDown => 3,
+            Self::Mute => 7,
+            Self::PlayPause => 16,
+            Self::Next => 17,
+            Self::Previous => 18,
+        }
+    }
 }
 
 /// Modifier flags plus one non-modifier key (macOS virtual key code).
@@ -64,6 +131,10 @@ enum Wire {
     Text { text: String },
     #[serde(rename = "key.combo")]
     Combo { keys: Keys },
+    #[serde(rename = "key.modifiers")]
+    Modifiers { keys: Vec<String> },
+    #[serde(rename = "key.system")]
+    System { key: String },
 }
 
 /// Cheap pre-check so ordinary frames never pay for a typed parse attempt.
@@ -71,6 +142,8 @@ pub fn looks_like_input(frame: &str) -> bool {
     frame.contains("\"pointer.")
         || frame.contains("\"key.text\"")
         || frame.contains("\"key.combo\"")
+        || frame.contains("\"key.modifiers\"")
+        || frame.contains("\"key.system\"")
 }
 
 /// Parses a raw phone frame. `None` when it is not an input event; `Some(Err)` when it is one but invalid.
@@ -85,7 +158,7 @@ pub fn parse_frame(frame: &str) -> Option<Result<Event>> {
             return serde_json::from_str::<Value>(frame)
                 .ok()
                 .and_then(|v| v["type"].as_str().map(str::to_owned))
-                .filter(|t| t.starts_with("pointer.") || t == "key.text" || t == "key.combo")
+                .filter(|t| t.starts_with("pointer.") || t.starts_with("key."))
                 .map(|_| Err(anyhow::anyhow!("invalid input event: {e}")));
         }
     };
@@ -103,6 +176,10 @@ pub fn parse_frame(frame: &str) -> Option<Result<Event>> {
             }
         }
         Wire::Combo { keys } => parse_combo(keys).map(Event::Combo),
+        Wire::Modifiers { keys } => parse_modifiers(&keys).map(Event::Modifiers),
+        Wire::System { key } => SystemKey::parse(&key)
+            .map(Event::System)
+            .ok_or_else(|| anyhow::anyhow!("unknown system key: {key}")),
     })
 }
 fn finite(dx: f64, dy: f64) -> Result<()> {
@@ -118,6 +195,29 @@ const OPTION: u64 = 1 << 19;
 const CONTROL: u64 = 1 << 18;
 const FN: u64 = 1 << 23;
 
+/// The flag for a modifier name, `None` for anything else.
+fn modifier_flag(name: &str) -> Option<u64> {
+    Some(match name.trim().to_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" => CMD,
+        "shift" => SHIFT,
+        "alt" | "option" | "opt" => OPTION,
+        "ctrl" | "control" => CONTROL,
+        "fn" => FN,
+        _ => return None,
+    })
+}
+
+fn parse_modifiers(keys: &[String]) -> Result<u64> {
+    if keys.len() > MAX_COMBO_KEYS {
+        bail!("at most {MAX_COMBO_KEYS} modifiers");
+    }
+    keys.iter().try_fold(0, |flags, name| {
+        modifier_flag(name)
+            .map(|flag| flags | flag)
+            .ok_or_else(|| anyhow::anyhow!("not a modifier: {name}"))
+    })
+}
+
 fn parse_combo(keys: Keys) -> Result<Combo> {
     let names: Vec<String> = match keys {
         Keys::List(list) => list,
@@ -129,13 +229,9 @@ fn parse_combo(keys: Keys) -> Result<Combo> {
     let (mut flags, mut key) = (0, None);
     for name in &names {
         let name = name.trim().to_lowercase();
-        match name.as_str() {
-            "cmd" | "command" | "meta" | "super" => flags |= CMD,
-            "shift" => flags |= SHIFT,
-            "alt" | "option" | "opt" => flags |= OPTION,
-            "ctrl" | "control" => flags |= CONTROL,
-            "fn" => flags |= FN,
-            _ => {
+        match modifier_flag(&name) {
+            Some(flag) => flags |= flag,
+            None => {
                 let code = keycode(&name).ok_or_else(|| anyhow::anyhow!("unknown key: {name}"))?;
                 if key.replace(code).is_some() {
                     bail!("a combo has one non-modifier key");
@@ -247,7 +343,11 @@ pub trait Poster {
     fn button(&mut self, button: Button, down: bool) -> Result<()>;
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
     fn text(&mut self, text: &str) -> Result<()>;
+    /// A combo's own modifiers plus the ones held down by `key.modifiers`.
     fn combo(&mut self, combo: Combo) -> Result<()>;
+    /// Presses and releases the modifier keys so the computer holds exactly `flags`; mouse, scroll and combo events carry them.
+    fn modifiers(&mut self, flags: u64) -> Result<()>;
+    fn system(&mut self, key: SystemKey) -> Result<()>;
 }
 
 /// Adds consecutive moves and consecutive scrolls into one event; any other event keeps its place.
@@ -273,6 +373,8 @@ pub fn apply(poster: &mut dyn Poster, event: &Event) -> Result<()> {
         Event::Scroll { dx, dy } => poster.scroll(*dx, *dy),
         Event::Text(text) => poster.text(text),
         Event::Combo(combo) => poster.combo(*combo),
+        Event::Modifiers(flags) => poster.modifiers(*flags),
+        Event::System(key) => poster.system(*key),
     }
 }
 
@@ -363,10 +465,35 @@ pub fn submit(event: Event) -> Submitted {
     }
 }
 
+/// The modifiers the worker believes are held (what `key.modifiers` last set), for `release_modifiers`.
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// A held modifier is let go after this long without any input: a phone that vanished must not leave Command down.
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// Lets go of every held modifier (the phone that held them disconnected).
+pub fn release_modifiers() {
+    if HELD.load(Ordering::Relaxed) != 0 {
+        submit(Event::Modifiers(0));
+    }
+}
+
 fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
     poster.warm();
     TRUSTED.store(poster.trusted(), Ordering::Relaxed);
-    while let Ok(first) = rx.recv() {
+    let mut last_input = Instant::now();
+    loop {
+        let first = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(first) => first,
+            Err(RecvTimeoutError::Timeout) => {
+                if HELD.load(Ordering::Relaxed) != 0 && last_input.elapsed() > HOLD_LIMIT {
+                    let _ = poster.modifiers(0);
+                    HELD.store(0, Ordering::Relaxed);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        last_input = Instant::now();
         let oldest = first.at;
         let mut events = vec![first.event];
         while let Ok(next) = rx.try_recv() {
@@ -381,6 +508,9 @@ fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
             if trusted && apply(poster.as_mut(), event).is_err() {
                 FAILED.fetch_add(1, Ordering::Relaxed);
             }
+            if let Event::Modifiers(flags) = event {
+                HELD.store(*flags, Ordering::Relaxed);
+            }
             // Latency is measured from the oldest frame in this batch, so queueing counts.
             record(oldest.elapsed());
         }
@@ -390,10 +520,10 @@ fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
 mod sink {
     use super::*;
     use std::{io::Write, path::PathBuf};
-    pub struct FilePoster(PathBuf);
+    pub struct FilePoster(PathBuf, u64);
     impl FilePoster {
         pub fn new(path: PathBuf) -> Self {
-            Self(path)
+            Self(path, 0)
         }
         fn line(&mut self, value: Value) -> Result<()> {
             let mut file = std::fs::OpenOptions::new()
@@ -412,8 +542,9 @@ mod sink {
             self.line(json!({"kind":"move","dx":dx,"dy":dy}))
         }
         fn button(&mut self, button: Button, down: bool) -> Result<()> {
+            let flags = self.1;
             self.line(
-                json!({"kind":"button","button":format!("{button:?}").to_lowercase(),"down":down}),
+                json!({"kind":"button","button":format!("{button:?}").to_lowercase(),"down":down,"flags":flags}),
             )
         }
         fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
@@ -423,7 +554,14 @@ mod sink {
             self.line(json!({"kind":"text","text":text}))
         }
         fn combo(&mut self, combo: Combo) -> Result<()> {
-            self.line(json!({"kind":"combo","flags":combo.flags,"key":combo.key}))
+            self.line(json!({"kind":"combo","flags":combo.flags | self.1,"key":combo.key}))
+        }
+        fn modifiers(&mut self, flags: u64) -> Result<()> {
+            self.1 = flags;
+            self.line(json!({"kind":"modifiers","flags":flags}))
+        }
+        fn system(&mut self, key: SystemKey) -> Result<()> {
+            self.line(json!({"kind":"system","key":key.name()}))
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -446,6 +584,12 @@ mod sink {
             bail!("macOS required")
         }
         fn combo(&mut self, _: Combo) -> Result<()> {
+            bail!("macOS required")
+        }
+        fn modifiers(&mut self, _: u64) -> Result<()> {
+            bail!("macOS required")
+        }
+        fn system(&mut self, _: SystemKey) -> Result<()> {
             bail!("macOS required")
         }
     }
@@ -505,6 +649,26 @@ mod mac {
     unsafe extern "C" {
         fn CFRelease(value: *const c_void);
     }
+    // Brightness, volume and media keys exist only as NSEvent system-defined events, so they go through AppKit.
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    /// The modifier keys in the order they are pressed, with their virtual key codes.
+    const MODIFIER_KEYS: [(u64, u16); 5] = [
+        (CMD, 55),
+        (SHIFT, 56),
+        (OPTION, 58),
+        (CONTROL, 59),
+        (FN, 63),
+    ];
+    const SESSION_TAP: u32 = 1;
     const HID_TAP: u32 = 0;
     const MOUSE_MOVED: u32 = 5;
     const FIELD_CLICK_STATE: u32 = 1;
@@ -514,6 +678,8 @@ mod mac {
     pub struct MacPoster {
         source: *mut c_void,
         held: [bool; 3],
+        /// The modifiers held by `key.modifiers`; every mouse, scroll and combo event carries them.
+        flags: u64,
         last_down: Option<(Instant, Button, Point, i64)>,
         trusted_at: Option<(Instant, bool)>,
         bounds: Option<(Instant, Rect)>,
@@ -525,6 +691,7 @@ mod mac {
             Self {
                 source: unsafe { CGEventSourceCreate(1) },
                 held: [false; 3],
+                flags: 0,
                 last_down: None,
                 trusted_at: None,
                 bounds: None,
@@ -637,6 +804,7 @@ mod mac {
             unsafe {
                 let event = CGEventCreateMouseEvent(self.source, kind, at, button);
                 if !event.is_null() {
+                    CGEventSetFlags(event, self.flags);
                     CGEventSetIntegerValueField(event, FIELD_DELTA_X, dx.round() as i64);
                     CGEventSetIntegerValueField(event, FIELD_DELTA_Y, dy.round() as i64);
                 }
@@ -673,6 +841,7 @@ mod mac {
             unsafe {
                 let event = CGEventCreateMouseEvent(self.source, kind, at, cg_button);
                 if !event.is_null() {
+                    CGEventSetFlags(event, self.flags);
                     CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, count);
                 }
                 Self::post(event)
@@ -681,14 +850,18 @@ mod mac {
         fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
             unsafe {
                 // Pixel units; wheel1 is vertical, wheel2 horizontal.
-                Self::post(CGEventCreateScrollWheelEvent2(
+                let event = CGEventCreateScrollWheelEvent2(
                     self.source,
                     0,
                     2,
                     dy.round() as i32,
                     dx.round() as i32,
                     0,
-                ))
+                );
+                if !event.is_null() {
+                    CGEventSetFlags(event, self.flags);
+                }
+                Self::post(event)
             }
         }
         fn text(&mut self, text: &str) -> Result<()> {
@@ -725,8 +898,78 @@ mod mac {
             flush(self, &mut chunk)
         }
         fn combo(&mut self, combo: Combo) -> Result<()> {
-            self.key(combo.key, true, combo.flags, None)?;
-            self.key(combo.key, false, combo.flags, None)
+            let flags = combo.flags | self.flags;
+            self.key(combo.key, true, flags, None)?;
+            self.key(combo.key, false, flags, None)
+        }
+        fn modifiers(&mut self, flags: u64) -> Result<()> {
+            // One key event per modifier that changes, each carrying the flags as they are after it.
+            let mut now = self.flags;
+            for (flag, code) in MODIFIER_KEYS {
+                let (was, will) = (now & flag != 0, flags & flag != 0);
+                if was == will {
+                    continue;
+                }
+                now = if will { now | flag } else { now & !flag };
+                self.key(code, will, now, None)?;
+            }
+            self.flags = flags;
+            Ok(())
+        }
+        fn system(&mut self, key: SystemKey) -> Result<()> {
+            type MakeEvent = unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u64,
+                Point,
+                u64,
+                f64,
+                i64,
+                *mut c_void,
+                i16,
+                i64,
+                i64,
+            ) -> *mut c_void;
+            type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let class = objc_getClass(c"NSEvent".as_ptr());
+                let make = sel_registerName(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:".as_ptr());
+                let cg = sel_registerName(c"CGEvent".as_ptr());
+                let make_event: MakeEvent =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let cg_event: Send0 = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let mut result = Ok(());
+                // data1: the key in the high half, and 0xA00 for down or 0xB00 for up in the low half.
+                for state in [0xA_i64, 0xB] {
+                    let data1 = (key.nx() << 16) | (state << 8);
+                    let ns = make_event(
+                        class,
+                        make,
+                        14,
+                        Point::default(),
+                        self.flags,
+                        0.0,
+                        0,
+                        std::ptr::null_mut(),
+                        8,
+                        data1,
+                        -1,
+                    );
+                    let event = if ns.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        cg_event(ns, cg)
+                    };
+                    if event.is_null() {
+                        result = Err(anyhow::anyhow!("could not create system key event"));
+                    } else {
+                        CGEventPost(SESSION_TAP, event); // owned by the NSEvent: not released here
+                    }
+                }
+                objc_autoreleasePoolPop(pool);
+                result
+            }
         }
     }
     impl Drop for MacPoster {
@@ -780,6 +1023,41 @@ mod tests {
                 key: 123
             })
         );
+    }
+    #[test]
+    fn parses_held_modifiers_and_system_keys() {
+        assert_eq!(
+            parse(r#"{"type":"key.modifiers","data":{"keys":["cmd","Shift","option","control","fn"]}}"#).unwrap(),
+            Event::Modifiers(CMD | SHIFT | OPTION | CONTROL | FN)
+        );
+        assert_eq!(
+            parse(r#"{"type":"key.modifiers","data":{"keys":[]}}"#).unwrap(),
+            Event::Modifiers(0),
+            "an empty set releases everything"
+        );
+        for (name, key) in [
+            ("volumeup", SystemKey::VolumeUp),
+            ("volumedown", SystemKey::VolumeDown),
+            ("mute", SystemKey::Mute),
+            ("brightnessup", SystemKey::BrightnessUp),
+            ("brightnessdown", SystemKey::BrightnessDown),
+            ("playpause", SystemKey::PlayPause),
+            ("next", SystemKey::Next),
+            ("previous", SystemKey::Previous),
+        ] {
+            let frame = format!(r#"{{"type":"key.system","data":{{"key":"{name}"}}}}"#);
+            assert_eq!(parse(&frame).unwrap(), Event::System(key));
+            assert_eq!(key.name(), name);
+        }
+        for bad in [
+            r#"{"type":"key.modifiers","data":{"keys":["a"]}}"#,
+            r#"{"type":"key.modifiers","data":{"keys":["cmd","tab"]}}"#,
+            r#"{"type":"key.modifiers","data":{"keys":"cmd"}}"#,
+            r#"{"type":"key.system","data":{"key":"eject"}}"#,
+            r#"{"type":"key.system","data":{}}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn rejects_bad_input_and_ignores_other_messages() {
@@ -858,6 +1136,14 @@ mod tests {
             self.0.push(format!("combo {} {}", c.flags, c.key));
             Ok(())
         }
+        fn modifiers(&mut self, flags: u64) -> Result<()> {
+            self.0.push(format!("modifiers {flags}"));
+            Ok(())
+        }
+        fn system(&mut self, key: SystemKey) -> Result<()> {
+            self.0.push(format!("system {}", key.name()));
+            Ok(())
+        }
     }
     #[test]
     fn apply_routes_every_event_to_the_poster() {
@@ -871,6 +1157,8 @@ mod tests {
             },
             Event::Text("hi".into()),
             Event::Combo(Combo { flags: CMD, key: 8 }),
+            Event::Modifiers(CMD | SHIFT),
+            Event::System(SystemKey::VolumeUp),
         ]) {
             apply(&mut recorder, &event).unwrap();
         }
@@ -880,7 +1168,9 @@ mod tests {
                 "move 2 4",
                 "button Middle false",
                 "text hi",
-                "combo 1048576 8"
+                "combo 1048576 8",
+                "modifiers 1179648",
+                "system volumeup"
             ]
         );
     }
