@@ -193,8 +193,10 @@ pub fn memory_value(memory: Option<Memory>) -> Value {
 }
 pub fn disk_value(disk: Option<Disk>) -> Value {
     match disk {
-        Some((total, available)) => json!({"kind":"disk","percent":share(total.saturating_sub(available), total),
-            "freeBytes":available,"totalBytes":total}),
+        Some((total, available)) => {
+            json!({"kind":"disk","percent":share(total.saturating_sub(available), total),
+            "freeBytes":available,"totalBytes":total})
+        }
         None => json!({"kind":"disk","percent":null}),
     }
 }
@@ -887,7 +889,10 @@ Pages occupied by compressor:             10000.\n";
         let charging = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=4653155)\t100%; charged; 0:00 remaining present: true\n";
         assert_eq!(parse_pmset(charging), Some((Some(100.0), true)));
         // a desktop Mac prints only the source
-        assert_eq!(parse_pmset("Now drawing from 'AC Power'\n"), Some((None, true)));
+        assert_eq!(
+            parse_pmset("Now drawing from 'AC Power'\n"),
+            Some((None, true))
+        );
         assert_eq!(parse_pmset(""), None);
         let value = battery_value(parse_pmset(on_battery));
         assert_eq!(value["percent"], 87.0);
@@ -905,7 +910,10 @@ en0        1500  192.168.1/24  192.168.1.20        80000     -    5000000    600
 utun3      1380  <Link#18>                          9000     0    7000000     9000     0    7000000     0\n\
 en5        1500  <Link#9>    aa:bb:cc:dd:ee:00      1000     0       1000     1000     0       3000     0\n";
         assert_eq!(parse_netstat(out), Some((5_001_000, 2_003_000)));
-        assert_eq!(parse_netstat("Name\nlo0 16384 <Link#1> 1 0 2 3 0 4 0\n"), None);
+        assert_eq!(
+            parse_netstat("Name\nlo0 16384 <Link#1> 1 0 2 3 0 4 0\n"),
+            None
+        );
         assert_eq!(rate(1_000, 3_000, 2.0), 1000.0);
         assert_eq!(rate(5_000, 1_000, 2.0), 0.0); // a counter that went backwards
         assert_eq!(rate(0, 100, 0.0), 0.0);
