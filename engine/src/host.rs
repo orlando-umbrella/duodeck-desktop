@@ -286,8 +286,10 @@ impl Host {
                     tokio::spawn({
                         let url = url.to_owned();
                         async move {
-                            if let Err(e) =
-                                tokio::process::Command::new("open").arg(url).status().await
+                            if let Err(e) = tokio::process::Command::new("/usr/bin/open")
+                                .args(["--", url.as_str()])
+                                .status()
+                                .await
                             {
                                 eprintln!("openUrl: {e}");
                             }

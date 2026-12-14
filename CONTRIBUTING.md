@@ -26,7 +26,7 @@ cargo test --manifest-path engine/Cargo.toml --locked
 
 The macOS app builds with `./engine/desktop/build.sh` (needs Xcode command line
 tools; see [engine/desktop/README.md](engine/desktop/README.md)). CI runs the
-three Rust commands above on Linux for every pull request.
+three Rust commands above on Linux, and builds the menu-bar app and runs `package.sh` (ad-hoc) on macOS, for every pull request.
 
 ## Adding a plugin to the catalogue
 

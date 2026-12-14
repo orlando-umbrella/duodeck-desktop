@@ -56,6 +56,10 @@ impl Installer {
     pub fn new(plugin_dir: PathBuf, plugin_port: u16, catalogue_source: CatalogueSource) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(format!("DuoDeck-Engine/{}", env!("CARGO_PKG_VERSION")))
+            // No overall timeout (archives can be large); a stalled connection must still fail, or it
+            // would hold `install_lock` and block every other install, update and removal.
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("reqwest client");
         Self {
@@ -85,6 +89,7 @@ impl Installer {
     }
 
     pub async fn stop_plugin(&self, id: &str) {
+        revoke_plugin_tokens(id);
         let child = self.children.lock().await.remove(id);
         if let Some(mut child) = child {
             let _ = child.kill().await;
@@ -666,6 +671,14 @@ pub fn issue_plugin_token(manifest_uuid: &str) -> String {
     // engine restarts races its own old socket's cleanup.
     tokens.insert(token.clone(), manifest_uuid.to_owned());
     token
+}
+
+/// Forgets every registration token issued for a plugin (it was stopped, updated or removed).
+fn revoke_plugin_tokens(manifest_uuid: &str) {
+    PLUGIN_TOKENS
+        .lock()
+        .unwrap()
+        .retain(|_, uuid| uuid != manifest_uuid);
 }
 
 /// The manifest UUID a registration token was issued for, if any.

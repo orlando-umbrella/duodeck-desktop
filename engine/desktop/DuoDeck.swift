@@ -15,6 +15,8 @@ final class SettingsModel: ObservableObject {
     @Published var requests: [Request] = []
     /// Called when a request appears that was not there before, so the window can come forward.
     var onNewRequest: (() -> Void)?
+    /// A pairing code is minted only while the window is on screen, so a closed window does not fill `security.log`.
+    var qrWanted: () -> Bool = { true }
     @Published var qr: NSImage?
     @Published var link: String?
     @Published var copied = false
@@ -125,7 +127,7 @@ final class SettingsModel: ObservableObject {
             requests = status.pending
             if requests.contains(where: { !known.contains($0.id) }) { onNewRequest?() }
             login = agentAvailable ? agent.status == .enabled : false
-            if expires < Date() {
+            if expires < Date() && qrWanted() {
                 struct Pair: Decodable { let uri: String; let expiresIn: Double }
                 let pair = try JSONDecoder().decode(Pair.self, from: await command(["type":"pair"]))
                 link = pair.uri
@@ -281,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self.window.setContentSize(NSSize(width: 410, height: max(620, self.hosting.fittingSize.height))) }
         }
         model.onNewRequest = { [weak self] in self?.show() }
+        model.qrWanted = { [weak self] in self?.window.isVisible ?? false }
         window.center(); show(); model.start()
         // Dev builds ship no update key; Sparkle refuses to start without one.
         if !((Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? "").isEmpty { updater.startUpdater() }

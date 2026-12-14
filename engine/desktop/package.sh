@@ -30,7 +30,8 @@ while [ $# -gt 0 ]; do
   esac; shift
 done
 [ "$DEV" = 1 ] && { SIGN=adhoc; OUT=$ENGINE_DIR/target; }
-[ "$DEV" = 1 ] || [ -n "$PUBLIC_KEY" ] || { echo "Release builds need --public-key (or DUODECK_SU_PUBLIC_KEY): the Sparkle EdDSA public key." >&2; exit 2; }
+# Only builds that sign for distribution need the update key; an ad-hoc build runs without automatic updates.
+[ "$DEV" = 1 ] || [ "$SIGN" = adhoc ] || [ -n "$PUBLIC_KEY" ] || { echo "Distribution builds need --public-key (or DUODECK_SU_PUBLIC_KEY): the Sparkle EdDSA public key." >&2; exit 2; }
 if [ "$SIGN" = developer-id ]; then
   SIGN=$(security find-identity -p codesigning | awk '/Developer ID Application/{print $2; exit}')
   [ -n "$SIGN" ] || { echo "No Developer ID Application identity in the keychains." >&2; exit 2; }
@@ -50,7 +51,10 @@ node_for() { # arch -> path of node binary
   local arch=$1 sha; [ "$arch" = arm64 ] && sha=$NODE_SHA256_ARM64 || sha=$NODE_SHA256_X64
   local tgz=$CACHE/node/node-v$NODE_VERSION-darwin-$arch.tar.gz
   fetch "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-darwin-$arch.tar.gz" "$tgz" "$sha"
-  [ -f "$CACHE/node/node-$arch" ] || tar -xzf "$tgz" -C "$CACHE/node" --strip-components=2 "node-v$NODE_VERSION-darwin-$arch/bin/node" && mv "$CACHE/node/node" "$CACHE/node/node-$arch" 2>/dev/null || true
+  if [ ! -f "$CACHE/node/node-$arch" ]; then
+    tar -xzf "$tgz" -C "$CACHE/node" --strip-components=2 "node-v$NODE_VERSION-darwin-$arch/bin/node"
+    mv "$CACHE/node/node" "$CACHE/node/node-$arch"
+  fi
   echo "$CACHE/node/node-$arch"
 }
 
@@ -64,7 +68,7 @@ rust_triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-app
 for arch in "${ARCHS[@]}"; do
   # shellcheck disable=SC2086
   RUSTFLAGS="-C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$STAGE/engine-Info.plist" CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$ENGINE_DIR/target/pkg" \
-    "$HOME/.cargo/bin/cargo" build $CARGO_FLAGS --target "$(rust_triple $arch)"
+    "${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}" build $CARGO_FLAGS --target "$(rust_triple $arch)"
 done
 
 # --- app bundle ---

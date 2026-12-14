@@ -254,13 +254,17 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
                 .stdin(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(value.as_bytes())
-                .await?;
-            if !child.wait().await?.success() {
+            let limit = std::time::Duration::from_secs(10);
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::time::timeout(limit, stdin.write_all(value.as_bytes()))
+                .await
+                .context("clipboard write timed out")??;
+            drop(stdin);
+            if !tokio::time::timeout(limit, child.wait())
+                .await
+                .context("clipboard write timed out")??
+                .success()
+            {
                 bail!("clipboard write failed");
             }
             key(9, 1 << 20)

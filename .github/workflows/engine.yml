@@ -1,6 +1,6 @@
 name: Engine
 
-# Rust engine checks on GitHub-hosted Linux.
+# Rust checks on Linux; Swift app and packaging on macOS (GitHub-hosted runners).
 on:
   push:
     branches: [main]
@@ -32,3 +32,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  macos:
+    # The menu-bar app and the packaging script are macOS only, so they are built here.
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Package ad-hoc signed, without notarization
+        run: ./engine/desktop/package.sh --version 0.0.0 --build 1 --sign adhoc
+      - name: Check the bundle
+        run: |
+          codesign --verify --deep --strict engine/target/dist/DuoDeck.app
+          test -x engine/target/dist/DuoDeck.app/Contents/MacOS/DuoDeck

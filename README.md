@@ -1,8 +1,10 @@
 # DuoDeck Desktop
 
+[![CI](https://github.com/orlando-umbrella/duodeck-desktop/actions/workflows/engine.yml/badge.svg)](https://github.com/orlando-umbrella/duodeck-desktop/actions/workflows/engine.yml)
+
 The Mac side of **DuoDeck**, a Stream Deck-style control surface where your phone is the deck. This repository is open source so you can read exactly what runs on your Mac.
 
-- **Engine** (`engine/`, Rust): runs Elgato Stream Deck SDK plugins (Node.js) on your computer and serves the phone over your local network.
+- **Engine** (`engine/`, Rust): runs Elgato Stream Deck SDK plugins (Node.js or native executables, as each plugin's manifest declares) on your computer and serves the phone over your local network.
 - **Menu-bar app** (`engine/desktop/`, Swift/AppKit): shows the pairing QR, lists paired phones, manages start-at-login, Accessibility and updates.
 - **Packaging** (`engine/desktop/package.sh`, `appcast.sh`): builds the signed, notarized `DuoDeck.dmg` with the engine, Node and Sparkle inside.
 - **Catalogue** (`catalogue/`): the curated list of third-party plugins the phone can install.
@@ -19,9 +21,14 @@ You should not have to take our word for any of this; each claim points at the c
 - *QR:* the menu-bar app shows a QR with the engine's address, the SHA-256 fingerprint of its certificate and a one-time code (244 bits, valid 120 seconds, consumed by the first successful claim).
 - *Confirmation code:* a phone that found your Mac over Bonjour asks to pair. The Mac shows who is asking and a random 6-digit code **only in the menu-bar window**; you type it on the phone. The request lives 120 seconds, five wrong codes destroy it, and requests and wrong codes are rate-limited per source address.
 
-See [Pairing and devices](docs/PROTOCOL.md#pairing-and-devices) and [Pairing by confirmation code](docs/PROTOCOL.md#pairing-by-confirmation-code-v11).
+The two ways do **not** give the same protection against someone on your network:
 
-**TLS pinning.** The engine creates a self-signed certificate once and keeps it. The phone verifies the certificate's fingerprint from the QR **before sending any bytes**, so a rogue host on your Wi-Fi cannot impersonate your Mac, and normal CA validation is not relied on. Plain WS/HTTP exists only behind the `--insecure-dev` flag, which the packaged app never passes. Authentication is mandatory either way.
+- QR pairing is certificate-pinned from the first byte (see TLS pinning below).
+- Confirmation-code pairing is **trust on first use** on the local network. The phone has no certificate fingerprint to check, so a person who can actively intercept traffic on your Wi-Fi (a machine in the middle) could relay the pairing messages and, if you type the code into the phone, obtain the long-lived token. Use QR pairing, or compare the certificate fingerprint, on a network you do not trust. Binding the code to the certificate with a password-authenticated key exchange is designed in [docs/PROTOCOL.md](docs/PROTOCOL.md#planned-binding-the-confirmation-code-to-the-certificate) but not built yet.
+
+See [Pairing and devices](docs/PROTOCOL.md#pairing-and-devices) and [Pairing by confirmation code](docs/PROTOCOL.md#pairing-by-confirmation-code).
+
+**TLS pinning.** The engine creates a self-signed certificate once and keeps it. A phone paired by QR verifies the certificate's fingerprint from the QR **before sending any bytes**, so a rogue host on your Wi-Fi cannot impersonate your Mac, and normal CA validation is not relied on. After pairing, the phone keeps that pin. (A phone paired by confirmation code pins whatever certificate it saw first; see above.) Plain WS/HTTP exists only behind the `--insecure-dev` flag, which the packaged app never passes. Authentication is mandatory either way.
 
 **Revocation.** In the app (or from any paired phone) you can remove a phone. Its token stops working, its live connections close and queued input is refused. Pairing, claims and revocations are written to `security.log` without codes or tokens.
 
@@ -35,11 +42,11 @@ See [Pairing and devices](docs/PROTOCOL.md#pairing-and-devices) and [Pairing by 
 
 A paired phone is therefore trusted like a keyboard and mouse on your Mac: pair only phones you own, and remove ones you no longer use.
 
-**Plugins run with your user permissions.** A Stream Deck plugin is arbitrary Node.js code. The engine starts each one with a small environment allow-list (so your shell's exported keys and passwords are not inherited), a loopback-only plugin socket and a per-plugin registration token. Only install plugins you trust. Catalogue downloads are checked against a pinned SHA-256, extraction is capped in size and entry count, and paths are contained to the plugin's folder.
+**Plugins run with your user permissions.** A Stream Deck plugin is arbitrary code: Node.js, or a native executable for plugins that ship one. The engine starts each one with a small environment allow-list (so your shell's exported keys and passwords are not inherited), a loopback-only plugin socket and a per-plugin registration token. Only install plugins you trust. Catalogue downloads are checked against a pinned SHA-256, extraction is capped in size and entry count, and paths are contained to the plugin's folder.
 
 **Network exposure.** The phone API listens on port 7878 on your local network (change it with `--listen`) and advertises itself over Bonjour as `_duodeck._tcp`. The control channel the menu-bar app uses is on a separate loopback-only port behind a random bearer secret in a `0600` file; it is never routed on the LAN. Identity and pairing files live in `~/Library/Application Support/DuoDeck` with mode `0700`/`0600`.
 
-**Outbound traffic.** The engine makes requests only to fetch the plugin catalogue (embedded by default; `--catalogue` can point elsewhere) and to download plugins you ask to install. The menu-bar app checks for updates once a day through Sparkle. There is no analytics or telemetry code in this repository.
+**Outbound traffic.** The engine makes requests only to fetch the plugin catalogue (embedded by default; `--catalogue` can point elsewhere), to fetch the plugin icons the catalogue lists (PNG files from `raw.githubusercontent.com`, requested when the catalogue is opened) and to download plugins you ask to install. The menu-bar app checks for updates once a day through Sparkle. There is no analytics or telemetry code in this repository.
 
 **Updates.** Releases are signed with a Developer ID and notarized by Apple. The app updates itself with [Sparkle 2](https://sparkle-project.org): the app embeds an EdDSA public key and only installs update archives signed by the matching private key (held by the maintainers, never in this repository). Details and the release pipeline: [docs/DESKTOP-DISTRIBUTION.md](docs/DESKTOP-DISTRIBUTION.md).
 
@@ -70,7 +77,7 @@ cargo run --manifest-path engine/Cargo.toml -- --profile engine/examples/profile
 
 More: [engine/README.md](engine/README.md) (options, plugin install, test harnesses) and [engine/desktop/README.md](engine/desktop/README.md) (the menu-bar app).
 
-To build the distributable dmg yourself (ad-hoc signed unless you have a Developer ID): `engine/desktop/package.sh --version X.Y.Z --build N`. Your build will not be able to update to or from official releases, because it will not carry the project's signing keys.
+To build the distributable dmg yourself: `engine/desktop/package.sh --version X.Y.Z --build N`. It is ad-hoc signed and has automatic updates off; add `--sign developer-id --public-key <Sparkle EdDSA public key>` to sign with your own Developer ID. Your build will not be able to update to or from official releases, because it will not carry the project's signing keys.
 
 ## Layout
 

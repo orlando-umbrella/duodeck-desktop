@@ -1,4 +1,4 @@
-// Shared helpers for the v1.1 e2e scripts: a real engine child process, the desktop control socket
+// Shared helpers for the end-to-end scripts: a real engine child process, the desktop control socket
 // and a WebSocket client. Node 22+ (built-in WebSocket). Plain ws:// via --insecure-dev; the TLS pin
 // path is covered by test-pairing.mjs.
 import assert from 'node:assert/strict';
