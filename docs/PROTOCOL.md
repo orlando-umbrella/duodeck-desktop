@@ -246,7 +246,7 @@ file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME 
 the phone draws its own. The same fields are in `plugin.list`. Images are read once per installed
 plugin and cached, not on every `engine.info`.
 
-`builtins` contains every built-in action descriptor (nine); the same descriptors
+`builtins` contains every built-in action descriptor (eleven); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
 available only on macOS). Bundles installed from outside the engine are discovered at engine startup; plugins installed, updated or removed through the
@@ -276,6 +276,8 @@ emits a slot-keyed `alert`. They accept these settings:
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
+| `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
+| `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
@@ -288,6 +290,33 @@ a fixed AppKit JavaScript bridge script with numeric media-key constants.
 Failures include a diagnostic in `alert.message`; program actions have a 30s
 timeout. Successful input posting cannot verify that the foreground app handled
 it. Built-ins are not exposed through the legacy profile surface.
+
+#### Live tile values
+
+`cpu` and `now-playing` are keypad-only, macOS-only, need no Accessibility permission and take no
+settings. Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
+without a live value has no `value` key):
+
+| Action | `value` |
+|---|---|
+| `cpu` | `{ "kind": "cpu", "percent": 37.2 }`: busy share of all cores since the previous sample, 0–100, one decimal. |
+| `now-playing` | `{ "kind": "nowPlaying", "player": "Music" \| "Spotify", "title": "…", "artist": "…", "album": "…", "position": 83.4, "duration": 238.0, "playing": true, "art": "data:image/jpeg;base64,…" \| null }`. Nothing open, nothing playing, or Automation permission refused: `{ "kind": "nowPlaying", "playing": false, "title": null }`. |
+
+`position` and `duration` are seconds. The phone interpolates `position` while `playing`.
+`art` is JPEG or PNG, at most 256 KiB, else `null`; it is read once per track and repeated in each render.
+Key down on `now-playing` runs a fixed script that plays or pauses the playing player (Music or Spotify),
+otherwise the first one with a track; it never launches a player and no setting becomes script text. The
+first use asks for macOS Automation permission.
+
+Rates: each kind is sampled every 2 s. A render is sent when the value changed, and while a track plays
+also when the playhead jumps (a seek) and when 5 s have passed since the last render, so in practice
+every 6 s (the check runs on the 2 s poll). The CPU comes from `host_statistics`; the player from `osascript`.
+
+**Battery rule:** a kind is sampled only while at least one connected phone has a slot of that action in
+its current `slots.show`. With none visible the engine runs no timer, reads no counters and starts no
+`osascript`. A `slots.show` that adds such a slot gets its first render within about a second; removing the
+slot (or disconnecting) stops sampling at the next wake-up. A retained slot keeps its value across
+`slots.show`.
 
 ## Installed apps
 

@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 9] = [
+const ACTIONS: [(&str, &str); 11] = [
     ("open-link", "Open link"),
     ("open-app", "Open app"),
     ("shortcut", "Run Apple Shortcut"),
@@ -13,6 +13,8 @@ const ACTIONS: [(&str, &str); 9] = [
     ("volume", "System volume"),
     ("brightness", "Screen brightness"),
     ("scrub", "Media scrub"),
+    ("cpu", "CPU"),
+    ("now-playing", "Now playing"),
 ];
 /// Dial-only built-ins (`knobs.rs`); every other built-in is a key.
 fn is_dial(id: &str) -> bool {
@@ -316,6 +318,9 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
             );
             run("/usr/bin/osascript", &["-l", "JavaScript", "-e", &script]).await
         }
+        // The live value is sampled by `tiles`; the key itself does nothing.
+        "cpu" => Ok(()),
+        "now-playing" => crate::tiles::play_pause().await,
         _ => bail!("unknown built-in action"),
     }
 }

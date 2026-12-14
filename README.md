@@ -36,7 +36,7 @@ See [Pairing and devices](docs/PROTOCOL.md#pairing-and-devices) and [Pairing by 
 
 - press buttons that run installed plugin actions;
 - act as a trackpad and keyboard: move the pointer, click, scroll, type text and send key combinations (`pointer.*` and `key.*` in the protocol). These need the Accessibility permission and are ignored without it;
-- use six built-in actions: open an http(s) link, open an app by bundle id (chosen from the installed-apps list), run an Apple Shortcut by name, paste text, send a hotkey and send a media key. These use fixed executables and argument arrays, never a shell. Paste, hotkey and media need the macOS **Accessibility** permission, which you grant yourself in System Settings;
+- use eleven built-in actions: open an http(s) link, open an app by bundle id (chosen from the installed-apps list), run an Apple Shortcut by name, paste text, send a hotkey, send a media key, three dials (system volume, screen brightness, media scrub) and two live tiles (CPU use and the current Music or Spotify track); dials and tiles are sampled only while a phone shows them. These use fixed executables and argument arrays, never a shell. Paste, hotkey and media need the macOS **Accessibility** permission, which you grant yourself in System Settings;
 - list the apps installed on the Mac (names and icons) so you can pick one to open;
 - install, update and remove plugins from the [catalogue](catalogue/).
 

@@ -444,7 +444,7 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
     assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
     assert_eq!(info["plugins"][0]["connected"], false);
     assert!(info["permissions"]["accessibility"].is_boolean());
-    assert_eq!(info["builtins"].as_array().unwrap().len(), 9);
+    assert_eq!(info["builtins"].as_array().unwrap().len(), 11);
     let (plugin, _rx) = mpsc::unbounded_channel();
     shared
         .lock()
@@ -1525,4 +1525,105 @@ fn first_party_dials_are_encoder_only_and_sampled_only_while_visible() {
     )
     .unwrap();
     assert!(host.visible_knobs().is_empty());
+}
+
+struct FakeSource {
+    cpu_reads: std::sync::atomic::AtomicU32,
+    player_reads: std::sync::atomic::AtomicU32,
+}
+impl crate::tiles::Source for FakeSource {
+    fn cpu_ticks(&self) -> Option<crate::tiles::Ticks> {
+        // every read: 50 busy and 50 idle ticks more, so the busy share is 50 %
+        let n = self
+            .cpu_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        Some([50 * n, 0, 50 * n, 0])
+    }
+    fn now_playing(&self) -> crate::tiles::Fut<Option<crate::tiles::Track>> {
+        self.player_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            crate::tiles::parse_track(
+                r#"{"player":"Music","title":"Song","artist":"A","album":"B","position":10,"duration":200,"playing":true,"trackId":"1"}"#,
+            )
+        })
+    }
+    fn artwork(&self, _: &crate::tiles::Track) -> crate::tiles::Fut<Option<String>> {
+        Box::pin(async { Some("data:image/png;base64,AA==".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn tile_slots_render_live_values_only_while_shown() {
+    use std::{sync::atomic::Ordering::SeqCst, time::Duration};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(tokio::sync::Mutex::new(host));
+    let source = Arc::new(FakeSource {
+        cpu_reads: 0.into(),
+        player_reads: 0.into(),
+    });
+    let task = tokio::spawn(crate::tiles::run(
+        shared.clone(),
+        source.clone(),
+        crate::tiles::Timing {
+            period: Duration::from_millis(40),
+            settle: Duration::ZERO,
+        },
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let tile = |id: &str, position: usize, action: &str| {
+        let mut slot = visible(id, position, 0);
+        slot["action"] = json!(format!("com.duodeck.computer.{action}"));
+        slot
+    };
+    // Nothing visible: nothing sampled, however long we wait.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(source.cpu_reads.load(SeqCst), 0);
+    show(
+        &mut *shared.lock().await,
+        &tx,
+        json!([tile("cpu", 0, "cpu"), tile("np", 1, "now-playing")]),
+    )
+    .unwrap();
+    let mut cpu = None;
+    let mut now_playing = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while cpu.is_none() || now_playing.is_none() {
+        let msg = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("no value rendered")
+            .unwrap();
+        if msg["type"] == "slot.render" && msg["data"]["value"].is_object() {
+            match msg["data"]["slotId"].as_str().unwrap() {
+                "cpu" => cpu = Some(msg["data"]["value"].clone()),
+                _ => now_playing = Some(msg["data"]["value"].clone()),
+            }
+        }
+    }
+    let (cpu, now_playing) = (cpu.unwrap(), now_playing.unwrap());
+    assert_eq!(cpu["kind"], "cpu");
+    assert_eq!(cpu["percent"], 50.0);
+    assert_eq!(now_playing["kind"], "nowPlaying");
+    assert_eq!(now_playing["title"], "Song");
+    assert_eq!(now_playing["art"], "data:image/png;base64,AA==");
+    // An unchanged now-playing reading is not re-sent: only cpu renders (if its value moved) follow.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while let Ok(msg) = rx.try_recv() {
+        assert_ne!(
+            msg["data"]["slotId"], "np",
+            "unchanged track re-rendered: {msg}"
+        );
+    }
+    // Hiding both stops all sampling.
+    show(&mut *shared.lock().await, &tx, json!([])).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (cpu_reads, player_reads) = (
+        source.cpu_reads.load(SeqCst),
+        source.player_reads.load(SeqCst),
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(source.cpu_reads.load(SeqCst), cpu_reads);
+    assert_eq!(source.player_reads.load(SeqCst), player_reads);
+    task.abort();
 }
