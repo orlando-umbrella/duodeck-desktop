@@ -471,10 +471,13 @@ finishes. At most 4 plugin requests per connection run at once; the fifth gets
 | Type | Direction | Payload |
 |---|---|---|
 | `plugin.catalogue` | request | `{}` → `{ "schemaVersion": 1, "updatedAt": "…", "plugins": [ … ] }` matching `catalogue/schema.json`. Each plugin may carry `icon`: its own icon as a PNG data URI. The catalogue file stores no images, only `iconUrl` (a PNG in the plugin's repository pinned to a commit, `catalogue/tools/resolve-icon-urls.mjs`); the engine fills `icon` in per request, from the installed bundle when the plugin is installed, else from its on-disk cache, else by downloading `iconUrl` once (5 s, at most 256 KiB, PNG only). A plugin whose icon cannot be fetched has no `icon`. The app shows it in marketplace rows and detail and on the action picker's rows |
-| `plugin.list` | request | `{}` → `{ "plugins": [ { "id": "…", "name": "…", "version": "…", "connected": true, "builtin": false, "actions": [ … ] } ] }` |
+| `plugin.list` | request | `{}` → `{ "plugins": [ { "id": "…", "name": "…", "version": "…", "connected": true, "builtin": false, "sideloaded": false, "sha256": null, "actions": [ … ] } ] }`. `sideloaded`: the bundle came from a phone, not the catalogue, and `sha256` is its archive's hash; `engine.info` carries `sideloaded` too |
 | `plugin.install` | request | `{ "id": "com.ntanis.essentials-for-spotify" }` → `{ "id": "…", "version": "…", "installed": true }` |
 | `plugin.update` | request | `{ "id": "com.ntanis.essentials-for-spotify" }` → `{ "id": "…", "previousVersion": "…", "version": "…", "updated": true }` (or `{ "id": "…", "version": "…", "updated": false }` when already current) |
 | `plugin.remove` | request | `{ "id": "com.ntanis.essentials-for-spotify" }` → `{ "id": "…", "removed": true }` |
+| `plugin.upload.start` | request | `{ "sizeBytes": 123456, "sha256": "<64 hex>" }` → `{ "uploadId": "…", "chunkBytes": 1048576 }`. See [Plugin files from the phone](#plugin-files-from-the-phone) |
+| `plugin.upload.chunk` | request | `{ "uploadId": "…", "offset": 0, "data": "<base64>" }` → `{ "received": 1048576 }` |
+| `plugin.sideload` | request | `{ "uploadId": "…", "sha256": "<64 hex>", "replace": false }` → `{ "id": "…", "version": "…", "installed": true, "updated": false, "sideloaded": true, "sha256": "<64 hex>" }` |
 | `plugin.progress` | event | `{ "id": "…", "stage": "downloading" \| "verifying" \| "extracting" \| "starting", "bytesDownloaded": 1024, "totalBytes": 4096, "percent": 25 }` (byte/percent fields are present during `downloading` and `verifying`) |
 | `plugin.installed` | event | `{ "id": "…", "version": "…", "updated": false }` (includes `"previousVersion"` when `updated` is `true`) |
 | `plugin.removed` | event | `{ "id": "…" }` |
@@ -507,8 +510,37 @@ Security and lifecycle rules:
 - Error codes returned on `ok: false`: `invalid_request`, `not_found`,
   `already_installed`, `unsupported_os`, `unsupported_runtime`,
   `catalogue_unavailable`, `download_failed`, `checksum_mismatch`,
-  `install_failed`, `busy`. A failed `plugin.update` restores and relaunches the
+  `install_failed`, `busy`, and for plugin files `too_large`, `invalid_plugin`, `protected_plugin`. A failed `plugin.update` restores and relaunches the
   previous version.
+
+### Plugin files from the phone
+
+A person can open a `.streamDeckPlugin` file on the phone and install it on a paired computer. Nobody at DuoDeck reviewed
+such a file, so the phone must say so before it sends one. An engine that accepts them reports
+`"pluginUpload": { "maxBytes": 67108864 }` in `engine.info`; without it the phone asks for a Mac update.
+
+1. `plugin.upload.start` announces the size (at most `maxBytes`, else `too_large`) and the SHA-256. One upload per
+   connection: a new one replaces it. An upload belongs to its connection and dies with it, or after 15 minutes.
+2. `plugin.upload.chunk` sends the bytes in order, at most `chunkBytes` raw bytes each, waiting for each answer. A chunk at
+   the wrong `offset`, too large or beyond the announced size ends the upload.
+3. `plugin.sideload` names the upload and the SHA-256 again. The engine hashes what it received; the two must match
+   (`checksum_mismatch`). The answer echoes the hash.
+
+After that a plugin file takes the same path as a catalogue install: the same zip limits and path containment, staging,
+manifest validation, launch, environment and removal (`plugin.remove`). In addition:
+
+- A manifest or Node.js code that is not text is an encrypted Elgato Marketplace (DRM) package: `protected_plugin`. The
+  engine never tries to decrypt one.
+- A manifest whose `OS` list leaves out the computer's system is `unsupported_os`. Any other unusable archive or manifest
+  (HTML runtime included) is `invalid_plugin`.
+- `com.duodeck.*` ids are reserved for DuoDeck's own plugins.
+- If the plugin is already installed the answer is `already_installed`, unless `replace` is `true`; then it is
+  swapped like an update and the old version comes back if the new one does not start.
+- The bundle keeps a marker with the archive's SHA-256 (`.duodeck-sideloaded.json`), reported as `sideloaded`.
+  `plugin.update` replaces a side-loaded copy with the catalogue's version when the catalogue has that id.
+
+A side-loaded plugin is ordinary code running as the computer's user, exactly like a plugin installed by hand. Only a
+paired phone can send one.
 
 ## Declared settings and faces
 

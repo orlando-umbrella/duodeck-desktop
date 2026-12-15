@@ -1,5 +1,6 @@
 pub mod catalogue;
 pub mod remote;
+pub mod sideload;
 pub mod signature;
 
 use crate::{
@@ -52,6 +53,7 @@ pub struct Installer {
     pub children: Arc<Mutex<HashMap<String, Child>>>,
     pub client: reqwest::Client,
     install_lock: Arc<Mutex<()>>,
+    uploads: Mutex<HashMap<String, sideload::Upload>>,
 }
 
 impl Installer {
@@ -71,6 +73,7 @@ impl Installer {
             children: Arc::new(Mutex::new(HashMap::new())),
             client,
             install_lock: Arc::new(Mutex::new(())),
+            uploads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -117,6 +120,9 @@ impl Installer {
                 | "plugin.install"
                 | "plugin.remove"
                 | "plugin.update"
+                | "plugin.upload.start"
+                | "plugin.upload.chunk"
+                | "plugin.sideload"
         )
     }
 
@@ -145,6 +151,9 @@ impl Installer {
             "plugin.install" => self.handle_install(shared, tx, &msg["params"]).await,
             "plugin.remove" => self.handle_remove(shared, tx, &msg["params"]).await,
             "plugin.update" => self.handle_update(shared, tx, &msg["params"]).await,
+            "plugin.upload.start" => self.handle_upload_start(tx, &msg["params"]).await,
+            "plugin.upload.chunk" => self.handle_upload_chunk(tx, &msg["params"]).await,
+            "plugin.sideload" => self.handle_sideload(shared, tx, &msg["params"]).await,
             _ => unreachable!(),
         };
         match res {
@@ -237,25 +246,41 @@ impl Installer {
         let entry = self.lookup_installable(&id).await?;
         let (staged_dir, staged_bundle) = self.download_and_stage(&entry, tx).await?;
 
-        let target_dir = self.plugin_dir.join(format!("{}.sdPlugin", entry.id));
+        let version = self
+            .install_staged(shared, tx, &entry.id, &staged_dir, &staged_bundle)
+            .await?;
+        Ok(json!({ "id": entry.id, "version": version, "installed": true }))
+    }
+
+    /// Moves a staged, validated bundle into place, loads and launches it. Catalogue installs and
+    /// side-loaded files both end here. The caller holds `install_lock`.
+    async fn install_staged(
+        &self,
+        shared: &Arc<Mutex<Host>>,
+        tx: &Sender,
+        id: &str,
+        staged_dir: &Path,
+        staged_bundle: &Path,
+    ) -> std::result::Result<String, ApiError> {
+        let target_dir = self.plugin_dir.join(format!("{id}.sdPlugin"));
         if target_dir.exists() {
-            let _ = fs::remove_dir_all(&staged_dir);
+            let _ = fs::remove_dir_all(staged_dir);
             return Err(ApiError::new(
                 "already_installed",
-                format!("bundle directory already exists for {}", entry.id),
+                format!("bundle directory already exists for {id}"),
             ));
         }
 
-        if let Err(e) = fs::rename(&staged_bundle, &target_dir) {
-            let _ = fs::remove_dir_all(&staged_dir);
+        if let Err(e) = fs::rename(staged_bundle, &target_dir) {
+            let _ = fs::remove_dir_all(staged_dir);
             return Err(ApiError::new(
                 "install_failed",
                 format!("move staged plugin into place: {e}"),
             ));
         }
-        let _ = fs::remove_dir_all(&staged_dir);
+        let _ = fs::remove_dir_all(staged_dir);
 
-        emit_progress(tx, &entry.id, "starting", None, None, None);
+        emit_progress(tx, id, "starting", None, None, None);
 
         let plugin = match Plugin::discover_one(&target_dir) {
             Ok(p) => p,
@@ -280,7 +305,7 @@ impl Installer {
                     .insert(plugin.manifest.uuid.clone(), child);
             }
             Err(e) => {
-                shared.lock().await.remove_plugin(&entry.id);
+                shared.lock().await.remove_plugin(id);
                 let _ = fs::remove_dir_all(&target_dir);
                 return Err(ApiError::new(
                     "install_failed",
@@ -291,10 +316,10 @@ impl Installer {
 
         let _ = tx.send(json!({
             "type": "plugin.installed",
-            "data": { "id": entry.id, "version": version, "updated": false }
+            "data": { "id": id, "version": version, "updated": false }
         }));
 
-        Ok(json!({ "id": entry.id, "version": version, "installed": true }))
+        Ok(version)
     }
 
     async fn handle_remove(
@@ -361,7 +386,8 @@ impl Installer {
 
         let entry = self.lookup_installable(&id).await?;
         let previous_version = existing.manifest.version.clone();
-        if previous_version == entry.version {
+        // A side-loaded copy is always replaced by the reviewed one, whatever version it claims.
+        if previous_version == entry.version && existing.sideloaded.is_none() {
             return Ok(json!({
                 "id": entry.id,
                 "version": entry.version,
@@ -371,44 +397,67 @@ impl Installer {
 
         let (staged_dir, staged_bundle) = self.download_and_stage(&entry, tx).await?;
 
-        self.stop_plugin(&id).await;
+        let version = self
+            .replace_staged(shared, tx, &existing, &staged_dir, &staged_bundle)
+            .await?;
+        Ok(json!({
+            "id": entry.id,
+            "previousVersion": previous_version,
+            "version": version,
+            "updated": true
+        }))
+    }
+
+    /// Swaps an installed plugin for a staged, validated bundle with the same id; the previous one
+    /// comes back if the new one does not load or launch. The caller holds `install_lock`.
+    async fn replace_staged(
+        &self,
+        shared: &Arc<Mutex<Host>>,
+        tx: &Sender,
+        existing: &Plugin,
+        staged_dir: &Path,
+        staged_bundle: &Path,
+    ) -> std::result::Result<String, ApiError> {
+        let id = existing.manifest.uuid.as_str();
+        let previous_version = existing.manifest.version.clone();
+        self.stop_plugin(id).await;
         // The old process's socket cleans up asynchronously; free the id and close its
         // inspectors now so the new process can register without being rejected.
-        shared.lock().await.drop_plugin_connection(&id);
-        let backup_dir =
-            self.plugin_dir
-                .join(format!(".backup-{}-{}", entry.id, uuid::Uuid::new_v4()));
-        let target_dir = self.plugin_dir.join(format!("{}.sdPlugin", entry.id));
+        shared.lock().await.drop_plugin_connection(id);
+        let backup_dir = self
+            .plugin_dir
+            .join(format!(".backup-{id}-{}", uuid::Uuid::new_v4()));
+        let target_dir = self.plugin_dir.join(format!("{id}.sdPlugin"));
 
         if existing.root.exists()
             && let Err(e) = fs::rename(&existing.root, &backup_dir)
         {
-            let _ = fs::remove_dir_all(&staged_dir);
-            self.restart_previous(shared, &existing).await;
+            let _ = fs::remove_dir_all(staged_dir);
+            self.restart_previous(shared, existing).await;
             return Err(ApiError::new(
                 "install_failed",
                 format!("backup existing plugin: {e}"),
             ));
         }
 
-        if let Err(e) = fs::rename(&staged_bundle, &target_dir) {
-            self.roll_back_update(shared, &existing, &backup_dir, &target_dir)
+        if let Err(e) = fs::rename(staged_bundle, &target_dir) {
+            self.roll_back_update(shared, existing, &backup_dir, &target_dir)
                 .await;
-            let _ = fs::remove_dir_all(&staged_dir);
+            let _ = fs::remove_dir_all(staged_dir);
             return Err(ApiError::new(
                 "install_failed",
                 format!("replace plugin bundle: {e}"),
             ));
         }
-        let _ = fs::remove_dir_all(&staged_dir);
+        let _ = fs::remove_dir_all(staged_dir);
 
-        emit_progress(tx, &entry.id, "starting", None, None, None);
+        emit_progress(tx, id, "starting", None, None, None);
 
         // The previous bundle is kept until the new one has loaded and launched.
         let plugin = match Plugin::discover_one(&target_dir) {
             Ok(p) => p,
             Err(e) => {
-                self.roll_back_update(shared, &existing, &backup_dir, &target_dir)
+                self.roll_back_update(shared, existing, &backup_dir, &target_dir)
                     .await;
                 return Err(ApiError::new(
                     "install_failed",
@@ -420,7 +469,7 @@ impl Installer {
         let child = match spawn_plugin(&plugin, self.plugin_port) {
             Ok(child) => child,
             Err(e) => {
-                self.roll_back_update(shared, &existing, &backup_dir, &target_dir)
+                self.roll_back_update(shared, existing, &backup_dir, &target_dir)
                     .await;
                 return Err(ApiError::new(
                     "install_failed",
@@ -439,19 +488,14 @@ impl Installer {
         let _ = tx.send(json!({
             "type": "plugin.installed",
             "data": {
-                "id": entry.id,
+                "id": id,
                 "version": version,
                 "previousVersion": previous_version,
                 "updated": true
             }
         }));
 
-        Ok(json!({
-            "id": entry.id,
-            "previousVersion": previous_version,
-            "version": version,
-            "updated": true
-        }))
+        Ok(version)
     }
 
     /// Puts the previous bundle back and relaunches it after a failed update.
@@ -843,6 +887,23 @@ fn extract_zip_safely(archive_path: &Path, dest: &Path) -> Result<()> {
     extract_zip_limited(archive_path, dest, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
 }
 
+/// Where an entry goes inside the destination; `None` when it would leave it. Old Windows tools write `\\` between folders.
+fn entry_path(name: &str) -> Option<PathBuf> {
+    let name = name.replace('\\', "/");
+    if name.contains('\0') || name.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let path = PathBuf::from(name);
+    path.components()
+        .all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+        .then_some(path)
+}
+
 /// The catalogue SHA-256 vouches for the archive, not for what it expands to: cap both the entry
 /// count and the bytes actually written (declared sizes can lie).
 fn extract_zip_limited(
@@ -863,7 +924,7 @@ fn extract_zip_limited(
     let mut written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let Some(rel_path) = entry.enclosed_name() else {
+        let Some(rel_path) = entry_path(entry.name()) else {
             bail!("archive entry escapes destination: {}", entry.name());
         };
         // Skip macOS AppleDouble / Finder metadata directories.

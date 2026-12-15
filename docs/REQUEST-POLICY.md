@@ -18,6 +18,11 @@ triage has accepted.
 2. **Description** → we build it ourselves as a first-party action when it fits the product and is safe; otherwise we decline
    with a short, polite reason the person can see in My requests.
 
+Someone who opens a plugin file in the app can also **suggest it for the catalogue**. The request then carries the plugin's
+id, version, SHA-256 and, when known, its source link (`metadata.category` = `catalogue_candidate`). It is judged by path 1:
+the review is of the file with that hash, taken from a public source with a licence. Having installed a file says nothing
+about its review.
+
 ## Never built or listed (decline)
 
 - **Harm to other people:** spying on or tracking someone else, covert recording, stalkerware, doxxing, harassment or
