@@ -1,9 +1,16 @@
 //! First-party dial actions on this Mac: system volume, screen brightness, media scrub.
 //!
+//! The volume action also runs as **keys** (`mode` setting: mute, up, down), so this module is also the
+//! key face sampler for volume keys.
+//!
 //! Their live values are sampled **only while a phone shows the slot** (`slots.show` is the visible set):
-//! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate or push is
-//! applied at once and wakes the sampler, which is the only writer of the dial's feedback, so a change made
-//! on the Mac itself (keyboard, menu bar, another app) reaches the phone on the next sample.
+//! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate, push or
+//! key press is applied at once and wakes the sampler, which is the only writer of the dial's feedback
+//! and the key's face value, so a change made on the Mac itself (keyboard, menu bar, another app)
+//! reaches the phone on the next sample.
+//!
+//! Volume is read and written through an [`AudioSink`], so tests drive keys and dials with a fake
+//! instead of Core Audio; the engine wires [`CoreAudioSink`].
 //!
 //! Only public APIs are used, except brightness, which has no public API on Apple Silicon: it loads
 //! `DisplayServices` (a private framework, stable since macOS 10.12) at run time with `dlopen`, so a Mac
@@ -11,7 +18,7 @@
 use crate::host::Host;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
 /// Wakes the sampler: a slot became visible.
@@ -19,10 +26,31 @@ pub static WAKE: Notify = Notify::const_new();
 /// Asks the sampler to read now, ahead of its schedule: a dial was turned or pushed.
 static POKE: Notify = Notify::const_new();
 
-/// Percent a volume or brightness dial moves per detent.
+/// Percent a volume or brightness dial moves per detent, and a volume key per press.
 const STEP_PERCENT: f64 = 5.0;
 /// Seconds a scrub dial seeks per detent.
 const STEP_SECONDS: i64 = 5;
+
+/// What a volume key does: `mute` toggles mute, `up` and `down` step the level by 5 %.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VolumeMode {
+    Mute,
+    Up,
+    Down,
+}
+/// The `mode` setting of a volume key: mute (the default when the setting is absent), up or down.
+/// Any other value, including a non-string, is refused.
+pub fn volume_mode(settings: &Value) -> Result<VolumeMode> {
+    let Some(mode) = settings.get("mode").filter(|mode| !mode.is_null()) else {
+        return Ok(VolumeMode::Mute);
+    };
+    match mode.as_str() {
+        Some("mute") => Ok(VolumeMode::Mute),
+        Some("up") => Ok(VolumeMode::Up),
+        Some("down") => Ok(VolumeMode::Down),
+        _ => bail!("mode must be mute, up or down"),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -112,17 +140,75 @@ pub fn clock(seconds: f64) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
-#[cfg(target_os = "macos")]
 fn percent(level: f64) -> String {
     format!("{}%", (level * 100.0).round() as i64)
 }
 
-/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the system calls can block.
-pub async fn rotate(kind: Kind, ticks: i64) -> Result<()> {
+// ---- the audio sink ---------------------------------------------------------------------------------------
+
+/// What the sink reads: the output device's level (0..1), or `None` when it has no volume control
+/// (HDMI, some DACs), and whether it is muted.
+#[derive(Clone, PartialEq, Debug)]
+pub struct VolumeState {
+    pub level: Option<f64>,
+    pub muted: bool,
+}
+/// A volume state as the dial's strip line: the exact text the volume dial has always shown.
+pub fn volume_reading(state: &VolumeState) -> Reading {
+    match state.level {
+        None => Reading::none("No volume control"),
+        Some(_) if state.muted => Reading {
+            value: "Muted".into(),
+            level: Some(0.0),
+        },
+        Some(level) => Reading {
+            value: percent(level),
+            level: Some(level),
+        },
+    }
+}
+/// A volume state as a key face: the live muted state and the level percentage (`null` without a control).
+pub fn volume_value(state: &VolumeState) -> Value {
+    json!({"kind":"volume","muted":state.muted,
+        "percent": state.level.map(|level| (level * 100.0).round() as i64)})
+}
+
+/// Where volume readings and writes go. The engine wires [`CoreAudioSink`]; tests inject a fake, so
+/// keys and dials run with no real audio.
+pub trait AudioSink: Send + Sync + 'static {
+    /// The default output device's volume.
+    fn volume(&self) -> Result<VolumeState>;
+    /// Moves the level by a signed fraction of full scale; turning up from muted unmutes.
+    fn step_volume(&self, delta: f64) -> Result<()>;
+    /// Flips mute.
+    fn toggle_mute(&self) -> Result<()>;
+}
+/// The production sink: the default output device through Core Audio.
+pub struct CoreAudioSink;
+impl AudioSink for CoreAudioSink {
+    fn volume(&self) -> Result<VolumeState> {
+        mac::volume()
+    }
+    fn step_volume(&self, delta: f64) -> Result<()> {
+        mac::step_volume(delta)
+    }
+    fn toggle_mute(&self) -> Result<()> {
+        mac::toggle_mute()
+    }
+}
+/// The sink the engine's own callers use; its tests pass a fake instead.
+pub fn core_audio() -> Arc<dyn AudioSink> {
+    Arc::new(CoreAudioSink)
+}
+
+/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the sink can block.
+pub async fn rotate(kind: Kind, ticks: i64, sink: &Arc<dyn AudioSink>) -> Result<()> {
     let ticks = ticks.clamp(-1000, 1000);
     match kind {
         Kind::Volume => {
-            blocking(move || mac::step_volume(ticks as f64 * STEP_PERCENT / 100.0)).await
+            let delta = ticks as f64 * STEP_PERCENT / 100.0;
+            let sink = sink.clone();
+            blocking(move || sink.step_volume(delta)).await
         }
         Kind::Brightness => {
             blocking(move || mac::step_brightness(ticks as f64 * STEP_PERCENT / 100.0)).await
@@ -133,12 +219,26 @@ pub async fn rotate(kind: Kind, ticks: i64) -> Result<()> {
     }
 }
 /// Pushes the dial: mute for volume, play/pause for scrub.
-pub async fn push(kind: Kind) -> Result<()> {
+pub async fn push(kind: Kind, sink: &Arc<dyn AudioSink>) -> Result<()> {
     match kind {
-        Kind::Volume => blocking(mac::toggle_mute).await,
+        Kind::Volume => {
+            let sink = sink.clone();
+            blocking(move || sink.toggle_mute()).await
+        }
         Kind::Brightness => Ok(()),
         Kind::Scrub => scrub_command("toggle()").await.map(|_| ()),
     }
+}
+/// A volume key press: `mute` flips mute, `up` and `down` step the level by 5 %. The sampler is poked
+/// so the key's face (and any visible dial) follow the press at once, not on the next schedule.
+pub async fn press_volume(mode: VolumeMode, sink: Arc<dyn AudioSink>) -> Result<()> {
+    let pressed = match mode {
+        VolumeMode::Mute => blocking(move || sink.toggle_mute()).await,
+        VolumeMode::Up => blocking(move || sink.step_volume(STEP_PERCENT / 100.0)).await,
+        VolumeMode::Down => blocking(move || sink.step_volume(-STEP_PERCENT / 100.0)).await,
+    };
+    POKE.notify_one();
+    pressed
 }
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(f)).await {
@@ -147,13 +247,31 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     }
 }
 
-pub async fn sample(kind: Kind) -> Reading {
-    let reading = match kind {
-        Kind::Volume => blocking(mac::volume).await,
-        Kind::Brightness => blocking(mac::brightness).await,
-        Kind::Scrub => scrub_reading().await,
-    };
-    reading.unwrap_or_else(|_| Reading::none("Unavailable"))
+/// One sink read as both a dial reading and a key face; a refusal is the dial's "Unavailable" and a
+/// face with no percentage.
+async fn read_volume(sink: &Arc<dyn AudioSink>) -> (Reading, Value) {
+    let sink = sink.clone();
+    match blocking(move || sink.volume()).await {
+        Ok(state) => (volume_reading(&state), volume_value(&state)),
+        Err(_) => (
+            Reading::none("Unavailable"),
+            volume_value(&VolumeState {
+                level: None,
+                muted: false,
+            }),
+        ),
+    }
+}
+pub async fn sample(kind: Kind, sink: &Arc<dyn AudioSink>) -> Reading {
+    match kind {
+        Kind::Volume => read_volume(sink).await.0,
+        Kind::Brightness => blocking(mac::brightness)
+            .await
+            .unwrap_or_else(|_| Reading::none("Unavailable")),
+        Kind::Scrub => scrub_reading()
+            .await
+            .unwrap_or_else(|_| Reading::none("Unavailable")),
+    }
 }
 
 // ---- media scrub: Music and Spotify through their public scripting interfaces -----------------------------
