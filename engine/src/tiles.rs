@@ -36,6 +36,7 @@ pub enum Kind {
     Battery,
     Network,
     NowPlaying,
+    Appearance,
 }
 impl Kind {
     pub fn of(action: &str) -> Option<Kind> {
@@ -49,6 +50,7 @@ impl Kind {
             "battery" => Some(Kind::Battery),
             "network" => Some(Kind::Network),
             "now-playing" => Some(Kind::NowPlaying),
+            "appearance" => Some(Kind::Appearance),
             _ => None,
         }
     }
@@ -207,6 +209,10 @@ pub fn battery_value(battery: Option<Battery>) -> Value {
 pub fn network_value(down: f64, up: f64) -> Value {
     json!({"kind":"network","downBps":down,"upBps":up})
 }
+/// The Mac's appearance as a tile value; `dark` is the current interface style.
+pub fn appearance_value(dark: bool) -> Value {
+    json!({"kind":"appearance","mode": if dark {"dark"} else {"light"}})
+}
 
 /// One reading of the player the script chose.
 #[derive(Clone, PartialEq, Debug)]
@@ -312,6 +318,10 @@ pub trait Source: Send + Sync + 'static {
     fn now_playing(&self) -> Fut<Option<Track>>;
     /// The track's artwork as a `data:` URL; called only when the track changed.
     fn artwork(&self, track: &Track) -> Fut<Option<String>>;
+    /// The Mac's appearance (true = dark mode); light when the source cannot read it.
+    fn appearance(&self) -> Fut<bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// Reads one kind at a time and remembers what it needs between reads.
@@ -350,6 +360,7 @@ impl Sampler {
             Kind::Battery => battery_value(self.source.battery().await),
             Kind::Network => self.read_network().await,
             Kind::NowPlaying => self.read_now_playing().await,
+            Kind::Appearance => appearance_value(self.source.appearance().await),
         }
     }
     async fn read_cpu(&mut self) -> Value {
@@ -653,6 +664,10 @@ impl Source for MacSource {
             let output = osascript(&["-l", "JavaScript", "-e", PLAYER_SCRIPT, "read"]).await?;
             parse_track(&output)
         })
+    }
+    fn appearance(&self) -> Fut<bool> {
+        // The same fixed command the runner seam builds; a light Mac has no key, so a failed read is light.
+        Box::pin(async { crate::computer::appearance(&crate::computer::System).await })
     }
     fn artwork(&self, track: &Track) -> Fut<Option<String>> {
         let (player, url, http) = (

@@ -1,9 +1,10 @@
 //! Computer actions use fixed programs and argument arrays, never a shell.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::{future::Future, pin::Pin};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 15] = [
+const ACTIONS: [(&str, &str); 16] = [
     ("open-link", "Open link"),
     ("open-app", "Open app"),
     ("shortcut", "Run Apple Shortcut"),
@@ -19,6 +20,7 @@ const ACTIONS: [(&str, &str); 15] = [
     ("battery", "Battery"),
     ("network", "Network"),
     ("now-playing", "Now playing"),
+    ("appearance", "Appearance"),
 ];
 /// Dial-only built-ins (`knobs.rs`); every other built-in is a key.
 fn is_dial(id: &str) -> bool {
@@ -212,6 +214,9 @@ fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("{field} must be a nonempty string"))
 }
 async fn run(program: &str, args: &[&str]) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("computer actions require macOS");
+    }
     let mut command = Command::new(program);
     command
         .args(args)
@@ -227,13 +232,79 @@ async fn run(program: &str, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-pub async fn execute(action: &str, settings: &Value) -> Result<()> {
-    execute_with_accessibility(action, settings, accessibility()).await
+// ---- appearance (Light/Dark) -----------------------------------------------------------------------------
+
+/// Toggles the appearance through System Events; `osascript` triggers the macOS Automation prompt
+/// (for System Events) once, on the first run.
+const APPEARANCE_TOGGLE: (&str, &[&str]) = (
+    "/usr/bin/osascript",
+    &[
+        "-e",
+        "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode",
+    ],
+);
+/// `defaults read -g AppleInterfaceStyle` prints `Dark` in dark mode; a light Mac has no such key at
+/// all, so a failed read means light.
+const APPEARANCE_STYLE: (&str, &[&str]) =
+    ("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]);
+
+/// What one runner command returned: the program's output, or `None` when it failed or timed out.
+pub(crate) type Output = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
+/// Where the appearance commands run: the real [`System`] spawns a fixed program with an argument
+/// array (no shell); tests record the argv and answer from a script of outputs.
+pub(crate) trait Runner: Send + Sync {
+    fn capture(&self, program: &str, args: &[&str]) -> Output;
 }
-async fn execute_with_accessibility(action: &str, settings: &Value, trusted: bool) -> Result<()> {
-    if !cfg!(target_os = "macos") {
-        bail!("computer actions require macOS");
+
+/// The real runner; a 30 s timeout, like every other program action.
+pub(crate) struct System;
+impl Runner for System {
+    fn capture(&self, program: &str, args: &[&str]) -> Output {
+        // Owned copies: the future outlives the caller's borrows.
+        let program = program.to_owned();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Box::pin(async move {
+            let mut command = Command::new(&program);
+            command
+                .args(&args)
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let output =
+                tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+                    .await
+                    .ok()?
+                    .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        })
     }
+}
+
+/// The Mac's current appearance: true = dark. `Dark` means dark; a missing key means light.
+pub fn parse_appearance(output: Option<&str>) -> bool {
+    output.is_some_and(|out| out.trim() == "Dark")
+}
+
+/// Reads the current appearance through `runner`.
+pub async fn appearance(runner: &dyn Runner) -> bool {
+    parse_appearance(
+        runner
+            .capture(APPEARANCE_STYLE.0, APPEARANCE_STYLE.1)
+            .await
+            .as_deref(),
+    )
+}
+
+pub async fn execute(action: &str, settings: &Value) -> Result<()> {
+    execute_for(action, settings, accessibility(), &System).await
+}
+/// `trusted` is the sampled macOS Accessibility state; `runner` is where the appearance commands run
+/// (the real [`System`] process spawn, or a fake in tests).
+async fn execute_for(action: &str, settings: &Value, trusted: bool, runner: &dyn Runner) -> Result<()> {
     let kind = action
         .strip_prefix(&format!("{PLUGIN_ID}."))
         .context("unknown built-in action")?;
@@ -325,6 +396,10 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
         // The live value is sampled by `tiles`; the key itself does nothing.
         "cpu" | "memory" | "disk" | "battery" | "network" => Ok(()),
         "now-playing" => crate::tiles::play_pause().await,
+        "appearance" => match runner.capture(APPEARANCE_TOGGLE.0, APPEARANCE_TOGGLE.1).await {
+            Some(_) => Ok(()),
+            None => bail!("toggling the appearance failed (Automation permission?)"),
+        },
         _ => bail!("unknown built-in action"),
     }
 }
@@ -340,7 +415,7 @@ mod tests {
             ("media", json!({"command":"playPause"})),
         ] {
             let error =
-                execute_with_accessibility(&format!("{PLUGIN_ID}.{kind}"), &settings, false)
+                execute_for(&format!("{PLUGIN_ID}.{kind}"), &settings, false, &System)
                     .await
                     .unwrap_err();
             assert!(
@@ -349,6 +424,100 @@ mod tests {
                     .contains("Accessibility permission required")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    /// Records every command it is handed and answers from a queue of outputs; the fake used only by tests.
+    struct Fake {
+        ran: Mutex<Vec<(String, Vec<String>)>>,
+        outputs: Mutex<VecDeque<Option<String>>>,
+    }
+    impl Fake {
+        fn new(outputs: Vec<Option<String>>) -> Self {
+            Fake {
+                ran: Mutex::new(Vec::new()),
+                outputs: Mutex::new(outputs.into()),
+            }
+        }
+    }
+    impl Runner for Fake {
+        fn capture(&self, program: &str, args: &[&str]) -> Output {
+            self.ran.lock().unwrap().push((
+                program.to_owned(),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
+            let answer = self
+                .outputs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Some(String::new()));
+            Box::pin(async move { answer })
+        }
+    }
+    fn toggle_command() -> (String, Vec<String>) {
+        (
+            "/usr/bin/osascript".to_owned(),
+            vec![
+                "-e".to_owned(),
+                "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"
+                    .to_owned(),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn a_press_runs_the_exact_system_events_toggle() {
+        // The appearance key needs no Accessibility permission, so a press works untrusted.
+        let fake = Fake::new(vec![Some(String::new())]);
+        execute_for(
+            "com.duodeck.computer.appearance",
+            &json!({}),
+            false,
+            &fake,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fake.ran.lock().unwrap().as_slice(), [toggle_command()]);
+        // A refused toggle (Automation permission) reports the failure.
+        let refused = Fake::new(vec![None]);
+        let error = execute_for(
+            "com.duodeck.computer.appearance",
+            &json!({}),
+            false,
+            &refused,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("toggling the appearance failed"));
+    }
+
+    #[tokio::test]
+    async fn dark_comes_from_the_defaults_key_and_light_from_its_absence() {
+        let dark = Fake::new(vec![Some("Dark\n".into())]);
+        assert!(appearance(&dark).await);
+        assert_eq!(
+            dark.ran.lock().unwrap().as_slice(),
+            [(
+                "/usr/bin/defaults".to_owned(),
+                vec![
+                    "read".to_owned(),
+                    "-g".to_owned(),
+                    "AppleInterfaceStyle".to_owned()
+                ]
+            )]
+        );
+        // A light Mac has no AppleInterfaceStyle key, so the read fails: that is light.
+        let light = Fake::new(vec![None]);
+        assert!(!appearance(&light).await);
+        // Anything else the key might print still reads as light.
+        assert!(!parse_appearance(Some("Light\n")));
+        assert!(!parse_appearance(Some("")));
     }
 }
 

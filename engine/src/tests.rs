@@ -444,7 +444,7 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
     assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
     assert_eq!(info["plugins"][0]["connected"], false);
     assert!(info["permissions"]["accessibility"].is_boolean());
-    assert_eq!(info["builtins"].as_array().unwrap().len(), 15);
+    assert_eq!(info["builtins"].as_array().unwrap().len(), 16);
     let (plugin, _rx) = mpsc::unbounded_channel();
     shared
         .lock()
@@ -460,7 +460,7 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
 #[tokio::test]
 #[cfg_attr(
     target_os = "macos",
-    ignore = "hangs in a headless macOS session (real CGEvent/Accessibility calls); runs on Linux CI where every path bails with 'macOS required'"
+    ignore = "hangs in a headless macOS session (real CGEvent/Accessibility calls); on Linux CI every path fails without side effects"
 )]
 async fn builtins_reject_invalid_input_and_missing_permission_cleanly() {
     assert!(
@@ -1443,6 +1443,7 @@ fn first_party_dials_are_encoder_only_and_sampled_only_while_visible() {
         assert_eq!(controllers(dial), json!(["Encoder"]));
     }
     assert_eq!(controllers("media"), json!(["Keypad"]));
+    assert_eq!(controllers("appearance"), json!(["Keypad"]));
     let (tx, mut phone) = mpsc::unbounded_channel();
     let geometry = json!({"rows":1,"columns":1,"dials":4,"strip":true});
     let place = |controller: &str, action: &str| json!({"geometry":geometry,"slots":[{"slotId":"d","position":0,"controller":controller,"action":format!("com.duodeck.computer.{action}"),"settings":{},"state":0}]});
@@ -1552,6 +1553,94 @@ impl crate::tiles::Source for FakeSource {
     fn artwork(&self, _: &crate::tiles::Track) -> crate::tiles::Fut<Option<String>> {
         Box::pin(async { Some("data:image/png;base64,AA==".to_owned()) })
     }
+}
+
+struct AppearanceSource {
+    dark: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicU32,
+}
+impl crate::tiles::Source for AppearanceSource {
+    fn cpu_ticks(&self) -> Option<crate::tiles::Ticks> {
+        None
+    }
+    fn now_playing(&self) -> crate::tiles::Fut<Option<crate::tiles::Track>> {
+        Box::pin(async { None::<crate::tiles::Track> })
+    }
+    fn artwork(&self, _: &crate::tiles::Track) -> crate::tiles::Fut<Option<String>> {
+        Box::pin(async { None::<String> })
+    }
+    fn appearance(&self) -> crate::tiles::Fut<bool> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dark = self.dark.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { dark })
+    }
+}
+
+#[tokio::test]
+async fn appearance_tile_shows_the_mode_and_updates_only_while_visible() {
+    use std::{sync::atomic::Ordering::SeqCst, time::Duration};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(tokio::sync::Mutex::new(host));
+    let source = Arc::new(AppearanceSource {
+        dark: false.into(),
+        reads: 0.into(),
+    });
+    let task = tokio::spawn(crate::tiles::run(
+        shared.clone(),
+        source.clone(),
+        crate::tiles::Timing {
+            period: Duration::from_millis(40),
+            settle: Duration::ZERO,
+        },
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut slot = visible("look", 0, 0);
+    slot["action"] = json!("com.duodeck.computer.appearance");
+    // Nothing visible: the mode is never read, however long we wait.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(source.reads.load(SeqCst), 0);
+    show(&mut *shared.lock().await, &tx, json!([slot])).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    // Waits for the next appearance value and asserts it is the wanted mode (light or dark).
+    async fn until_mode(
+        rx: &mut mpsc::UnboundedReceiver<Value>,
+        wanted: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        loop {
+            let msg = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("no value rendered")
+                .unwrap();
+            if msg["type"] == "slot.render" && msg["data"]["value"].is_object() {
+                assert_eq!(msg["data"]["value"]["kind"], "appearance");
+                if msg["data"]["value"]["mode"] == wanted {
+                    return;
+                }
+            }
+        }
+    }
+    // The face starts at the Mac's current mode, here light.
+    until_mode(&mut rx, "light", deadline).await;
+    // The mode is changed on the Mac: the next render says dark.
+    source.dark.store(true, SeqCst);
+    until_mode(&mut rx, "dark", deadline).await;
+    // An unchanged mode is not re-sent.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while let Ok(msg) = rx.try_recv() {
+        assert!(
+            !msg["data"]["value"].is_object(),
+            "unchanged appearance re-rendered: {msg}"
+        );
+    }
+    // Hidden: nothing left to sample.
+    show(&mut *shared.lock().await, &tx, json!([])).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let reads = source.reads.load(SeqCst);
+    assert!(reads > 0, "the mode was sampled while visible");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(source.reads.load(SeqCst), reads);
+    task.abort();
 }
 
 #[tokio::test]
