@@ -170,7 +170,10 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
                 "volume",
                 json!({"Settings":[mode(&[("mute","Mute"),("up","Volume up"),("down","Volume down")],"mute")],"Icon":"speaker-high"}),
             ),
-            ("brightness", json!({"Icon":"sun"})),
+            (
+                "brightness",
+                json!({"Settings":[mode(&[("up","Brightness up"),("down","Brightness down")],"up")],"Icon":"sun"}),
+            ),
             ("scrub", json!({"Icon":"fast-forward"})),
             ("cpu", json!({"Icon":"cpu"})),
             ("memory", json!({"Icon":"chart-pie"})),
@@ -876,6 +879,16 @@ mod screen_tests {
             .map(|o| o["value"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(modes, ["mute", "up", "down"]);
+        let brightness = action("brightness");
+        assert_eq!(brightness["duodeck"]["settings"][0]["key"], "mode");
+        assert_eq!(brightness["duodeck"]["settings"][0]["default"], "up");
+        let modes: Vec<_> = brightness["duodeck"]["settings"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(modes, ["up", "down"]);
         let hotkey = action("hotkey");
         assert_eq!(hotkey["duodeck"]["settings"][1]["multiple"], true);
         assert_eq!(
