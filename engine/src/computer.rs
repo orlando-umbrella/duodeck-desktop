@@ -30,8 +30,9 @@ fn is_dial(id: &str) -> bool {
 /// The controllers a built-in action can sit on.
 pub fn controllers(action: &str) -> &'static [&'static str] {
     match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
-        // The volume action also runs as keys: mute, up and down (its `mode` setting).
-        Some("volume") => &["Encoder", "Keypad"],
+        // The volume and brightness actions also run as keys: their `mode` setting (volume mute, up
+        // and down; brightness up and down).
+        Some("volume" | "brightness") => &["Encoder", "Keypad"],
         Some(id) if is_dial(id) => &["Encoder"],
         _ => &["Keypad"],
     }
@@ -169,7 +170,10 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
                 "volume",
                 json!({"Settings":[mode(&[("mute","Mute"),("up","Volume up"),("down","Volume down")],"mute")],"Icon":"speaker-high"}),
             ),
-            ("brightness", json!({"Icon":"sun"})),
+            (
+                "brightness",
+                json!({"Settings":[mode(&[("up","Brightness up"),("down","Brightness down")],"up")],"Icon":"sun"}),
+            ),
             ("scrub", json!({"Icon":"fast-forward"})),
             ("cpu", json!({"Icon":"cpu"})),
             ("memory", json!({"Icon":"chart-pie"})),
@@ -585,7 +589,11 @@ async fn execute_for(
             let mode = crate::knobs::volume_mode(settings)?;
             crate::knobs::press_volume(mode, crate::knobs::core_audio()).await
         }
-        "brightness" | "scrub" => bail!("dial actions run from a dial"),
+        "brightness" => {
+            let mode = crate::knobs::brightness_mode(settings)?;
+            crate::knobs::press_brightness(mode, crate::knobs::mac_brightness()).await
+        }
+        "scrub" => bail!("dial actions run from a dial"),
         "screen" => execute_screen(settings).await,
         "media" => {
             let code = match text(settings, "command")? {
@@ -871,6 +879,16 @@ mod screen_tests {
             .map(|o| o["value"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(modes, ["mute", "up", "down"]);
+        let brightness = action("brightness");
+        assert_eq!(brightness["duodeck"]["settings"][0]["key"], "mode");
+        assert_eq!(brightness["duodeck"]["settings"][0]["default"], "up");
+        let modes: Vec<_> = brightness["duodeck"]["settings"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(modes, ["up", "down"]);
         let hotkey = action("hotkey");
         assert_eq!(hotkey["duodeck"]["settings"][1]["multiple"], true);
         assert_eq!(
