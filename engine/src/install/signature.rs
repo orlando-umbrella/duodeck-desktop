@@ -1,86 +1,32 @@
-//! Ed25519 signature verification (RFC 8032) for the signed plugin catalogue.
-//!
-//! The group arithmetic is curve25519-dalek's (already used for pairing), and the hash is SHA-512, so the
-//! engine needs no extra crypto dependency. Only verification ships; the signing tool lives outside the
+//! Ed25519 signature verification (RFC 8032) for the signed plugin catalogue, through the audited
+//! `ed25519-dalek` crate. `verify_strict` refuses small-order (weak) keys and `R` points and
+//! non-canonical `s` (malleable signatures). Only verification ships; the signing tool lives outside the
 //! engine (`tools/sign-catalogue`) and reads its private key from the login keychain.
-use curve25519_dalek::{
-    edwards::{CompressedEdwardsY, EdwardsPoint},
-    scalar::Scalar,
-};
-use sha2::{Digest, Sha512};
+use ed25519_dalek::{Signature, VerifyingKey};
 
-pub const PUBLIC_KEY_LEN: usize = 32;
-pub const SIGNATURE_LEN: usize = 64;
-
-/// `k = SHA-512(R || A || M) mod l`.
-fn challenge(r: &[u8; 32], public_key: &[u8; 32], message: &[u8]) -> Scalar {
-    let mut hash = Sha512::new();
-    hash.update(r);
-    hash.update(public_key);
-    hash.update(message);
-    let mut wide = [0u8; 64];
-    wide.copy_from_slice(&hash.finalize());
-    Scalar::from_bytes_mod_order_wide(&wide)
-}
+pub const PUBLIC_KEY_LEN: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
+pub const SIGNATURE_LEN: usize = ed25519_dalek::SIGNATURE_LENGTH;
 
 /// True when `signature` is a valid Ed25519 signature of `message` under `public_key`.
-///
-/// Rejects non-canonical `s` (signature malleability) and small-order keys or `R` points; checks
-/// `[s]B == R + [k]A`.
 pub fn verify(
     public_key: &[u8; PUBLIC_KEY_LEN],
     message: &[u8],
     signature: &[u8; SIGNATURE_LEN],
 ) -> bool {
-    let Some(a) = CompressedEdwardsY(*public_key).decompress() else {
+    let Ok(key) = VerifyingKey::from_bytes(public_key) else {
         return false;
     };
-    if a.is_small_order() {
-        return false;
-    }
-    let mut r_bytes = [0u8; 32];
-    r_bytes.copy_from_slice(&signature[..32]);
-    let mut s_bytes = [0u8; 32];
-    s_bytes.copy_from_slice(&signature[32..]);
-    let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
-        return false;
-    };
-    let Some(r) = CompressedEdwardsY(r_bytes).decompress() else {
-        return false;
-    };
-    if r.is_small_order() {
-        return false;
-    }
-    let k = challenge(&r_bytes, public_key, message);
-    // [s]B - [k]A must equal R.
-    let check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &(-a), &s);
-    check.compress().to_bytes() == r_bytes
+    key.verify_strict(message, &Signature::from_bytes(signature))
+        .is_ok()
 }
 
 /// Test-only signer (deterministic RFC 8032 signing from a 32-byte seed), so tests can make catalogues
 /// signed by a throwaway key. The real key never touches the engine.
 #[cfg(test)]
 pub fn test_sign(seed: &[u8; 32], message: &[u8]) -> ([u8; PUBLIC_KEY_LEN], [u8; SIGNATURE_LEN]) {
-    let expanded = Sha512::digest(seed);
-    let mut scalar_bytes = [0u8; 32];
-    scalar_bytes.copy_from_slice(&expanded[..32]);
-    scalar_bytes[0] &= 248;
-    scalar_bytes[31] &= 127;
-    scalar_bytes[31] |= 64;
-    let secret = Scalar::from_bytes_mod_order(scalar_bytes);
-    let public_key = EdwardsPoint::mul_base(&secret).compress().to_bytes();
-    let mut nonce_hash = Sha512::new();
-    nonce_hash.update(&expanded[32..]);
-    nonce_hash.update(message);
-    let mut wide = [0u8; 64];
-    wide.copy_from_slice(&nonce_hash.finalize());
-    let nonce = Scalar::from_bytes_mod_order_wide(&wide);
-    let r = EdwardsPoint::mul_base(&nonce).compress().to_bytes();
-    let s = nonce + challenge(&r, &public_key, message) * secret;
-    let mut signature = [0u8; SIGNATURE_LEN];
-    signature[..32].copy_from_slice(&r);
-    signature[32..].copy_from_slice(&s.to_bytes());
-    (public_key, signature)
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(seed);
+    (key.verifying_key().to_bytes(), key.sign(message).to_bytes())
 }
 
 #[cfg(test)]
@@ -100,6 +46,32 @@ mod tests {
             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
         );
         assert!(verify(&unhex(PUBLIC), b"", &signature));
+    }
+
+    #[test]
+    fn rfc8032_tests_2_and_3_verify_and_sign_identically() {
+        for (seed, public, message, signature) in [
+            (
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                "72",
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            ),
+            (
+                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                "af82",
+                "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            ),
+        ] {
+            let message = hex::decode(message).unwrap();
+            let signature = unhex::<64>(signature);
+            assert!(verify(&unhex(public), &message, &signature));
+            assert_eq!(
+                test_sign(&unhex(seed), &message),
+                (unhex(public), signature)
+            );
+        }
     }
 
     #[test]
