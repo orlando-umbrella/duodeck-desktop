@@ -887,6 +887,23 @@ fn extract_zip_safely(archive_path: &Path, dest: &Path) -> Result<()> {
     extract_zip_limited(archive_path, dest, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
 }
 
+/// Where an entry goes inside the destination; `None` when it would leave it. Old Windows tools write `\\` between folders.
+fn entry_path(name: &str) -> Option<PathBuf> {
+    let name = name.replace('\\', "/");
+    if name.contains('\0') || name.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let path = PathBuf::from(name);
+    path.components()
+        .all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+        .then_some(path)
+}
+
 /// The catalogue SHA-256 vouches for the archive, not for what it expands to: cap both the entry
 /// count and the bytes actually written (declared sizes can lie).
 fn extract_zip_limited(
@@ -907,7 +924,7 @@ fn extract_zip_limited(
     let mut written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let Some(rel_path) = entry.enclosed_name() else {
+        let Some(rel_path) = entry_path(entry.name()) else {
             bail!("archive entry escapes destination: {}", entry.name());
         };
         // Skip macOS AppleDouble / Finder metadata directories.

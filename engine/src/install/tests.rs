@@ -1166,6 +1166,26 @@ fn extraction_is_capped_by_actual_bytes_and_entries() {
 }
 
 #[test]
+fn entries_stay_inside_and_old_windows_names_become_folders() {
+    assert_eq!(
+        entry_path("com.x.sdPlugin\\bin\\a.js"),
+        Some(PathBuf::from("com.x.sdPlugin/bin/a.js"))
+    );
+    assert_eq!(entry_path("a/b..c"), Some(PathBuf::from("a/b..c")));
+    for bad in [
+        "../a",
+        "a/../../b",
+        "a\\..\\..\\b",
+        "/etc/a",
+        "\\\\host\\a",
+        "C:\\a",
+        "a\0b",
+    ] {
+        assert_eq!(entry_path(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn revoking_plugin_tokens_forgets_only_that_plugin() {
     let a = super::issue_plugin_token("com.test.a");
     let b = super::issue_plugin_token("com.test.b");
