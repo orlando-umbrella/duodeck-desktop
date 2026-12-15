@@ -1,4 +1,6 @@
 pub mod catalogue;
+pub mod remote;
+pub mod signature;
 
 use crate::{
     computer,

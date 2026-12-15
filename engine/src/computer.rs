@@ -42,8 +42,156 @@ pub fn is_action(action: &str) -> bool {
         .any(|(id, _)| action == format!("{PLUGIN_ID}.{id}"))
 }
 pub fn info() -> Value {
-    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media")})).collect::<Vec<_>>()})
+    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
+        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media")});
+        if let Some(declared) = DECLARED.get(id) {
+            action["duodeck"] = declared.clone();
+        }
+        action
+    }).collect::<Vec<_>>()})
 }
+/// macOS virtual key codes (ANSI layout) a hotkey can send, as `(code, name)`.
+const HOTKEY_KEYS: &[(u8, &str)] = &[
+    (0, "A"),
+    (11, "B"),
+    (8, "C"),
+    (2, "D"),
+    (14, "E"),
+    (3, "F"),
+    (5, "G"),
+    (4, "H"),
+    (34, "I"),
+    (38, "J"),
+    (40, "K"),
+    (37, "L"),
+    (46, "M"),
+    (45, "N"),
+    (31, "O"),
+    (35, "P"),
+    (12, "Q"),
+    (15, "R"),
+    (1, "S"),
+    (17, "T"),
+    (32, "U"),
+    (9, "V"),
+    (13, "W"),
+    (7, "X"),
+    (16, "Y"),
+    (6, "Z"),
+    (29, "0"),
+    (18, "1"),
+    (19, "2"),
+    (20, "3"),
+    (21, "4"),
+    (23, "5"),
+    (22, "6"),
+    (26, "7"),
+    (28, "8"),
+    (25, "9"),
+    (36, "Return"),
+    (48, "Tab"),
+    (49, "Space"),
+    (51, "Delete"),
+    (53, "Escape"),
+    (123, "Left arrow"),
+    (124, "Right arrow"),
+    (125, "Down arrow"),
+    (126, "Up arrow"),
+    (27, "-"),
+    (24, "="),
+    (33, "["),
+    (30, "]"),
+    (41, ";"),
+    (39, "'"),
+    (43, ","),
+    (47, "."),
+    (44, "/"),
+    (42, "\\"),
+    (50, "`"),
+    (122, "F1"),
+    (120, "F2"),
+    (99, "F3"),
+    (118, "F4"),
+    (96, "F5"),
+    (97, "F6"),
+    (98, "F7"),
+    (100, "F8"),
+    (101, "F9"),
+    (109, "F10"),
+    (103, "F11"),
+    (111, "F12"),
+];
+/// The built-ins' settings and icons in the same declared form plugins use (`declared.rs`), so the phone
+/// can draw every form from data. Live tiles keep their own `value` kinds ("Live tile values"), so no
+/// built-in declares `Live`. Checked by a test: every entry parses and validates.
+static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Value>> =
+    std::sync::LazyLock::new(|| {
+        let keys: Vec<Value> = HOTKEY_KEYS
+            .iter()
+            .map(|(code, name)| json!({"value": code, "label": name}))
+            .collect();
+        let mode = |options: &[(&str, &str)], default: &str| {
+            json!({"key":"mode","type":"enum","label":"Mode","default":default,
+                "options":options.iter().map(|(v,l)| json!({"value":v,"label":l})).collect::<Vec<_>>()})
+        };
+        let entries: [(&str, Value); 17] = [
+            (
+                "open-link",
+                json!({"Settings":[{"key":"url","type":"text","label":"Link","required":true}],"Icon":"link"}),
+            ),
+            (
+                "open-app",
+                json!({"Settings":[{"key":"bundleId","type":"app","label":"App","required":true}],"Icon":"app-window"}),
+            ),
+            (
+                "shortcut",
+                json!({"Settings":[{"key":"name","type":"text","label":"Shortcut name","required":true}],"Icon":"lightning"}),
+            ),
+            (
+                "paste",
+                json!({"Settings":[{"key":"text","type":"text","label":"Text","required":true}],"Icon":"clipboard"}),
+            ),
+            (
+                "hotkey",
+                json!({"Settings":[
+                {"key":"keyCode","type":"enum","label":"Key","required":true,"options":keys},
+                {"key":"modifiers","type":"enum","label":"Modifiers","multiple":true,"options":[
+                    {"value":"command","label":"Command"},{"value":"shift","label":"Shift"},
+                    {"value":"option","label":"Option"},{"value":"control","label":"Control"}]}
+            ],"Icon":"keyboard"}),
+            ),
+            (
+                "media",
+                json!({"Settings":[{"key":"command","type":"enum","label":"Command","default":"playPause","options":[
+                {"value":"playPause","label":"Play/Pause"},{"value":"next","label":"Next"},{"value":"previous","label":"Previous"}]}],"Icon":"play-pause"}),
+            ),
+            (
+                "volume",
+                json!({"Settings":[mode(&[("mute","Mute"),("up","Volume up"),("down","Volume down")],"mute")],"Icon":"speaker-high"}),
+            ),
+            ("brightness", json!({"Icon":"sun"})),
+            ("scrub", json!({"Icon":"fast-forward"})),
+            ("cpu", json!({"Icon":"cpu"})),
+            ("memory", json!({"Icon":"chart-pie"})),
+            ("disk", json!({"Icon":"hard-drive"})),
+            ("battery", json!({"Icon":"battery-full"})),
+            ("network", json!({"Icon":"wifi-high"})),
+            ("now-playing", json!({"Icon":"vinyl-record"})),
+            ("appearance", json!({"Icon":"moon"})),
+            (
+                "screen",
+                json!({"Settings":[mode(&[("lock","Lock"),("sleep-display","Sleep display")],"lock")],"Icon":"lock"}),
+            ),
+        ];
+        entries
+            .into_iter()
+            .map(|(id, value)| {
+                let declared = crate::declared::Declared::from_manifest_json(value)
+                    .unwrap_or_else(|e| panic!("built-in {id} declaration: {e:#}"));
+                (id, declared.to_json())
+            })
+            .collect()
+    });
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -695,6 +843,51 @@ mod screen_tests {
     }
 
     /// The built-in declaration: a Keypad action, no Accessibility needed.
+    #[test]
+    fn every_builtin_declares_its_form_and_icon() {
+        for (id, _) in ACTIONS {
+            let declared = DECLARED
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} has no declaration"));
+            assert!(declared["icon"].is_string(), "{id}");
+        }
+        let listed = info();
+        let action = |id: &str| {
+            listed["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["uuid"] == format!("{PLUGIN_ID}.{id}"))
+                .unwrap()
+                .clone()
+        };
+        let volume = action("volume");
+        assert_eq!(volume["duodeck"]["settings"][0]["key"], "mode");
+        assert_eq!(volume["duodeck"]["settings"][0]["default"], "mute");
+        let modes: Vec<_> = volume["duodeck"]["settings"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(modes, ["mute", "up", "down"]);
+        let hotkey = action("hotkey");
+        assert_eq!(hotkey["duodeck"]["settings"][1]["multiple"], true);
+        assert_eq!(
+            hotkey["duodeck"]["settings"][0]["options"]
+                .as_array()
+                .unwrap()
+                .len(),
+            HOTKEY_KEYS.len()
+        );
+        assert!(
+            action("cpu")["duodeck"]["settings"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(action("cpu")["duodeck"].get("live").is_none());
+    }
     #[test]
     fn screen_is_a_keypad_builtin() {
         let action = "com.duodeck.computer.screen";

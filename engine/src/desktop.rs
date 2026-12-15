@@ -43,9 +43,27 @@ async fn command(
     }
     let mut h = c.shared.lock().await;
     match msg["type"].as_str().unwrap_or("") {
-        "status" => Ok(Json(
-            json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":env!("CARGO_PKG_VERSION"),"accessibility":crate::computer::accessibility(),"input":crate::input::stats()}),
-        )),
+        "status" => {
+            // The app reports its own version and "Update automatically" choice; the phone sees them in
+            // engine.info, and the reply carries the signed catalogue's update push for the app to act on.
+            if let Some(version) = msg["appVersion"].as_str().filter(|v| v.len() <= 32) {
+                h.desktop.version = Some(version.to_owned());
+            }
+            if let Some(on) = msg["autoUpdate"]
+                .as_bool()
+                .or_else(|| msg["autoUpdate"].as_str().and_then(|s| s.parse().ok()))
+            {
+                h.desktop.auto_update = Some(on);
+            }
+            let release = h
+                .releases
+                .as_ref()
+                .and_then(|r| r.releases().0)
+                .map(|e| json!(e));
+            Ok(Json(
+                json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":env!("CARGO_PKG_VERSION"),"accessibility":crate::computer::accessibility(),"input":crate::input::stats(),"release":release}),
+            ))
+        }
         "accessibility-prompt" => Ok(Json(
             json!({"accessibility":crate::computer::request_accessibility()}),
         )),

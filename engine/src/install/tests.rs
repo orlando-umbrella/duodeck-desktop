@@ -425,6 +425,8 @@ async fn install_update_remove_round_trip_from_local_fixture() {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
+        releases: None,
+        desktop: Default::default(),
     }));
 
     let plugin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -695,6 +697,8 @@ impl Env {
             decks: HashMap::new(),
             connections: HashMap::new(),
             inspectors: HashMap::new(),
+            releases: None,
+            desktop: Default::default(),
         }));
         let mut tasks = Vec::new();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();

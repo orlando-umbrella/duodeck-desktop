@@ -32,6 +32,8 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Host) {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
+        releases: None,
+        desktop: Default::default(),
     };
     (dir, host)
 }
@@ -1718,4 +1720,150 @@ async fn tile_slots_render_live_values_only_while_shown() {
     assert_eq!(source.cpu_reads.load(SeqCst), cpu_reads);
     assert_eq!(source.player_reads.load(SeqCst), player_reads);
     task.abort();
+}
+
+#[test]
+fn declared_settings_reach_the_phone_and_keys_take_declared_live_feedback() {
+    let (dir, mut host) = fixture();
+    let declared = json!({"Settings":[{"key":"room","type":"enum","label":"Room","options":[{"value":"a","label":"A"}]}],"Icon":"lightbulb","Live":"level"});
+    let plugin = rewrite_plugin(
+        &dir,
+        json!([{"UUID":"com.test.action","States":[{}],"DuoDeck":declared}]),
+    );
+    host.add_plugin(plugin);
+    let info = host.engine_info();
+    let action = &info["plugins"][0]["actions"][0];
+    assert_eq!(action["duodeck"]["live"], "level");
+    assert_eq!(action["duodeck"]["icon"], "lightbulb");
+    assert_eq!(action["duodeck"]["settings"][0]["options"][0]["label"], "A");
+    assert_eq!(
+        host.plugin_list()[0]["actions"][0]["duodeck"],
+        action["duodeck"]
+    );
+    let (phone, mut rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("k", 0, 1)])).unwrap();
+    while rx.try_recv().is_ok() {}
+    let feedback = |value: Value| json!({"event":"setFeedback","context":"k","payload":value});
+    host.plugin_command("com.test", feedback(json!({"value": 40})))
+        .unwrap();
+    let render = rx.try_recv().unwrap();
+    assert_eq!(render["type"], "slot.render");
+    assert_eq!(
+        render["data"]["value"],
+        json!({"kind":"declared","live":"level","value":40.0})
+    );
+    // The same reading again sends nothing; a malformed one is refused.
+    host.plugin_command("com.test", feedback(json!({"value": 40})))
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(
+        host.plugin_command("com.test", feedback(json!({"value": "high"})))
+            .is_err()
+    );
+    // The reading survives a slots.show that keeps the key.
+    show(&mut host, &phone, json!([visible("k", 0, 1)])).unwrap();
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e["type"] == "slot.render" && e["data"]["value"]["value"] == 40.0)
+    );
+}
+
+#[test]
+fn key_feedback_needs_a_declared_live_face_and_bad_declarations_reject_the_bundle() {
+    let (dir, mut host) = fixture();
+    let (phone, _rx) = mpsc::unbounded_channel();
+    show(&mut host, &phone, json!([visible("k", 0, 1)])).unwrap();
+    assert!(
+        host.plugin_command(
+            "com.test",
+            json!({"event":"setFeedback","context":"k","payload":{"value":1}})
+        )
+        .is_err()
+    );
+    assert!(
+        host.engine_info()["plugins"][0]["actions"][0]
+            .get("duodeck")
+            .is_none()
+    );
+    let root = dir.path().join("com.test.sdPlugin");
+    for declared in [
+        json!({"Settings":[{"key":"c","type":"colour","label":"C"}]}),
+        json!({"Live":"video"}),
+        json!({"Settings":[{"key":"m","type":"enum","label":"M"}]}),
+    ] {
+        fs::write(root.join("manifest.json"), json!({"UUID":"com.test","Version":"2.0.0","Nodejs":{"Version":"24"},"CodePath":"plugin.js","Actions":[{"UUID":"com.test.action","DuoDeck":declared}]}).to_string()).unwrap();
+        assert!(Plugin::discover_one(&root).is_err(), "{declared}");
+    }
+}
+
+/// Every first-party plugin in the repository (`plugins/<name>/<uuid>.sdPlugin`) loads as the engine loads an
+/// installed bundle: manifest, DuoDeck block and an executable CodePath.
+#[test]
+fn first_party_plugins_in_the_repo_are_valid() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");
+    let mut found = 0;
+    for entry in fs::read_dir(&dir).unwrap() {
+        let folder = entry.unwrap().path();
+        if !folder.is_dir() {
+            continue;
+        }
+        for bundle in fs::read_dir(&folder).unwrap() {
+            let bundle = bundle.unwrap().path();
+            if bundle.extension().is_none_or(|x| x != "sdPlugin") {
+                continue;
+            }
+            let plugin = Plugin::discover_one(&bundle)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", bundle.display()));
+            assert_eq!(
+                bundle.file_stem().unwrap().to_str().unwrap(),
+                plugin.manifest.uuid
+            );
+            found += 1;
+        }
+    }
+    assert!(found >= 1, "plugins/template is missing");
+}
+
+#[test]
+fn engine_info_reports_auto_update_and_the_signed_update_push() {
+    use base64::Engine as _;
+    let (dir, mut host) = fixture();
+    // No signed catalogue and no app report: everything unknown, nothing pushed.
+    let info = host.engine_info();
+    assert!(info["autoUpdate"].is_null());
+    assert_eq!(info["update"]["available"], false);
+    assert_eq!(info["update"]["desktopBelowMinimum"], false);
+    assert!(info["update"]["appMinimumBuild"].is_null());
+
+    let mut catalogue: Value =
+        serde_json::from_str(crate::install::catalogue::DEFAULT_CATALOGUE_JSON).unwrap();
+    catalogue["updatedAt"] = json!("2100-01-01T00:00:00Z");
+    catalogue["engine"] = json!({"latest":"0.1.5","minimum":"0.1.4","urgent":false});
+    catalogue["app"] = json!({"minimumBuild":1010});
+    let bytes = serde_json::to_vec(&catalogue).unwrap();
+    let (key, sig) = crate::install::signature::test_sign(&[3; 32], &bytes);
+    let signed = crate::install::remote::SignedCatalogue::new(
+        key,
+        "https://example.invalid/c.json".into(),
+        dir.path().join("Catalogue"),
+    );
+    let sig = base64::engine::general_purpose::STANDARD.encode(sig);
+    assert!(signed.accept(&bytes, sig.as_bytes()).unwrap());
+    host.releases = Some(std::sync::Arc::new(signed));
+
+    host.desktop.version = Some("0.1.3".into());
+    host.desktop.auto_update = Some(false);
+    let info = host.engine_info();
+    assert_eq!(info["autoUpdate"], false);
+    let update = &info["update"];
+    assert_eq!(update["latest"], "0.1.5");
+    assert_eq!(update["available"], true);
+    assert_eq!(update["desktopBelowMinimum"], true);
+    assert_eq!(update["appMinimumBuild"], 1010);
+
+    host.desktop.version = Some("0.1.5".into());
+    let info = host.engine_info();
+    let update = &info["update"];
+    assert_eq!(update["available"], false);
+    assert_eq!(update["desktopBelowMinimum"], false);
 }

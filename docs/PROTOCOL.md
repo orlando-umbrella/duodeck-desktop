@@ -246,6 +246,22 @@ file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME 
 the phone draws its own. The same fields are in `plugin.list`. Images are read once per installed
 plugin and cached, not on every `engine.info`.
 
+**Updates.** `autoUpdate` is the Mac app's "Update automatically" choice (`null` until the app has
+reported it, for example an engine run from a terminal). `update` is the signed catalogue's update push
+(all `null`/`false` without one):
+
+```json
+"autoUpdate": false,
+"update": { "desktopVersion": "0.1.3", "latest": "0.1.5", "minimum": "0.1.4", "urgent": false,
+            "available": true, "desktopBelowMinimum": true, "appMinimumBuild": 1010 }
+```
+
+`available`: the Mac app is older than `latest` (it updates itself). `desktopBelowMinimum`: older than
+`minimum`; the phone shows "Update DuoDeck on your Mac". `appMinimumBuild`: a phone whose build is lower
+shows a gentle "Update DuoDeck" note (App Store / TestFlight); the phone cannot update itself. Release
+numbers compare numerically (`0.1.9` < `0.1.10`). The values come from the catalogue's `engine` and `app`
+blocks (`catalogue/schema.json`) and only from the signed catalogue, never from a developer override.
+
 `builtins` contains every built-in action descriptor (sixteen); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
@@ -454,11 +470,87 @@ Security and lifecycle rules:
   plugins are terminated and reaped before their bundle directory is deleted.
 - The built-in computer plugin (`com.duodeck.computer`) appears in `plugin.list`
   with `"builtin": true` and cannot be installed, updated, or removed.
+- **Where the catalogue comes from.** With a signing key pinned in the engine
+  (`PUBLIC_KEY` in `engine/src/install/remote.rs`), the engine fetches
+  `https://orlando-umbrella.github.io/duodeck-desktop/catalogue/catalogue.json` and
+  `catalogue.json.sig` (base64 Ed25519 signature of the exact JSON bytes) at start and every 6 hours,
+  verifies the signature, and keeps the last good pair in `<dataDir>/Catalogue/` (re-verified on
+  every start). It uses the newest of the built-in copy, the cache and the fetched copy by
+  (`schemaVersion`, `updatedAt`); `updatedAt` must be `YYYY-MM-DDTHH:MM:SSZ`. An unsigned, badly signed,
+  unparseable or older catalogue (rollback) is refused and the one in use stays. With no key pinned,
+  or nothing fetched yet, the built-in copy is used. `plugin.catalogue`, `plugin.install` and
+  `plugin.update` all read the catalogue in use, and downloads keep their SHA-256 and size pins.
+  `--catalogue PATH|URL` / `DUODECK_CATALOGUE` remain unsigned developer overrides.
 - Error codes returned on `ok: false`: `invalid_request`, `not_found`,
   `already_installed`, `unsupported_os`, `unsupported_runtime`,
   `catalogue_unavailable`, `download_failed`, `checksum_mismatch`,
   `install_failed`, `busy`. A failed `plugin.update` restores and relaunches the
   previous version.
+
+## Declared settings and faces
+
+An action may describe its settings, glyph and live face as data in its manifest, so the phone draws
+a native settings form and key face for it with no phone release. Plugin code still runs only on the
+computer; the phone renders the declaration. Manifest (per action):
+
+```json
+"DuoDeck": {
+  "Settings": [
+    { "key": "mode", "type": "enum", "label": "Mode", "default": "up",
+      "options": [ { "value": "up", "label": "Up" }, { "value": "down", "label": "Down" } ] },
+    { "key": "level", "type": "number", "label": "Level", "min": 0, "max": 100, "step": 5 },
+    { "key": "entityId", "type": "entity", "label": "Light", "integration": "home-assistant" }
+  ],
+  "Icon": "lightbulb",
+  "Live": "level"
+}
+```
+
+| `type` | Value stored under `key` in the action's settings | Fields |
+|---|---|---|
+| `enum` | one option `value` (string or number); with `"multiple": true`, an array of them | `options` (1–200, unique values), `default`, `multiple` |
+| `number` | a number | `min`, `max`, `step` (> 0), `default` |
+| `text` | a string | `default` |
+| `toggle` | `true` / `false` | `default` |
+| `app` | a bundle id from [`engine.apps`](#installed-apps); `key` must be `bundleId` (the phone also stores `appName`) | none |
+| `entity` | a device id of the named integration (the phone's own integration, for example `home-assistant`); `key` must be `entityId` | `integration` (required), no `default` |
+
+Any setting may carry `"required": true`: the phone does not save the key until it has a value.
+
+`label` (1–80 characters) is required on every setting; `key` is 1–64 letters, digits, `_`, `-`, `.`,
+unique per action; at most 32 settings. `options` only on `enum`, `min`/`max`/`step` only on `number`,
+`integration` only on `entity`; a `default` must fit its type and range. `Icon` is a glyph name
+(lowercase letters, digits, `-`; the phone's Phosphor set, for example `lightbulb`). `Live` is one of:
+
+| `Live` | The plugin sends | Phone draws |
+|---|---|---|
+| `level` | `setFeedback` `{ "value": 0–100 }` on the key | a level |
+| `onoff` | `setFeedback` `{ "on": true \| false }` on the key | on / off state |
+| `text` | `setFeedback` `{ "text": "…" }` (at most 64 characters) on the key | the text |
+| `image` | `setImage` as usual | the image, full bleed |
+
+An unknown `type` or `Live`, or any rule above broken, makes the manifest invalid: the bundle is
+skipped at discovery and refused at install (`install_failed`). `setFeedback` on a **key** is accepted
+only for actions that declare `level`, `onoff` or `text`; the reading becomes the slot's `slot.render`
+`value`: `{ "kind": "declared", "live": "level", "value": 40.0 }`, `{ "kind": "declared", "live":
+"onoff", "on": true }` or `{ "kind": "declared", "live": "text", "text": "21°" }`. A repeated identical
+reading sends nothing, and a kept slot keeps its value across `slots.show`, like the live tiles.
+(`setFeedback` on a dial is unchanged.)
+
+In `engine.info` and `plugin.list`, an action that declares any of this carries `duodeck`, the same
+data in camelCase JSON (only the fields that are set):
+
+```json
+{ "uuid": "com.example.light.level", "name": "Light", "icon": "data:…", "keyImage": "data:…", "controllers": ["Keypad"],
+  "duodeck": { "settings": [ { "key": "level", "type": "number", "label": "Level", "min": 0.0, "max": 100.0, "step": 5.0 } ],
+               "icon": "lightbulb", "live": "level" } }
+```
+
+The built-in computer actions declare theirs the same way (settings for `open-link`, `open-app`,
+`shortcut`, `paste`, `hotkey` (key list and `multiple` modifiers), `media`, `volume` and `screen`,
+plus a glyph for every built-in). Live tiles keep their own `value` kinds ([above](#live-tile-values)),
+so no built-in declares `Live`. The `volume` mode applies to the volume **key**; on a dial it has no
+settings.
 
 ## Dials and touch strip (engine built)
 

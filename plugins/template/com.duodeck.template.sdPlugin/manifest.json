@@ -1,0 +1,53 @@
+{
+  "UUID": "com.duodeck.template",
+  "Name": "Template",
+  "Version": "0.1.0.0",
+  "Author": "DuoDeck",
+  "Description": "A first-party DuoDeck plugin to copy: one key with declared settings and a live on/off face.",
+  "Category": "DuoDeck",
+  "Icon": "imgs/plugin",
+  "CodePath": "bin/plugin.js",
+  "Nodejs": { "Version": "24" },
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.4" },
+  "OS": [{ "Platform": "mac", "MinimumVersion": "14" }],
+  "Actions": [
+    {
+      "UUID": "com.duodeck.template.toggle",
+      "Name": "Toggle",
+      "Tooltip": "Turns on and off; the phone shows the state.",
+      "Icon": "imgs/action",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/action" }],
+      "DuoDeck": {
+        "Settings": [
+          {
+            "key": "label",
+            "type": "text",
+            "label": "Name",
+            "default": "Lamp"
+          },
+          {
+            "key": "startOn",
+            "type": "toggle",
+            "label": "Start on",
+            "default": false
+          },
+          {
+            "key": "step",
+            "type": "enum",
+            "label": "Press",
+            "default": "toggle",
+            "options": [
+              { "value": "toggle", "label": "Toggle" },
+              { "value": "on", "label": "Turn on" },
+              { "value": "off", "label": "Turn off" }
+            ]
+          }
+        ],
+        "Icon": "lightbulb",
+        "Live": "onoff"
+      }
+    }
+  ]
+}
