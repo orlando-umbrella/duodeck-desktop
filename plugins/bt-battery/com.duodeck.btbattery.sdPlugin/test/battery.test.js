@@ -24,7 +24,7 @@ const fakeRunner = (texts) => {
     calls,
     run(argv) {
       calls.push(argv);
-      return Promise.resolve(argv[0] === 'ioreg' ? texts.ioreg : texts.profiler);
+      return Promise.resolve(argv[0] === '/usr/sbin/ioreg' ? texts.ioreg : texts.profiler);
     },
   };
 };
@@ -98,8 +98,8 @@ test('reads batteries with the two fixed argv and never a shell', async () => {
   core.handle({ event: 'willAppear', context: 'c1', payload: { settings: {} } });
   await flush();
   assert.deepEqual(runner.calls, [IOREG_ARGS, PROFILER_ARGS]);
-  assert.deepEqual(IOREG_ARGS, ['ioreg', '-r', '-k', 'BatteryPercent', '-l']);
-  assert.deepEqual(PROFILER_ARGS, ['system_profiler', 'SPBluetoothDataType', '-json']);
+  assert.deepEqual(IOREG_ARGS, ['/usr/sbin/ioreg', '-r', '-k', 'BatteryPercent', '-l']);
+  assert.deepEqual(PROFILER_ARGS, ['/usr/sbin/system_profiler', 'SPBluetoothDataType', '-json']);
   assert.ok(sent.length > 0); // the reading reached the face
   core.stop();
 });
@@ -190,7 +190,7 @@ test('polls every 60 s only while a key is visible, and stops on disappear and s
   mock.timers.enable({ apis: ['setInterval'] }); // clearInterval is mocked with it
   try {
     const { core, runner } = wired({ ioreg: IOREG, profiler: PROFILER });
-    const ioregCalls = () => runner.calls.filter((argv) => argv[0] === 'ioreg').length;
+    const ioregCalls = () => runner.calls.filter((argv) => argv[0] === '/usr/sbin/ioreg').length;
 
     core.handle({ event: 'willAppear', context: 'c1', payload: { settings: {} } });
     await flush();

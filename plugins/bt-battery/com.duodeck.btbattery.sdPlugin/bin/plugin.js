@@ -161,8 +161,8 @@ function pickDevice(devices, wanted) {
 
 // --- Commands, polling and the SDK --------------------------------------------------------------------------------------------
 
-const IOREG_ARGS = ['ioreg', '-r', '-k', 'BatteryPercent', '-l'];
-const PROFILER_ARGS = ['system_profiler', 'SPBluetoothDataType', '-json'];
+const IOREG_ARGS = ['/usr/sbin/ioreg', '-r', '-k', 'BatteryPercent', '-l'];
+const PROFILER_ARGS = ['/usr/sbin/system_profiler', 'SPBluetoothDataType', '-json'];
 const POLL_MS = 60000;
 const CHARGING_MARK = ' ⚡';
 
@@ -272,7 +272,8 @@ function main() {
   }
 
   const socket = new WebSocket(`ws://127.0.0.1:${port}`);
-  const core = makeCore({ send: (message) => socket.send(JSON.stringify(message)) });
+  const send = (message) => socket.send(JSON.stringify(message));
+  const core = makeCore({ send });
   socket.addEventListener('open', () => send({ event: registerEvent, uuid: pluginUUID }));
   socket.addEventListener('close', () => {
     core.stop(); // the plugin is going away: stop polling too
