@@ -42,6 +42,9 @@ pub struct Host {
     pub decks: HashMap<String, Deck>,
     pub connections: HashMap<String, Sender>,
     pub inspectors: HashMap<String, crate::inspector::Inspector>,
+    /// Where volume actions reach the system's audio. The production sink is Core Audio
+    /// (`knobs::CoreAudioSink`); tests inject a fake so mute and up/down need no real audio.
+    pub audio: std::sync::Arc<dyn crate::knobs::AudioSink>,
 }
 fn send(tx: &Sender, value: Value) {
     let _ = tx.send(value);
@@ -247,8 +250,9 @@ impl Host {
                 let settings = self.settings(slot);
                 let tx = deck.tx.clone();
                 let slot_id = slot.context.clone();
+                let audio = self.audio.clone();
                 tokio::spawn(async move {
-                    let result = crate::computer::execute(&action, &settings).await;
+                    let result = crate::computer::execute(&action, &settings, audio).await;
                     let data = match result {
                         Ok(()) => json!({"slotId":slot_id,"kind":"ok"}),
                         Err(e) => json!({"slotId":slot_id,"kind":"error","message":e.to_string()}),

@@ -276,6 +276,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
+| `volume` | none, or `{ "mode": "mute" }` | The same built-in is also a dial ([below](#first-party-dial-actions-on-the-mac)); `engine.info` lists `controllers: ["Encoder", "Keypad"]`. `mode` is `mute` (the default), `up` or `down`; a press toggles the default output device's mute, or steps its volume by 5% (turning up from muted unmutes). While a phone shows the key, its title is the live state: `Muted 62%`, `62%`, `No volume control`, or `Unavailable`. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
@@ -525,9 +526,10 @@ The phone renders these layouts; engine support does not imply phone UI support.
 
 ### First-party dial actions on the Mac
 
-Three built-ins under `com.duodeck.computer.` declare `controllers: ["Encoder"]` (all others stay `Keypad`)
-and are placed with `slots.show` like any dial action. They take no settings and run in the engine, not in a
-plugin process.
+Three built-ins under `com.duodeck.computer.` are placed with `slots.show` as `Encoder` slots like any
+dial action, and run in the engine, not in a plugin process: `volume` declares
+`controllers: ["Encoder", "Keypad"]`, while `brightness` and `scrub` are `["Encoder"]` only
+(all other built-ins stay `Keypad`). As dials they take no settings.
 
 | Suffix | Rotate (per detent) | Push (`dial.down`) | `dial.render` value |
 |---|---|---|---|
@@ -540,11 +542,21 @@ clamshell); external displays are not supported. Scrub follows only scriptable p
 "now playing" (MediaRemote) is private and restricted from macOS 15.4. Music or Spotify asks for Automation
 permission on first use; a denial shows `Unavailable`.
 
-**Live values.** The engine reads these from the Mac **only for dials a phone has in its current `slots.show`**.
-Volume is read every 400 ms, brightness every 1.5 s, scrub every 1 s (it starts a short script); a rotate or push
+**Volume as keys.** The same `volume` built-in also sits on keys (`controller: "Keypad"`), with one
+setting, `mode`: `mute` (the default when the setting is absent; any other value is refused), `up` or
+`down`. A press toggles the default output device's mute, or steps its volume by 5% (turning up from
+muted unmutes, as the keyboard keys do). While a phone shows the key, its title is the live state —
+`Muted 62%`, `62%`, `No volume control`, or `Unavailable` — written by the same sampler, so a change
+made on the Mac itself (menu bar, keyboard, another app) moves the face too. No Accessibility
+permission is needed.
+
+**Live values.** The engine reads these from the Mac **only for first-party slots a phone has in its current
+`slots.show`**: volume dials and volume keys, brightness and scrub dials. Volume is read every 400 ms,
+brightness every 1.5 s, scrub every 1 s (it starts a short script); a rotate, push or volume-key press
 also reads at once. With no such slot visible the sampler task sleeps and does nothing. On every change the engine
-sends a `dial.render` (full snapshot, with `level`) to that phone; unchanged readings send nothing. So a volume set
-on the Mac, in the menu bar or by another app, moves the arc within half a second. A dial's layout is the custom
+sends a `dial.render` (full snapshot, with `level`) to that phone — and a `slot.render` for a volume key
+whose face changed — while unchanged readings send nothing. So a volume set
+on the Mac, in the menu bar or by another app, moves the arc (and any volume key's face) within half a second. A dial's layout is the custom
 `duodeck.level` layout (a title and one large value); the trigger descriptions are `rotate` (the name) and, where
 there is one, `push`.
 

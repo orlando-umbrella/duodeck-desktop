@@ -139,6 +139,7 @@ async fn main() -> Result<()> {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
+        audio: Arc::new(knobs::CoreAudioSink),
     }));
     tokio::spawn(knobs::run(shared.clone()));
     tokio::spawn(tiles::run(

@@ -425,6 +425,7 @@ async fn install_update_remove_round_trip_from_local_fixture() {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
+        audio: std::sync::Arc::new(crate::knobs::CoreAudioSink),
     }));
 
     let plugin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -695,6 +696,7 @@ impl Env {
             decks: HashMap::new(),
             connections: HashMap::new(),
             inspectors: HashMap::new(),
+            audio: std::sync::Arc::new(crate::knobs::CoreAudioSink),
         }));
         let mut tasks = Vec::new();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();

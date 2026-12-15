@@ -20,13 +20,15 @@ const ACTIONS: [(&str, &str); 15] = [
     ("network", "Network"),
     ("now-playing", "Now playing"),
 ];
-/// Dial-only built-ins (`knobs.rs`); every other built-in is a key.
+/// Dial-only built-ins (`knobs.rs`); every other built-in is a key (volume is both).
 fn is_dial(id: &str) -> bool {
-    matches!(id, "volume" | "brightness" | "scrub")
+    matches!(id, "brightness" | "scrub")
 }
-/// The controllers a built-in action can sit on.
+/// The controllers a built-in action can sit on. Volume is both: a dial, and a key whose `mode`
+/// setting picks mute (the default) or a 5% step up or down.
 pub fn controllers(action: &str) -> &'static [&'static str] {
     match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
+        Some("volume") => &["Encoder", "Keypad"],
         Some(id) if is_dial(id) => &["Encoder"],
         _ => &["Keypad"],
     }
@@ -227,16 +229,49 @@ async fn run(program: &str, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-pub async fn execute(action: &str, settings: &Value) -> Result<()> {
-    execute_with_accessibility(action, settings, accessibility()).await
+pub async fn execute(
+    action: &str,
+    settings: &Value,
+    audio: std::sync::Arc<dyn crate::knobs::AudioSink>,
+) -> Result<()> {
+    execute_with_accessibility(action, settings, accessibility(), audio).await
 }
-async fn execute_with_accessibility(action: &str, settings: &Value, trusted: bool) -> Result<()> {
-    if !cfg!(target_os = "macos") {
-        bail!("computer actions require macOS");
-    }
+/// A `volume` **key**: `mode` picks mute (the default) or a 5% step up or down. The dial's rotate and
+/// push are dial events (`knobs.rs`), which never come through here.
+async fn volume_key(
+    settings: &Value,
+    audio: std::sync::Arc<dyn crate::knobs::AudioSink>,
+) -> Result<()> {
+    let step = match crate::knobs::VolumeMode::parse(settings)? {
+        crate::knobs::VolumeMode::Mute => {
+            crate::knobs::blocking(move || audio.toggle_mute()).await?;
+            crate::knobs::poke();
+            return Ok(());
+        }
+        crate::knobs::VolumeMode::Up => crate::knobs::STEP_PERCENT / 100.0,
+        crate::knobs::VolumeMode::Down => -crate::knobs::STEP_PERCENT / 100.0,
+    };
+    crate::knobs::blocking(move || audio.step_volume(step)).await?;
+    crate::knobs::poke();
+    Ok(())
+}
+async fn execute_with_accessibility(
+    action: &str,
+    settings: &Value,
+    trusted: bool,
+    audio: std::sync::Arc<dyn crate::knobs::AudioSink>,
+) -> Result<()> {
     let kind = action
         .strip_prefix(&format!("{PLUGIN_ID}."))
         .context("unknown built-in action")?;
+    // A volume key runs wherever its audio sink runs: the production sink is Core Audio (macOS),
+    // and tests inject a fake, so the macOS gate below does not apply to it.
+    if kind == "volume" {
+        return volume_key(settings, audio).await;
+    }
+    if !cfg!(target_os = "macos") {
+        bail!("computer actions require macOS");
+    }
     if matches!(kind, "paste" | "hotkey" | "media") && !trusted {
         bail!(
             "macOS Accessibility permission required; enable DuoDeck in System Settings > Privacy & Security > Accessibility"
@@ -308,7 +343,7 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
             }
             key(code as u16, flags)
         }
-        "volume" | "brightness" | "scrub" => bail!("dial actions run from a dial"),
+        "brightness" | "scrub" => bail!("dial actions run from a dial"),
         "media" => {
             let code = match text(settings, "command")? {
                 "playPause" => 16,
@@ -339,10 +374,14 @@ mod tests {
             ("hotkey", json!({"keyCode":9,"modifiers":["command"]})),
             ("media", json!({"command":"playPause"})),
         ] {
-            let error =
-                execute_with_accessibility(&format!("{PLUGIN_ID}.{kind}"), &settings, false)
-                    .await
-                    .unwrap_err();
+            let error = execute_with_accessibility(
+                &format!("{PLUGIN_ID}.{kind}"),
+                &settings,
+                false,
+                std::sync::Arc::new(crate::knobs::CoreAudioSink),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error
                     .to_string()
