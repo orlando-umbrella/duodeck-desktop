@@ -444,7 +444,7 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
     assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
     assert_eq!(info["plugins"][0]["connected"], false);
     assert!(info["permissions"]["accessibility"].is_boolean());
-    assert_eq!(info["builtins"].as_array().unwrap().len(), 16);
+    assert_eq!(info["builtins"].as_array().unwrap().len(), 17);
     let (plugin, _rx) = mpsc::unbounded_channel();
     shared
         .lock()
@@ -1446,6 +1446,7 @@ fn first_party_dials_and_volume_keys_are_sampled_only_while_visible() {
     }
     assert_eq!(controllers("media"), json!(["Keypad"]));
     assert_eq!(controllers("appearance"), json!(["Keypad"]));
+    assert_eq!(controllers("screen"), json!(["Keypad"]));
     let (tx, mut phone) = mpsc::unbounded_channel();
     let geometry = json!({"rows":1,"columns":1,"dials":4,"strip":true});
     let place = |controller: &str, action: &str| json!({"geometry":geometry,"slots":[{"slotId":"d","position":0,"controller":controller,"action":format!("com.duodeck.computer.{action}"),"settings":{},"state":0}]});
