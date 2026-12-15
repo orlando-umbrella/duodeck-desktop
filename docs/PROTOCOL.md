@@ -246,7 +246,7 @@ file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME 
 the phone draws its own. The same fields are in `plugin.list`. Images are read once per installed
 plugin and cached, not on every `engine.info`.
 
-`builtins` contains every built-in action descriptor (eleven); the same descriptors
+`builtins` contains every built-in action descriptor (sixteen); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
 available only on macOS). Bundles installed from outside the engine are discovered at engine startup; plugins installed, updated or removed through the
@@ -276,6 +276,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
+| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Lock the Mac or put its displays to sleep. A missing or null `mode` defaults to `lock` (as `media` defaults to `playPause`); any other value does nothing and returns an error. Lock switches to the login window (`CGSession -suspend`, the binary the menu bar's user menu runs); sleep-display runs `pmset displaysleepnow`. It asks for no confirmation — both modes only affect the user's own Mac — needs no Accessibility permission, and can never shut down, restart or log out. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
