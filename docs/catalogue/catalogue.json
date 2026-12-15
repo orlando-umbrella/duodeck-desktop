@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-15T19:45:44Z",
+  "updatedAt": "2026-12-15T19:54:00Z",
   "plugins": [
     {
       "id": "de.felitendo.obs-tools",
@@ -767,8 +767,8 @@
       ],
       "download": {
         "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.15/com.duodeck.keepawake.streamDeckPlugin",
-        "sha256": "5659139852ab26193542679b5f8d3cc60b1fdc4207c4bb5a725eb72f9063560f",
-        "sizeBytes": 7122
+        "sha256": "1f3c68a15b5233e6d8c6a5439f2e1c39ab5f01cb2fc80ae2369759aad319ee0c",
+        "sizeBytes": 7601
       },
       "actionsCount": 1,
       "tested": {
