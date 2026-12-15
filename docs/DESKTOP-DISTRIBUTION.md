@@ -96,7 +96,7 @@ engine/desktop/appcast.sh <folder> https://github.com/orlando-umbrella/duodeck-d
 
 - `--build` must increase on every release (Sparkle compares `CFBundleVersion`).
 - `package.sh --universal` builds arm64 + x86_64 (needs `rustup target add x86_64-apple-darwin`). Not exercised yet; the default is Apple silicon only.
-- Signing inside out: Sparkle's Autoupdate, Updater.app and framework, then `node` (with `engine/desktop/package/node.entitlements`: JIT, unsigned executable memory, and disable library validation so plugins can load their own native `.node` addons), then the engine, then the app, all with the hardened runtime. Ad-hoc builds skip the hardened runtime because library validation rejects ad-hoc frameworks.
+- Signing inside out: Sparkle's Autoupdate, Updater.app and framework, then `node` (with `engine/desktop/package/node.entitlements`: JIT, unsigned executable memory, and disable library validation so plugins can load their own native `.node` addons), then the engine (with `engine/desktop/package/engine.entitlements`: Apple Events, so macOS can ask for Automation), then the app, all with the hardened runtime. Ad-hoc builds skip the hardened runtime because library validation rejects ad-hoc frameworks.
 - Notarization uses `notarytool` with an App Store Connect API key. `package.sh` reads `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID` from the dotenv file named by `DUODECK_ASC_ENV`, inside a subshell, and never prints them. The app is submitted and stapled first, then the dmg is built from the stapled app, signed, submitted and stapled.
 - `build.sh` stays the quick dev build (debug engine, ad-hoc, child-process engine, `--screenshot` hook).
 

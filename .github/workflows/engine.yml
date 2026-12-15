@@ -75,6 +75,11 @@ jobs:
           test -x "$helper/Contents/MacOS/node"
           # One Accessibility entry: the helper is the only code that carries com.duodeck.engine.
           codesign -dv "$helper" 2>&1 | grep -q "Identifier=com.duodeck.engine"
+          # Automation (Apple Events): the helper may ask, with a reason; the menu-bar app sends none.
+          codesign -d --entitlements - --xml "$helper" > "$RUNNER_TEMP/helper.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.automation.apple-events' "$RUNNER_TEMP/helper.plist")" = true
+          /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$helper/Contents/Info.plist"
+          if codesign -d --entitlements - --xml engine/target/dist/DuoDeck.app 2>/dev/null | grep -q apple-events; then exit 1; fi
       - name: The packaged engine starts, answers its control endpoint and stops at once
         run: |
           engine="engine/target/dist/DuoDeck.app/Contents/Library/LoginItems/DuoDeck Engine.app/Contents/MacOS/duodeck-engine"
