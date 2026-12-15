@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 16] = [
+const ACTIONS: [(&str, &str); 17] = [
     ("open-link", "Open link"),
     ("open-app", "Open app"),
     ("shortcut", "Run Apple Shortcut"),
