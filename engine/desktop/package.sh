@@ -67,7 +67,8 @@ ARCHS=(arm64); [ "$UNIVERSAL" = 1 ] && ARCHS=(arm64 x86_64)
 rust_triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
 for arch in "${ARCHS[@]}"; do
   # shellcheck disable=SC2086
-  CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$ENGINE_DIR/target/pkg" \
+  # DUODECK_VERSION: the engine reports the release number (engine.info engineVersion), not Cargo's 0.1.0.
+  DUODECK_VERSION=$VERSION CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$ENGINE_DIR/target/pkg" \
     "${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}" build $CARGO_FLAGS --target "$(rust_triple $arch)"
 done
 

@@ -53,7 +53,18 @@ pub struct Host {
 pub struct DesktopReport {
     pub version: Option<String>,
     pub auto_update: Option<bool>,
+    /// When the app last polled; it polls about every 2 s while it runs.
+    pub reported_at: Option<std::time::Instant>,
+    /// A phone asked for an update check (`update.check`); handed to the app on its next poll.
+    pub check_requested: bool,
 }
+/// The release number this engine was packaged as (`package.sh --version`), else Cargo's version.
+pub const ENGINE_VERSION: &str = match option_env!("DUODECK_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+/// The app counts as running when it polled within this long.
+const APP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 fn send(tx: &Sender, value: Value) {
     let _ = tx.send(value);
 }
@@ -610,7 +621,45 @@ impl Host {
         })).collect();
         let builtin = crate::computer::info();
         plugins.push(builtin.clone());
-        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+    }
+    /// The menu-bar app's status poll: remembers what it reports and hands it a pending update check.
+    /// Returns true when the app should check for updates now.
+    pub fn desktop_poll(&mut self, version: Option<&str>, auto_update: Option<bool>) -> bool {
+        if let Some(version) = version.filter(|v| !v.is_empty() && v.len() <= 32) {
+            self.desktop.version = Some(version.to_owned());
+        }
+        if let Some(on) = auto_update {
+            self.desktop.auto_update = Some(on);
+        }
+        self.desktop.reported_at = Some(std::time::Instant::now());
+        std::mem::take(&mut self.desktop.check_requested)
+    }
+    /// `update.check` from a paired phone: asks the menu-bar app to run a Sparkle check now (it installs at
+    /// once when automatic updates are on). `checking`: the app is running and got the request;
+    /// `updating`: it will also install without asking (a newer release is listed, or none is known yet).
+    pub fn request_update_check(&mut self) -> Value {
+        use crate::install::catalogue::version_lt;
+        let running = self
+            .desktop
+            .reported_at
+            .is_some_and(|at| at.elapsed() < APP_ALIVE);
+        if running {
+            self.desktop.check_requested = true;
+        }
+        let current = self
+            .desktop
+            .version
+            .clone()
+            .unwrap_or_else(|| ENGINE_VERSION.to_owned());
+        let latest = self
+            .releases
+            .as_ref()
+            .and_then(|r| r.releases().0)
+            .map(|e| e.latest);
+        let newer = latest.as_deref().is_none_or(|l| version_lt(&current, l));
+        let updating = running && self.desktop.auto_update != Some(false) && newer;
+        json!({"current": current, "latest": latest, "checking": running, "updating": updating})
     }
     /// The update push as the phone sees it: whether the Mac app is out of date (`available`) or too old
     /// (`desktopBelowMinimum`, the phone says "Update DuoDeck on your Mac"), and the oldest phone build

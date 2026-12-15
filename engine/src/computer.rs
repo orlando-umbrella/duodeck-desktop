@@ -48,7 +48,7 @@ pub fn is_action(action: &str) -> bool {
         .any(|(id, _)| action == format!("{PLUGIN_ID}.{id}"))
 }
 pub fn info() -> Value {
-    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
+    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":crate::host::ENGINE_VERSION,"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
         let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media"),"sensitive":is_sensitive(id)});
         if let Some(declared) = DECLARED.get(id) {
             action["duodeck"] = declared.clone();
