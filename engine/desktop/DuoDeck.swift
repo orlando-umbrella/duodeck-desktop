@@ -106,10 +106,17 @@ final class SettingsModel: ObservableObject {
             Task { @MainActor in if let app { self.helperApp = app } else { self.error = "Engine did not start: \(error?.localizedDescription ?? "unknown")" } }
         }
     }
+    /// Runs launchctl off the main thread and gives up after a few seconds: `kickstart -k` waits for the old engine to exit,
+    /// and waiting for it on the main thread froze the menu-bar app (spinning cursor at launch, 0.1.5–0.1.7).
     private func launchctl(_ arguments: [String]) {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = arguments
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        try? p.run(); p.waitUntilExit()
+        DispatchQueue.global(qos: .utility).async {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = arguments
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in done.signal() }
+            guard (try? p.run()) != nil else { return }
+            if done.wait(timeout: .now() + 8) == .timedOut { p.terminate() }
+        }
     }
     private var agentTarget: String { "gui/\(getuid())/com.duodeck.engine" }
     /// First run turns Start at login on; later runs respect the user's choice.
