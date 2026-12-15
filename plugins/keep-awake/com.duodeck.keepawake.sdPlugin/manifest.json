@@ -1,0 +1,42 @@
+{
+  "UUID": "com.duodeck.keepawake",
+  "Name": "Keep Mac awake",
+  "Version": "0.1.0.0",
+  "Author": "DuoDeck",
+  "Description": "A first-party DuoDeck plugin: one key that holds the Mac awake (caffeinate) while it is on.",
+  "Category": "DuoDeck",
+  "Icon": "imgs/plugin",
+  "CodePath": "bin/plugin.js",
+  "Nodejs": { "Version": "24" },
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.4" },
+  "OS": [{ "Platform": "mac", "MinimumVersion": "14" }],
+  "Actions": [
+    {
+      "UUID": "com.duodeck.keepawake.toggle",
+      "Name": "Toggle",
+      "Tooltip": "Holds the Mac awake while on; the phone shows the state.",
+      "Icon": "imgs/action",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/action" }],
+      "DuoDeck": {
+        "Settings": [
+          {
+            "key": "duration",
+            "type": "enum",
+            "label": "Keep awake for",
+            "default": "indefinite",
+            "options": [
+              { "value": "indefinite", "label": "Indefinite" },
+              { "value": "30min", "label": "30 min" },
+              { "value": "1h", "label": "1 h" },
+              { "value": "2h", "label": "2 h" }
+            ]
+          }
+        ],
+        "Icon": "coffee",
+        "Live": "onoff"
+      }
+    }
+  ]
+}
