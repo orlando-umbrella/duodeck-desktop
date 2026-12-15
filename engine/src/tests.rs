@@ -1446,6 +1446,7 @@ fn first_party_dials_and_volume_keys_are_sampled_only_while_visible() {
     }
     assert_eq!(controllers("media"), json!(["Keypad"]));
     assert_eq!(controllers("appearance"), json!(["Keypad"]));
+    assert_eq!(controllers("screen"), json!(["Keypad"]));
     let (tx, mut phone) = mpsc::unbounded_channel();
     let geometry = json!({"rows":1,"columns":1,"dials":4,"strip":true});
     let place = |controller: &str, action: &str| json!({"geometry":geometry,"slots":[{"slotId":"d","position":0,"controller":controller,"action":format!("com.duodeck.computer.{action}"),"settings":{},"state":0}]});

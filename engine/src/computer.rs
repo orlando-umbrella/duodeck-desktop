@@ -21,6 +21,7 @@ const ACTIONS: [(&str, &str); 16] = [
     ("network", "Network"),
     ("now-playing", "Now playing"),
     ("appearance", "Appearance"),
+    ("screen", "Lock or sleep screen"),
 ];
 /// Dial-and-key built-ins (`knobs.rs`); every other built-in is a key.
 fn is_dial(id: &str) -> bool {
@@ -259,6 +260,52 @@ pub(crate) trait Runner: Send + Sync {
     fn capture(&self, program: &str, args: &[&str]) -> Output;
 }
 
+/// The exact fixed program and argument array one screen mode runs — never a shell, never assembled
+/// from settings. Both commands only affect this user's own Mac; neither ever shuts down, restarts or logs out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScreenCommand {
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+}
+/// Locks the login screen (the fast-user-switch session suspend); needs no extra permission such as Accessibility.
+const LOCK_SCREEN: ScreenCommand = ScreenCommand {
+    program: "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
+    args: &["-suspend"],
+};
+/// Puts only the displays to sleep; the Mac itself stays on.
+const SLEEP_DISPLAY: ScreenCommand = ScreenCommand {
+    program: "/usr/bin/pmset",
+    args: &["displaysleepnow"],
+};
+impl ScreenCommand {
+    /// `mode` defaults to `lock` when absent; any other value does nothing and returns an error.
+    pub fn parse(settings: &Value) -> Result<Self> {
+        Ok(match settings.get("mode") {
+            None | Some(Value::Null) => LOCK_SCREEN,
+            Some(Value::String(mode)) => match mode.as_str() {
+                "lock" => LOCK_SCREEN,
+                "sleep-display" => SLEEP_DISPLAY,
+                other => bail!("screen mode must be lock or sleep-display, not {other:?}"),
+            },
+            Some(_) => bail!("screen mode must be lock or sleep-display"),
+        })
+    }
+}
+/// Runs the screen mode's command through a caller-supplied runner. The seam lets unit tests capture
+/// the exact command per mode with a fake; the real path uses the same `run` helper as every other action.
+pub async fn execute_screen_with<F, Fut>(settings: &Value, run_with: F) -> Result<()>
+where
+    F: FnOnce(&'static str, &'static [&'static str]) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let command = ScreenCommand::parse(settings)?;
+    run_with(command.program, command.args).await
+}
+/// No confirmation is asked: a press runs the command directly (it only affects the user's own Mac).
+async fn execute_screen(settings: &Value) -> Result<()> {
+    execute_screen_with(settings, run).await
+}
+
 /// The real runner; a 30 s timeout, like every other program action.
 pub(crate) struct System;
 impl Runner for System {
@@ -390,6 +437,7 @@ async fn execute_for(
             crate::knobs::press_volume(mode, crate::knobs::core_audio()).await
         }
         "brightness" | "scrub" => bail!("dial actions run from a dial"),
+        "screen" => execute_screen(settings).await,
         "media" => {
             let code = match text(settings, "command")? {
                 "playPause" => 16,
@@ -540,5 +588,131 @@ mod bundle_tests {
         ] {
             assert!(!valid_bundle_id(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    /// A press runs exactly one command, pinned per mode; nothing else may ever be built.
+    #[tokio::test]
+    async fn screen_runs_the_exact_command_per_mode_and_defaults_to_lock() {
+        for (settings, expected) in [
+            (json!({}), &LOCK_SCREEN),
+            (json!({"mode": null}), &LOCK_SCREEN),
+            (json!({"mode": "lock"}), &LOCK_SCREEN),
+            (json!({"mode": "sleep-display"}), &SLEEP_DISPLAY),
+        ] {
+            let mut ran: Vec<(String, Vec<String>)> = vec![];
+            execute_screen_with(&settings, |program, args| {
+                ran.push((program.into(), args.iter().map(|a| a.to_string()).collect()));
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                ran.len(),
+                1,
+                "one press runs exactly one command: {settings}"
+            );
+            assert_eq!(ran[0].0, expected.program, "{settings}");
+            assert_eq!(ran[0].1, expected.args, "{settings}");
+        }
+    }
+
+    /// Any other mode value does nothing and returns an error; the runner is never reached.
+    #[tokio::test]
+    async fn an_unknown_mode_runs_nothing_and_errors() {
+        for bad in [
+            json!({"mode": "shutdown"}),
+            json!({"mode": "restart"}),
+            json!({"mode": "logout"}),
+            json!({"mode": ""}),
+            json!({"mode": 3}),
+        ] {
+            let mut ran = false;
+            let error = execute_screen_with(&bad, |_, _| {
+                ran = true;
+                async { Ok(()) }
+            })
+            .await
+            .unwrap_err();
+            assert!(!ran, "nothing may run for {bad}");
+            assert!(
+                error.to_string().contains("lock or sleep-display"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    /// No mode ever shuts down, restarts or logs out: the runnable set is exactly the two pinned
+    /// commands, and both only lock or sleep the display.
+    #[test]
+    fn no_mode_ever_shuts_down_restarts_or_logs_out() {
+        assert_eq!(ScreenCommand::parse(&json!({})).unwrap(), LOCK_SCREEN);
+        assert_eq!(
+            ScreenCommand::parse(&json!({"mode": "lock"})).unwrap(),
+            LOCK_SCREEN
+        );
+        assert_eq!(
+            ScreenCommand::parse(&json!({"mode": "sleep-display"})).unwrap(),
+            SLEEP_DISPLAY
+        );
+        for forbidden in [
+            "shutdown",
+            "restart",
+            "reboot",
+            "logout",
+            "logOut",
+            "terminate",
+        ] {
+            assert!(ScreenCommand::parse(&json!({"mode": forbidden})).is_err());
+            for command in [&LOCK_SCREEN, &SLEEP_DISPLAY] {
+                let text = format!("{} {:?}", command.program, command.args);
+                assert!(
+                    !text.contains(forbidden),
+                    "{command:?} must never {forbidden}"
+                );
+            }
+        }
+    }
+
+    /// No confirmation is asked: the command runs directly, exactly once per press.
+    #[tokio::test]
+    async fn a_screen_press_runs_the_command_directly_with_no_confirmation() {
+        let mut calls = 0;
+        execute_screen_with(&json!({"mode": "sleep-display"}), |program, args| {
+            calls += 1;
+            assert_eq!(program, SLEEP_DISPLAY.program);
+            assert_eq!(args, SLEEP_DISPLAY.args);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1, "the command runs immediately, once");
+    }
+
+    /// The built-in declaration: a Keypad action, no Accessibility needed.
+    #[test]
+    fn screen_is_a_keypad_builtin() {
+        let action = "com.duodeck.computer.screen";
+        assert!(is_action(action));
+        assert_eq!(controllers(action), &["Keypad"]);
+        assert!(
+            ACTIONS
+                .iter()
+                .any(|(id, name)| *id == "screen" && *name == "Lock or sleep screen")
+        );
+        let info = info();
+        let listed = info["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["uuid"] == action)
+            .unwrap();
+        assert_eq!(listed["name"], "Lock or sleep screen");
+        assert_eq!(listed["controllers"], json!(["Keypad"]));
+        assert_eq!(listed["requiresAccessibility"], false);
     }
 }
