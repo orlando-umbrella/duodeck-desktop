@@ -271,11 +271,10 @@ impl Runner for System {
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            let output =
-                tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
-                    .await
-                    .ok()?
-                    .ok()?;
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+                .await
+                .ok()?
+                .ok()?;
             output
                 .status
                 .success()
@@ -304,7 +303,12 @@ pub async fn execute(action: &str, settings: &Value) -> Result<()> {
 }
 /// `trusted` is the sampled macOS Accessibility state; `runner` is where the appearance commands run
 /// (the real [`System`] process spawn, or a fake in tests).
-async fn execute_for(action: &str, settings: &Value, trusted: bool, runner: &dyn Runner) -> Result<()> {
+async fn execute_for(
+    action: &str,
+    settings: &Value,
+    trusted: bool,
+    runner: &dyn Runner,
+) -> Result<()> {
     let kind = action
         .strip_prefix(&format!("{PLUGIN_ID}."))
         .context("unknown built-in action")?;
@@ -396,7 +400,10 @@ async fn execute_for(action: &str, settings: &Value, trusted: bool, runner: &dyn
         // The live value is sampled by `tiles`; the key itself does nothing.
         "cpu" | "memory" | "disk" | "battery" | "network" => Ok(()),
         "now-playing" => crate::tiles::play_pause().await,
-        "appearance" => match runner.capture(APPEARANCE_TOGGLE.0, APPEARANCE_TOGGLE.1).await {
+        "appearance" => match runner
+            .capture(APPEARANCE_TOGGLE.0, APPEARANCE_TOGGLE.1)
+            .await
+        {
             Some(_) => Ok(()),
             None => bail!("toggling the appearance failed (Automation permission?)"),
         },
@@ -414,10 +421,9 @@ mod tests {
             ("hotkey", json!({"keyCode":9,"modifiers":["command"]})),
             ("media", json!({"command":"playPause"})),
         ] {
-            let error =
-                execute_for(&format!("{PLUGIN_ID}.{kind}"), &settings, false, &System)
-                    .await
-                    .unwrap_err();
+            let error = execute_for(&format!("{PLUGIN_ID}.{kind}"), &settings, false, &System)
+                .await
+                .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -475,14 +481,9 @@ mod appearance_tests {
     async fn a_press_runs_the_exact_system_events_toggle() {
         // The appearance key needs no Accessibility permission, so a press works untrusted.
         let fake = Fake::new(vec![Some(String::new())]);
-        execute_for(
-            "com.duodeck.computer.appearance",
-            &json!({}),
-            false,
-            &fake,
-        )
-        .await
-        .unwrap();
+        execute_for("com.duodeck.computer.appearance", &json!({}), false, &fake)
+            .await
+            .unwrap();
         assert_eq!(fake.ran.lock().unwrap().as_slice(), [toggle_command()]);
         // A refused toggle (Automation permission) reports the failure.
         let refused = Fake::new(vec![None]);
