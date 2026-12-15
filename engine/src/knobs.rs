@@ -1,9 +1,16 @@
 //! First-party dial actions on this Mac: system volume, screen brightness, media scrub.
 //!
+//! The volume action also runs as **keys** (`mode` setting: mute, up, down), so this module is also the
+//! key face sampler for volume keys.
+//!
 //! Their live values are sampled **only while a phone shows the slot** (`slots.show` is the visible set):
-//! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate or push is
-//! applied at once and wakes the sampler, which is the only writer of the dial's feedback, so a change made
-//! on the Mac itself (keyboard, menu bar, another app) reaches the phone on the next sample.
+//! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate, push or
+//! key press is applied at once and wakes the sampler, which is the only writer of the dial's feedback
+//! and the key's face value, so a change made on the Mac itself (keyboard, menu bar, another app)
+//! reaches the phone on the next sample.
+//!
+//! Volume is read and written through an [`AudioSink`], so tests drive keys and dials with a fake
+//! instead of Core Audio; the engine wires [`CoreAudioSink`].
 //!
 //! Only public APIs are used, except brightness, which has no public API on Apple Silicon: it loads
 //! `DisplayServices` (a private framework, stable since macOS 10.12) at run time with `dlopen`, so a Mac
@@ -11,7 +18,7 @@
 use crate::host::Host;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
 /// Wakes the sampler: a slot became visible.
@@ -19,10 +26,31 @@ pub static WAKE: Notify = Notify::const_new();
 /// Asks the sampler to read now, ahead of its schedule: a dial was turned or pushed.
 static POKE: Notify = Notify::const_new();
 
-/// Percent a volume or brightness dial moves per detent.
+/// Percent a volume or brightness dial moves per detent, and a volume key per press.
 const STEP_PERCENT: f64 = 5.0;
 /// Seconds a scrub dial seeks per detent.
 const STEP_SECONDS: i64 = 5;
+
+/// What a volume key does: `mute` toggles mute, `up` and `down` step the level by 5 %.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VolumeMode {
+    Mute,
+    Up,
+    Down,
+}
+/// The `mode` setting of a volume key: mute (the default when the setting is absent), up or down.
+/// Any other value, including a non-string, is refused.
+pub fn volume_mode(settings: &Value) -> Result<VolumeMode> {
+    let Some(mode) = settings.get("mode").filter(|mode| !mode.is_null()) else {
+        return Ok(VolumeMode::Mute);
+    };
+    match mode.as_str() {
+        Some("mute") => Ok(VolumeMode::Mute),
+        Some("up") => Ok(VolumeMode::Up),
+        Some("down") => Ok(VolumeMode::Down),
+        _ => bail!("mode must be mute, up or down"),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -112,17 +140,75 @@ pub fn clock(seconds: f64) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
-#[cfg(target_os = "macos")]
 fn percent(level: f64) -> String {
     format!("{}%", (level * 100.0).round() as i64)
 }
 
-/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the system calls can block.
-pub async fn rotate(kind: Kind, ticks: i64) -> Result<()> {
+// ---- the audio sink ---------------------------------------------------------------------------------------
+
+/// What the sink reads: the output device's level (0..1), or `None` when it has no volume control
+/// (HDMI, some DACs), and whether it is muted.
+#[derive(Clone, PartialEq, Debug)]
+pub struct VolumeState {
+    pub level: Option<f64>,
+    pub muted: bool,
+}
+/// A volume state as the dial's strip line: the exact text the volume dial has always shown.
+pub fn volume_reading(state: &VolumeState) -> Reading {
+    match state.level {
+        None => Reading::none("No volume control"),
+        Some(_) if state.muted => Reading {
+            value: "Muted".into(),
+            level: Some(0.0),
+        },
+        Some(level) => Reading {
+            value: percent(level),
+            level: Some(level),
+        },
+    }
+}
+/// A volume state as a key face: the live muted state and the level percentage (`null` without a control).
+pub fn volume_value(state: &VolumeState) -> Value {
+    json!({"kind":"volume","muted":state.muted,
+        "percent": state.level.map(|level| (level * 100.0).round() as i64)})
+}
+
+/// Where volume readings and writes go. The engine wires [`CoreAudioSink`]; tests inject a fake, so
+/// keys and dials run with no real audio.
+pub trait AudioSink: Send + Sync + 'static {
+    /// The default output device's volume.
+    fn volume(&self) -> Result<VolumeState>;
+    /// Moves the level by a signed fraction of full scale; turning up from muted unmutes.
+    fn step_volume(&self, delta: f64) -> Result<()>;
+    /// Flips mute.
+    fn toggle_mute(&self) -> Result<()>;
+}
+/// The production sink: the default output device through Core Audio.
+pub struct CoreAudioSink;
+impl AudioSink for CoreAudioSink {
+    fn volume(&self) -> Result<VolumeState> {
+        mac::volume()
+    }
+    fn step_volume(&self, delta: f64) -> Result<()> {
+        mac::step_volume(delta)
+    }
+    fn toggle_mute(&self) -> Result<()> {
+        mac::toggle_mute()
+    }
+}
+/// The sink the engine's own callers use; its tests pass a fake instead.
+pub fn core_audio() -> Arc<dyn AudioSink> {
+    Arc::new(CoreAudioSink)
+}
+
+/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the sink can block.
+pub async fn rotate(kind: Kind, ticks: i64, sink: &Arc<dyn AudioSink>) -> Result<()> {
     let ticks = ticks.clamp(-1000, 1000);
     match kind {
         Kind::Volume => {
-            blocking(move || mac::step_volume(ticks as f64 * STEP_PERCENT / 100.0)).await
+            let delta = ticks as f64 * STEP_PERCENT / 100.0;
+            let sink = sink.clone();
+            blocking(move || sink.step_volume(delta)).await
         }
         Kind::Brightness => {
             blocking(move || mac::step_brightness(ticks as f64 * STEP_PERCENT / 100.0)).await
@@ -133,12 +219,26 @@ pub async fn rotate(kind: Kind, ticks: i64) -> Result<()> {
     }
 }
 /// Pushes the dial: mute for volume, play/pause for scrub.
-pub async fn push(kind: Kind) -> Result<()> {
+pub async fn push(kind: Kind, sink: &Arc<dyn AudioSink>) -> Result<()> {
     match kind {
-        Kind::Volume => blocking(mac::toggle_mute).await,
+        Kind::Volume => {
+            let sink = sink.clone();
+            blocking(move || sink.toggle_mute()).await
+        }
         Kind::Brightness => Ok(()),
         Kind::Scrub => scrub_command("toggle()").await.map(|_| ()),
     }
+}
+/// A volume key press: `mute` flips mute, `up` and `down` step the level by 5 %. The sampler is poked
+/// so the key's face (and any visible dial) follow the press at once, not on the next schedule.
+pub async fn press_volume(mode: VolumeMode, sink: Arc<dyn AudioSink>) -> Result<()> {
+    let pressed = match mode {
+        VolumeMode::Mute => blocking(move || sink.toggle_mute()).await,
+        VolumeMode::Up => blocking(move || sink.step_volume(STEP_PERCENT / 100.0)).await,
+        VolumeMode::Down => blocking(move || sink.step_volume(-STEP_PERCENT / 100.0)).await,
+    };
+    POKE.notify_one();
+    pressed
 }
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(f)).await {
@@ -147,13 +247,31 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     }
 }
 
-pub async fn sample(kind: Kind) -> Reading {
-    let reading = match kind {
-        Kind::Volume => blocking(mac::volume).await,
-        Kind::Brightness => blocking(mac::brightness).await,
-        Kind::Scrub => scrub_reading().await,
-    };
-    reading.unwrap_or_else(|_| Reading::none("Unavailable"))
+/// One sink read as both a dial reading and a key face; a refusal is the dial's "Unavailable" and a
+/// face with no percentage.
+async fn read_volume(sink: &Arc<dyn AudioSink>) -> (Reading, Value) {
+    let sink = sink.clone();
+    match blocking(move || sink.volume()).await {
+        Ok(state) => (volume_reading(&state), volume_value(&state)),
+        Err(_) => (
+            Reading::none("Unavailable"),
+            volume_value(&VolumeState {
+                level: None,
+                muted: false,
+            }),
+        ),
+    }
+}
+pub async fn sample(kind: Kind, sink: &Arc<dyn AudioSink>) -> Reading {
+    match kind {
+        Kind::Volume => read_volume(sink).await.0,
+        Kind::Brightness => blocking(mac::brightness)
+            .await
+            .unwrap_or_else(|_| Reading::none("Unavailable")),
+        Kind::Scrub => scrub_reading()
+            .await
+            .unwrap_or_else(|_| Reading::none("Unavailable")),
+    }
 }
 
 // ---- media scrub: Music and Spotify through their public scripting interfaces -----------------------------
@@ -239,6 +357,24 @@ impl Host {
         }
         found
     }
+    /// The volume keys a phone is showing right now: (device, position).
+    pub(crate) fn visible_volume_keys(&self) -> Vec<(String, usize)> {
+        let mut found = Vec::new();
+        for (device, deck) in &self.decks {
+            if !deck.relay {
+                continue;
+            }
+            for (position, slot) in &deck.slots {
+                if slot.controller == "Keypad"
+                    && slot.plugin == crate::computer::PLUGIN_ID
+                    && Kind::of(&slot.action) == Some(Kind::Volume)
+                {
+                    found.push((device.clone(), *position));
+                }
+            }
+        }
+        found
+    }
     /// Stores a reading as the dial's feedback and tells the phone, only if it changed.
     pub(crate) fn apply_reading(
         &mut self,
@@ -266,15 +402,47 @@ impl Host {
         feedback.values["value"] = text;
         let _ = deck.tx.send(slot.feedback.render(&slot.context));
     }
+    /// Stores a reading as a volume key's face value and renders it, only if it changed. A reading that
+    /// is not `fresh` (reused for a key that just appeared) only fills a key that has no value yet.
+    pub(crate) fn apply_volume_face(
+        &mut self,
+        device: &str,
+        position: usize,
+        value: &Value,
+        fresh: bool,
+    ) {
+        let Some(deck) = self.decks.get_mut(device) else {
+            return;
+        };
+        let Some(slot) = deck.slots.get_mut(&position) else {
+            return;
+        };
+        if slot.controller != "Keypad"
+            || Kind::of(&slot.action) != Some(Kind::Volume)
+            || (!fresh && slot.value.is_some())
+            || slot.value.as_ref() == Some(value)
+        {
+            return;
+        }
+        slot.value = Some(value.clone());
+        slot.value_at = Some(std::time::Instant::now());
+        let _ = deck.tx.send(Host::render(deck, position));
+    }
 }
 
-/// Runs for the life of the engine; costs nothing while no first-party dial is visible.
-pub async fn run(shared: std::sync::Arc<tokio::sync::Mutex<Host>>) {
+/// Runs for the life of the engine; costs nothing while no first-party dial or volume key is visible.
+pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>) {
     let mut last: HashMap<Kind, tokio::time::Instant> = HashMap::new();
+    // The last face a volume read produced, so a key that just appears gets one at once.
+    let mut face: Option<Value> = None;
     loop {
-        let wanted = shared.lock().await.visible_knobs();
-        if wanted.is_empty() {
+        let (wanted, keys) = {
+            let host = shared.lock().await;
+            (host.visible_knobs(), host.visible_volume_keys())
+        };
+        if wanted.is_empty() && keys.is_empty() {
             last.clear();
+            face = None;
             WAKE.notified().await;
             continue;
         }
@@ -289,10 +457,28 @@ pub async fn run(shared: std::sync::Arc<tokio::sync::Mutex<Host>>) {
                 due.push(*kind);
             }
         }
+        // A visible volume key keeps the volume read on the same schedule as a dial.
+        if !keys.is_empty()
+            && !due.contains(&Kind::Volume)
+            && last
+                .get(&Kind::Volume)
+                .is_none_or(|at| now.duration_since(*at) >= Kind::Volume.period())
+        {
+            due.push(Kind::Volume);
+        }
+        let volume_due = due.contains(&Kind::Volume);
         if !due.is_empty() {
             let mut readings = HashMap::new();
             for kind in due {
-                readings.insert(kind, sample(kind).await);
+                let reading = match kind {
+                    Kind::Volume => {
+                        let (reading, key_face) = read_volume(&sink).await;
+                        face = Some(key_face);
+                        reading
+                    }
+                    _ => sample(kind, &sink).await,
+                };
+                readings.insert(kind, reading);
                 last.insert(kind, tokio::time::Instant::now());
             }
             let mut host = shared.lock().await;
@@ -300,6 +486,21 @@ pub async fn run(shared: std::sync::Arc<tokio::sync::Mutex<Host>>) {
                 if let Some(reading) = readings.get(&kind) {
                     host.apply_reading(&device, position, kind, reading);
                 }
+            }
+            if volume_due {
+                for (device, position) in keys {
+                    if let Some(face) = &face {
+                        host.apply_volume_face(&device, position, face, true);
+                    }
+                }
+            }
+        } else if !keys.is_empty()
+            && let Some(face) = face.clone()
+        {
+            // No fresh read this tick: a key that just appeared still gets the last face.
+            let mut host = shared.lock().await;
+            for (device, position) in keys {
+                host.apply_volume_face(&device, position, &face, false);
             }
         }
         tokio::select! {
@@ -312,6 +513,7 @@ pub async fn run(shared: std::sync::Arc<tokio::sync::Mutex<Host>>) {
 impl Host {
     /// A dial event for a first-party slot: acts on the Mac, then asks for a fresh reading.
     pub fn knob_event(&self, kind: Kind, event: &str, data: &Value) -> Result<()> {
+        let sink = core_audio();
         match event {
             "dial.rotate" => {
                 let ticks = data["ticks"]
@@ -322,7 +524,7 @@ impl Host {
                     bail!("pressed must be boolean");
                 }
                 tokio::spawn(async move {
-                    if let Err(e) = rotate(kind, ticks).await {
+                    if let Err(e) = rotate(kind, ticks, &sink).await {
                         eprintln!("Dial {kind:?}: {e:#}");
                     }
                     POKE.notify_one();
@@ -330,7 +532,7 @@ impl Host {
             }
             "dial.down" => {
                 tokio::spawn(async move {
-                    if let Err(e) = push(kind).await {
+                    if let Err(e) = push(kind, &sink).await {
                         eprintln!("Dial {kind:?}: {e:#}");
                     }
                     POKE.notify_one();
@@ -349,7 +551,7 @@ pub fn has_builtin_display() -> bool {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::Reading;
+    use super::{Reading, VolumeState};
     use anyhow::{Result, bail};
     use std::{ffi::c_void, sync::Mutex};
 
@@ -450,23 +652,19 @@ mod mac {
     fn muted(device: u32) -> bool {
         get::<u32>(device, MUTE, OUTPUT).is_ok_and(|m| m != 0)
     }
-    pub fn volume() -> Result<Reading> {
+    pub fn volume() -> Result<VolumeState> {
         let device = output_device()?;
         // A device without a volume control (HDMI, some DACs) cannot be turned: say so.
         let Ok(level) = get::<f32>(device, VIRTUAL_MAIN_VOLUME, OUTPUT) else {
-            return Ok(Reading::none("No volume control"));
+            return Ok(VolumeState {
+                level: None,
+                muted: false,
+            });
         };
         let level = (level as f64).clamp(0.0, 1.0);
-        Ok(if muted(device) {
-            Reading {
-                value: "Muted".into(),
-                level: Some(0.0),
-            }
-        } else {
-            Reading {
-                value: super::percent(level),
-                level: Some(level),
-            }
+        Ok(VolumeState {
+            level: Some(level),
+            muted: muted(device),
         })
     }
     pub fn step_volume(delta: f64) -> Result<()> {
@@ -579,9 +777,9 @@ mod mac {
 
 #[cfg(not(target_os = "macos"))]
 mod mac {
-    use super::Reading;
+    use super::{Reading, VolumeState};
     use anyhow::{Result, bail};
-    pub fn volume() -> Result<Reading> {
+    pub fn volume() -> Result<VolumeState> {
         bail!("macOS required")
     }
     pub fn step_volume(_: f64) -> Result<()> {
@@ -625,8 +823,9 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_mac_readings() {
+        let sink = core_audio();
         for kind in [Kind::Volume, Kind::Brightness, Kind::Scrub] {
-            println!("{kind:?}: {:?}", sample(kind).await);
+            println!("{kind:?}: {:?}", sample(kind, &sink).await);
         }
         println!("built-in display: {}", has_builtin_display());
     }
@@ -636,5 +835,285 @@ mod tests {
         assert_eq!(Kind::of("com.duodeck.computer.scrub"), Some(Kind::Scrub));
         assert_eq!(Kind::of("com.duodeck.computer.media"), None);
         assert_eq!(Kind::of("com.other.volume"), None);
+    }
+
+    #[test]
+    fn the_volume_action_declares_the_keypad_controller_next_to_its_dial() {
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.volume"),
+            &["Encoder", "Keypad"]
+        );
+        // the catalogue the phone reads says so too
+        let volume = crate::computer::info()["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["uuid"] == "com.duodeck.computer.volume")
+            .unwrap()
+            .clone();
+        assert_eq!(volume["controllers"], json!(["Encoder", "Keypad"]));
+        // the other dials stay dial-only, plain keys stay keys
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.brightness"),
+            &["Encoder"]
+        );
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.scrub"),
+            &["Encoder"]
+        );
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.media"),
+            &["Keypad"]
+        );
+    }
+
+    #[test]
+    fn volume_mode_is_mute_up_or_down_and_defaults_to_mute() {
+        assert_eq!(volume_mode(&json!({})).unwrap(), VolumeMode::Mute);
+        assert_eq!(
+            volume_mode(&json!({"mode":null})).unwrap(),
+            VolumeMode::Mute
+        );
+        assert_eq!(
+            volume_mode(&json!({"mode":"mute"})).unwrap(),
+            VolumeMode::Mute
+        );
+        assert_eq!(volume_mode(&json!({"mode":"up"})).unwrap(), VolumeMode::Up);
+        assert_eq!(
+            volume_mode(&json!({"mode":"down"})).unwrap(),
+            VolumeMode::Down
+        );
+        for bad in [
+            json!({"mode":"sideways"}),
+            json!({"mode":""}),
+            json!({"mode":3}),
+            json!({"mode":["up"]}),
+        ] {
+            assert!(volume_mode(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A volume state reaches the dial as the exact text it has always shown.
+    #[test]
+    fn volume_states_read_the_same_as_before() {
+        assert_eq!(
+            volume_reading(&VolumeState {
+                level: Some(0.62),
+                muted: false
+            }),
+            Reading {
+                value: "62%".into(),
+                level: Some(0.62)
+            }
+        );
+        assert_eq!(
+            volume_reading(&VolumeState {
+                level: Some(0.62),
+                muted: true
+            }),
+            Reading {
+                value: "Muted".into(),
+                level: Some(0.0)
+            }
+        );
+        assert_eq!(
+            volume_reading(&VolumeState {
+                level: None,
+                muted: false
+            }),
+            Reading::none("No volume control")
+        );
+        assert_eq!(
+            volume_value(&VolumeState {
+                level: Some(0.5),
+                muted: true
+            }),
+            json!({"kind":"volume","muted":true,"percent":50})
+        );
+        assert_eq!(
+            volume_value(&VolumeState {
+                level: None,
+                muted: false
+            }),
+            json!({"kind":"volume","muted":false,"percent":null})
+        );
+    }
+
+    // ---- the fake sink and the visible-slot sampler ----------------------------------------------------------
+
+    /// A fake that mirrors the Core Audio rules: turning up from muted only unmutes; down also lowers.
+    struct FakeSink(std::sync::Mutex<(f64, bool)>);
+    impl FakeSink {
+        fn new(level: f64, muted: bool) -> Self {
+            FakeSink(std::sync::Mutex::new((level, muted)))
+        }
+        fn state(&self) -> (f64, bool) {
+            *self.0.lock().unwrap()
+        }
+    }
+    impl AudioSink for FakeSink {
+        fn volume(&self) -> Result<VolumeState> {
+            let (level, muted) = self.state();
+            Ok(VolumeState {
+                level: Some(level),
+                muted,
+            })
+        }
+        fn step_volume(&self, delta: f64) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            if state.1 {
+                state.1 = false;
+                if delta > 0.0 {
+                    return Ok(());
+                }
+            }
+            state.0 = (state.0 + delta).clamp(0.0, 1.0);
+            Ok(())
+        }
+        fn toggle_mute(&self) -> Result<()> {
+            self.0.lock().unwrap().1 ^= true;
+            Ok(())
+        }
+    }
+
+    /// Shows volume keys on one phone; `(id, mode)` with `mode: None` for the default (mute).
+    fn show_volume_keys(
+        host: &mut Host,
+        keys: &[(&str, Option<&str>)],
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let slots: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(position, (id, mode))| {
+                let mut settings = json!({});
+                if let Some(mode) = mode {
+                    settings["mode"] = json!(mode);
+                }
+                json!({"slotId":id,"position":position,"controller":"Keypad",
+                    "action":"com.duodeck.computer.volume","settings":settings,"state":0})
+            })
+            .collect();
+        host.show_slots(
+            "phone",
+            "s",
+            "Phone",
+            tx,
+            &json!({"geometry":{"rows":1,"columns":keys.len(),"dials":0,"strip":false},"slots":slots}),
+            json!(1),
+        )
+        .unwrap();
+        rx
+    }
+
+    /// Collects faces as they arrive: the sampler's apply order is not fixed, so a render for one key
+    /// must not be lost while a test waits for another.
+    #[derive(Default)]
+    struct Faces(std::collections::HashMap<String, Value>);
+    impl Faces {
+        /// Waits for the next face of `slot_id`, keeping the others for their own waits.
+        async fn face(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+            slot_id: &str,
+        ) -> Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(face) = self.0.remove(slot_id) {
+                    return face;
+                }
+                let msg = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .expect("no face rendered")
+                    .unwrap();
+                if msg["type"] == "slot.render"
+                    && let Some(value) = msg["data"].get("value").cloned()
+                    && let Some(id) = msg["data"]["slotId"].as_str()
+                {
+                    self.0.insert(id.to_owned(), value);
+                }
+            }
+        }
+        /// Waits until `slot_id`'s face shows `percent`; intermediate faces are skipped.
+        async fn until_percent(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+            slot_id: &str,
+            percent: i64,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let face = self.face(rx, slot_id).await;
+                if face["percent"] == json!(percent) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "face never showed {percent} %: {face}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mute_key_toggles_mute_and_its_face_follows() {
+        let (_dir, host) = crate::tests::fixture();
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let shared = Arc::new(tokio::sync::Mutex::new(host));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let mut rx = {
+            let mut host = shared.lock().await;
+            show_volume_keys(&mut host, &[("mute", None)])
+        };
+        let mut faces = Faces::default();
+        // The face shows the live state at once: 50 %, not muted.
+        let face = faces.face(&mut rx, "mute").await;
+        assert_eq!(face, json!({"kind":"volume","muted":false,"percent":50}));
+        // A press of the default mode (absent setting = mute) flips mute through the fake sink.
+        let mode = volume_mode(&json!({})).unwrap();
+        press_volume(mode, sink.clone()).await.unwrap();
+        assert!(sink.state().1);
+        let face = faces.face(&mut rx, "mute").await;
+        assert_eq!(face, json!({"kind":"volume","muted":true,"percent":50}));
+        // And back: the face says unmuted again.
+        press_volume(mode, sink.clone()).await.unwrap();
+        assert!(!sink.state().1);
+        let face = faces.face(&mut rx, "mute").await;
+        assert_eq!(face["muted"], false);
+        sampler.abort();
+    }
+
+    #[tokio::test]
+    async fn up_and_down_keys_step_five_percent_and_the_face_shows_the_level() {
+        let (_dir, host) = crate::tests::fixture();
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let shared = Arc::new(tokio::sync::Mutex::new(host));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let mut rx = {
+            let mut host = shared.lock().await;
+            show_volume_keys(&mut host, &[("up", Some("up")), ("down", Some("down"))])
+        };
+        let mut faces = Faces::default();
+        // Every key's face shows the level: 50 %.
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(50));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(50));
+        // Each up press raises the level by exactly 5 % through the fake sink.
+        press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(55));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(55));
+        press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
+        assert_eq!((sink.state().0 * 100.0).round(), 60.0);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(60));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(60));
+        // And a down press lowers it again; the ends clamp.
+        press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
+        assert_eq!((sink.state().0 * 100.0).round(), 55.0);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(55));
+        for _ in 0..12 {
+            press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
+        }
+        assert_eq!(sink.state().0, 0.0);
+        faces.until_percent(&mut rx, "up", 0).await;
+        sampler.abort();
     }
 }
