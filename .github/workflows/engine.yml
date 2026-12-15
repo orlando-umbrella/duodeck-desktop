@@ -60,6 +60,10 @@ jobs:
           total = sum(len(a["iconPngBase64"]) for a in icons)
           print(f"{len(icons)} icons, all 64x64, {total // 1024} KiB of base64")
           PY
+      - name: Menu-bar app logic (engine start, Accessibility restart)
+        run: |
+          swiftc -parse-as-library engine/desktop/EngineState.swift engine/desktop/tests/EngineStateTests.swift -o "$RUNNER_TEMP/engine-state-tests"
+          "$RUNNER_TEMP/engine-state-tests"
       - name: Package ad-hoc signed, without notarization
         run: ./engine/desktop/package.sh --version 0.0.0 --build 1 --sign adhoc
       - name: Check the bundle
@@ -71,3 +75,37 @@ jobs:
           test -x "$helper/Contents/MacOS/node"
           # One Accessibility entry: the helper is the only code that carries com.duodeck.engine.
           codesign -dv "$helper" 2>&1 | grep -q "Identifier=com.duodeck.engine"
+          # Automation (Apple Events): the helper may ask, with a reason; the menu-bar app sends none.
+          codesign -d --entitlements - --xml "$helper" > "$RUNNER_TEMP/helper.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.automation.apple-events' "$RUNNER_TEMP/helper.plist")" = true
+          /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$helper/Contents/Info.plist"
+          if codesign -d --entitlements - --xml engine/target/dist/DuoDeck.app 2>/dev/null | grep -q apple-events; then exit 1; fi
+      - name: The packaged engine starts, answers its control endpoint and stops at once
+        run: |
+          engine="engine/target/dist/DuoDeck.app/Contents/Library/LoginItems/DuoDeck Engine.app/Contents/MacOS/duodeck-engine"
+          "$engine" --accessibility-probe | grep -Ex 'true|false'
+          python3 -I - "$engine" "$RUNNER_TEMP/engine-data" <<'PY'
+          import json, os, subprocess, sys, time, urllib.request
+          engine, data = sys.argv[1:]
+          control = os.path.join(data, "control.json")
+          began = time.time()
+          process = subprocess.Popen([engine, "--data-dir", data, "--listen", "127.0.0.1:0", "--no-mdns"])
+          def ask(body):
+              c = json.load(open(control))
+              assert c["pid"] == process.pid
+              request = urllib.request.Request(c["url"], json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer " + c["secret"]})
+              return json.load(urllib.request.urlopen(request, timeout=20))
+          while not os.path.exists(control):
+              assert process.poll() is None and time.time() - began < 30, "no control file"
+              time.sleep(0.02)
+          first = ask({"type": "status"})
+          print(f"first answer after {time.time() - began:.2f} s, starting={first.get('starting', False)}")
+          ask({"type": "pair"})  # waits until the engine is ready
+          assert "starting" not in ask({"type": "status"})
+          print(f"ready after {time.time() - began:.2f} s")
+          stopped = time.time()
+          process.terminate()
+          assert process.wait(10) == 0
+          assert not os.path.exists(control)
+          print(f"stopped in {time.time() - stopped:.2f} s")
+          PY

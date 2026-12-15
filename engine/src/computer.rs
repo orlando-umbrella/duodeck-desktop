@@ -291,6 +291,29 @@ fn start_sampler() {
             });
     });
 }
+/// A fresh answer from this process. Only for `--accessibility-probe`; the engine reads the sampler.
+pub fn accessibility_now() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { AXIsProcessTrusted() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+/// The last sample without ever waiting; false until there is one.
+pub fn accessibility_sample() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        start_sampler();
+        ACCESSIBILITY.load(std::sync::atomic::Ordering::Relaxed) == 2
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 /// Whether macOS Accessibility is granted to this process (at most ~1 s old).
 pub fn accessibility() -> bool {
     #[cfg(target_os = "macos")]

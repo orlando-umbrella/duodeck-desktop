@@ -88,7 +88,7 @@ engines=(); nodes=(); mains=()
 for arch in "${ARCHS[@]}"; do
   engines+=("$ENGINE_DIR/target/pkg/$(rust_triple $arch)/$MODE/duodeck-engine"); nodes+=("$(node_for $arch)")
   mkdir -p "$STAGE/$arch"
-  swiftc -parse-as-library "${SWIFT_FLAGS[@]}" -target "$arch-apple-macos14.0" -module-cache-path "$STAGE/swift-cache" desktop/DuoDeck.swift \
+  swiftc -parse-as-library "${SWIFT_FLAGS[@]}" -target "$arch-apple-macos14.0" -module-cache-path "$STAGE/swift-cache" desktop/DuoDeck.swift desktop/EngineState.swift \
     -o "$STAGE/$arch/DuoDeck" -F "$SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -framework AppKit -framework SwiftUI -framework CoreImage -framework ServiceManagement
   mains+=("$STAGE/$arch/DuoDeck")
@@ -114,7 +114,8 @@ sign() { local out; out=$(codesign --force --sign "$ID" ${RT[@]+"${RT[@]}"} "${T
 FW=$APP/Contents/Frameworks/Sparkle.framework/Versions/B
 sign "$FW/Autoupdate"; sign "$FW/Updater.app"; sign "$APP/Contents/Frameworks/Sparkle.framework"
 sign --entitlements desktop/package/node.entitlements -i com.duodeck.node "$HELPER/Contents/MacOS/node"
-sign -i com.duodeck.engine "$HELPER"
+# The engine runs osascript (appearance, Music, Spotify); under the hardened runtime macOS only asks for Automation with this entitlement.
+sign --entitlements desktop/package/engine.entitlements -i com.duodeck.engine "$HELPER"
 sign "$APP"
 codesign --verify --deep --strict "$APP"
 echo "signed: $([ "$SIGN" = adhoc ] && echo ad-hoc || echo "Developer ID ($SIGN)")"

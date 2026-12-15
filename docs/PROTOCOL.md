@@ -133,7 +133,9 @@ The native macOS menu-bar settings app uses a separate random loopback port and
 an Authorization bearer secret in private `control.json`. Its `/control` POST
 commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never routed on the LAN listener and
 require this secret; pairing codes cannot be minted by unauthenticated phones.
-The control file is removed on normal shutdown. This trusts the local OS user,
+The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
+command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
+does not see it until it restarts. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
 
 ## Envelope
@@ -325,8 +327,9 @@ Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
 permission produces an error alert before clipboard/input side effects. Enable
 DuoDeck (or the responsible terminal during CLI development) under System
-Settings → Privacy & Security → Accessibility. The engine does not prompt or
-grant permission automatically. Actions use fixed executable paths and argument
+Settings → Privacy & Security → Accessibility. The engine shows
+macOS's prompt only when the menu-bar app asks it to, and never grants permission
+itself. Actions use fixed executable paths and argument
 arrays; settings are never executed as shell or AppleScript source. Media uses
 a fixed AppKit JavaScript bridge script with numeric media-key constants.
 Failures include a diagnostic in `alert.message`; program actions have a 30s

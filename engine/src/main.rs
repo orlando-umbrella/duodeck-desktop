@@ -12,6 +12,7 @@ mod knobs;
 mod model;
 mod security;
 mod tiles;
+mod trust;
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
@@ -46,6 +47,7 @@ use tokio::{
 type Shared = Arc<Mutex<Host>>;
 #[tokio::main]
 async fn main() -> Result<()> {
+    let started = std::time::Instant::now();
     let home = env::var_os("HOME").context("HOME is required")?;
     let mut base = PathBuf::from(home).join("Library/Application Support/DuoDeck");
     let mut plugin_dir: Option<PathBuf> = None;
@@ -83,6 +85,11 @@ async fn main() -> Result<()> {
             // Launch agents cannot expand `~`, so the engine redirects its own output.
             "--log" => log_to_file = true,
             "--insecure-dev" => insecure_dev = true,
+            // Run by the engine itself (trust.rs): what a fresh process sees, then exit.
+            trust::PROBE_ARG => {
+                println!("{}", computer::accessibility_now());
+                return Ok(());
+            }
             "--data-dir" => base = args.next().context("--data-dir requires a path")?.into(),
             "--pair-host" => {
                 pair_host = Some(args.next().context("--pair-host requires a LAN hostname")?)
@@ -108,9 +115,11 @@ async fn main() -> Result<()> {
     // Take the port before touching the data directory. Two engines can start at once (launchd and the
     // menu-bar app); the one that loses must exit before it writes an identity or engine id of its own over
     // the winner's, which would only show at the next restart, as a changed certificate.
-    let phone_listener = TcpListener::bind(&listen)
+    let phone_listener = bind_phones(&listen, PORT_WAIT)
         .await
         .with_context(|| format!("cannot listen on {listen}; is DuoDeck already running?"))?;
+    // Next the control endpoint, so the menu-bar app hears "starting" while the rest loads.
+    let control = desktop::serve(&base.join("control.json")).await?;
     let mut security = security::Security::load(&base)?;
     apps::init(&base);
     input::warm();
@@ -175,45 +184,38 @@ async fn main() -> Result<()> {
     let plugin_app = Router::new()
         .route("/", get(plugin_upgrade))
         .with_state(shared.clone());
-    let plugin_server = tokio::spawn(async move { axum::serve(plugin_listener, plugin_app).await });
+    tokio::spawn(async move { axum::serve(plugin_listener, plugin_app).await });
     let installer = Arc::new(Installer::new(plugin_dir, plugin_port, catalogue_source));
     if let CatalogueSource::Signed(signed) = &installer.catalogue_source {
         signed.clone().spawn_refresh(installer.client.clone());
     }
-    installer.launch_all(&plugins).await?;
-    let advertisement = if mdns {
-        let daemon = mdns_sd::ServiceDaemon::new()?;
-        let properties = bonjour_txt(&computer_name, &engine_id, &fingerprint);
-        let hostname = format!("duodeck-{}.local.", engine_id);
-        let service = mdns_sd::ServiceInfo::new(
-            "_duodeck._tcp.local.",
-            &format!("DuoDeck {}", &engine_id[..8]),
-            &hostname,
-            "",
-            phone_port,
-            properties,
-        )?
-        .enable_addr_auto();
-        daemon.register(service)?;
-        Some(daemon)
-    } else {
-        None
-    };
-    eprintln!(
-        "DuoDeck {engine_id}: {}://{phone_address}/v0; plugin host 127.0.0.1:{plugin_port}; {} plugin(s)",
-        if insecure_dev { "ws" } else { "wss" },
-        plugins.len()
-    );
+    let plugin_count = plugins.len();
+    // Starting a process blocks until macOS has checked its binary, which takes a while for a Node that
+    // an update has just replaced. Phones and the menu-bar app do not wait for it.
+    let launching = tokio::task::spawn_blocking({
+        let installer = installer.clone();
+        move || tokio::runtime::Handle::current().block_on(installer.launch_all(&plugins))
+    });
+    let advertisement = mdns
+        .then(|| advertise(&computer_name, &engine_id, &fingerprint, phone_port))
+        .and_then(|daemon| {
+            daemon
+                .inspect_err(|e| eprintln!("Bonjour is off: {e:#}"))
+                .ok()
+        });
     let scheme = if insecure_dev { "http" } else { "https" };
-    let control_path = base.join("control.json");
-    let control = desktop::serve(
-        shared.clone(),
-        &control_path,
-        pair_host,
-        phone_port,
+    control.ready(desktop::Ready {
+        shared: shared.clone(),
+        host: pair_host,
+        port: phone_port,
         fingerprint,
-    )
-    .await?;
+    });
+    tokio::spawn(trust::run());
+    eprintln!(
+        "DuoDeck {engine_id}: {}://{phone_address}/v0; plugin host 127.0.0.1:{plugin_port}; {plugin_count} plugin(s); ready in {} ms",
+        if insecure_dev { "ws" } else { "wss" },
+        started.elapsed().as_millis()
+    );
     let app = Router::new()
         .route("/v0", get(phone_upgrade_with_installer))
         .with_state((shared.clone(), installer.clone(), scheme.to_owned()))
@@ -231,16 +233,56 @@ async fn main() -> Result<()> {
         } => result,
         _ = shutdown_signal() => Ok(()),
     };
+    control.close();
     // Explicitly reap child processes; no plugins survive a normal engine shutdown.
+    let _ = launching.await;
     installer.stop_all().await;
-    if let Some(daemon) = advertisement {
-        let _ = daemon.shutdown();
+    if let Some(Ok(goodbye)) = advertisement.map(|daemon| daemon.shutdown()) {
+        let _ = goodbye.recv_timeout(std::time::Duration::from_millis(500));
     }
-    plugin_server.abort();
-    control.abort();
-    let _ = std::fs::remove_file(control_path);
-    result?;
-    Ok(())
+    if let Err(e) = &result {
+        eprintln!("Phone server: {e}");
+    }
+    // Returning would drop the runtime, which waits for every blocking call still running (a DNS lookup
+    // takes up to 30 s offline), and launchd starts the next engine only once this one is gone.
+    std::process::exit(i32::from(result.is_err()))
+}
+/// How long a starting engine waits for the one it replaces to let go of the port. Giving up at once
+/// makes launchd wait out its 10 s throttle before the next try.
+const PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+async fn bind_phones(listen: &str, wait: std::time::Duration) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match TcpListener::bind(listen).await {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+/// Bonjour. A failure leaves the engine running: the QR code carries the address.
+fn advertise(
+    computer_name: &str,
+    engine_id: &str,
+    fingerprint: &str,
+    port: u16,
+) -> Result<mdns_sd::ServiceDaemon> {
+    let daemon = mdns_sd::ServiceDaemon::new()?;
+    let service = mdns_sd::ServiceInfo::new(
+        "_duodeck._tcp.local.",
+        &format!("DuoDeck {}", &engine_id[..8]),
+        &format!("duodeck-{engine_id}.local."),
+        "",
+        port,
+        bonjour_txt(computer_name, engine_id, fingerprint),
+    )?
+    .enable_addr_auto();
+    daemon.register(service)?;
+    Ok(daemon)
 }
 #[cfg(test)]
 async fn phone_upgrade(State(shared): State<Shared>, ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -709,6 +751,24 @@ fn bonjour_txt(
     .collect()
 }
 
+#[cfg(test)]
+mod port_tests {
+    use super::bind_phones;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_starting_engine_waits_for_the_old_one_to_release_the_port() {
+        let old = bind_phones("127.0.0.1:0", Duration::ZERO).await.unwrap();
+        let address = old.local_addr().unwrap().to_string();
+        let refused = bind_phones(&address, Duration::ZERO).await.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(old);
+        });
+        bind_phones(&address, Duration::from_secs(5)).await.unwrap();
+    }
+}
 #[cfg(test)]
 mod bonjour_tests {
     use super::bonjour_txt;
