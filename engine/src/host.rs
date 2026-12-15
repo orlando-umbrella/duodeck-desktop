@@ -598,6 +598,8 @@ impl Host {
                     "version": p.manifest.version,
                     "connected": self.connections.contains_key(&p.manifest.uuid),
                     "builtin": false,
+                    "sideloaded": p.sideloaded.is_some(),
+                    "sha256": p.sideloaded,
                     "icon": p.plugin_icon(),
                     "actions": p.manifest.actions.iter().map(|a| action_descriptor(p, a)).collect::<Vec<_>>(),
                 })
@@ -617,11 +619,12 @@ impl Host {
             "connected":self.connections.contains_key(&p.manifest.uuid),
             "name":if p.manifest.name.is_empty() { &p.manifest.uuid } else { &p.manifest.name },
             "icon":p.plugin_icon(),
+            "sideloaded":p.sideloaded.is_some(),
             "actions":p.manifest.actions.iter().map(|a| action_descriptor(p,a)).collect::<Vec<_>>()
         })).collect();
         let builtin = crate::computer::info();
         plugins.push(builtin.clone());
-        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"pluginUpload":{"maxBytes":crate::install::sideload::MAX_UPLOAD_BYTES},"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
     }
     /// The menu-bar app's status poll: remembers what it reports and hands it a pending update check.
     /// Returns true when the app should check for updates now.

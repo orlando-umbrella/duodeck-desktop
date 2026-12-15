@@ -1006,6 +1006,141 @@ async fn update_reconnects_and_failed_update_rolls_back() {
     env.finish().await;
 }
 
+/// Sends `bytes` the way the phone does: start, 1 MiB chunks, then the side-load request.
+async fn sideload(
+    env: &Env,
+    tx: &crate::host::Sender,
+    bytes: &[u8],
+    announced: &str,
+    replace: bool,
+) -> std::result::Result<Value, ApiError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let start = env
+        .installer
+        .handle_upload_start(tx, &json!({"sizeBytes": bytes.len(), "sha256": announced}))
+        .await?;
+    let id = start["uploadId"].clone();
+    let mut offset = 0;
+    for chunk in bytes.chunks(sideload::CHUNK_BYTES) {
+        let sent = env
+            .installer
+            .handle_upload_chunk(
+                tx,
+                &json!({"uploadId": id, "offset": offset, "data": STANDARD.encode(chunk)}),
+            )
+            .await?;
+        offset += chunk.len();
+        assert_eq!(sent["received"], offset);
+    }
+    env.installer
+        .handle_sideload(
+            &env.shared,
+            tx,
+            &json!({"uploadId": id, "sha256": announced, "replace": replace}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_uploaded_plugin_file_installs_is_marked_replaces_and_removes() {
+    let id = "com.example.side";
+    // More than one chunk, so ordering and the running hash are exercised.
+    let (v1, sha1) = build_plugin_zip_with(id, "1.0.0", sideload::CHUNK_BYTES + 7, true);
+    let (v2, sha2) = build_plugin_zip(id, "2.0.0");
+    let (env, _http) = Env::new(false, Router::new()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let done = sideload(&env, &tx, &v1, &sha1, false)
+        .await
+        .map_err(|e| e.message)
+        .unwrap();
+    assert_eq!(done["id"], id);
+    assert_eq!(done["sha256"], sha1);
+    assert_eq!(done["sideloaded"], true);
+    assert_eq!(done["updated"], false);
+    wait_connected(&env.shared, id, true).await;
+    let listed = env.shared.lock().await.plugin_list();
+    let entry = listed.iter().find(|p| p["id"] == id).unwrap();
+    assert_eq!(entry["sideloaded"], true);
+    assert_eq!(entry["sha256"], sha1);
+
+    let again = sideload(&env, &tx, &v2, &sha2, false).await;
+    assert_eq!(again.unwrap_err().code, "already_installed");
+    let replaced = sideload(&env, &tx, &v2, &sha2, true)
+        .await
+        .map_err(|e| e.message)
+        .unwrap();
+    assert_eq!(replaced["updated"], true);
+    assert_eq!(replaced["version"], "2.0.0");
+    wait_connected(&env.shared, id, true).await;
+
+    env.installer
+        .handle_remove(&env.shared, &tx, &json!({"id": id}))
+        .await
+        .map_err(|e| e.message)
+        .unwrap();
+    let left: Vec<_> = fs::read_dir(&env.plugin_dir).unwrap().flatten().collect();
+    assert!(left.is_empty(), "leftovers: {left:?}");
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn bad_uploads_are_refused_and_leave_nothing_behind() {
+    let (env, _http) = Env::new(false, Router::new()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (other, _rx2) = tokio::sync::mpsc::unbounded_channel();
+    let code = |r: std::result::Result<Value, ApiError>| r.unwrap_err().code;
+
+    let (zip, sha) = build_plugin_zip("com.example.side", "1.0.0");
+    assert_eq!(
+        code(sideload(&env, &tx, &zip, &"0".repeat(64), false).await),
+        "checksum_mismatch"
+    );
+    let (slip, slip_sha) = build_zip_slip_archive();
+    assert_eq!(
+        code(sideload(&env, &tx, &slip, &slip_sha, false).await),
+        "invalid_plugin"
+    );
+    assert!(!env.plugin_dir.join("escape.txt").exists());
+    assert!(!env.plugin_dir.parent().unwrap().join("escape.txt").exists());
+    let (ours, ours_sha) = build_plugin_zip("com.duodeck.fake", "1.0.0");
+    assert_eq!(
+        code(sideload(&env, &tx, &ours, &ours_sha, false).await),
+        "invalid_plugin"
+    );
+    let big = json!({"sizeBytes": sideload::MAX_UPLOAD_BYTES + 1, "sha256": sha});
+    assert_eq!(
+        code(env.installer.handle_upload_start(&tx, &big).await),
+        "too_large"
+    );
+
+    // Another connection cannot touch an upload, and a wrong offset ends it.
+    let start = json!({"sizeBytes": zip.len(), "sha256": sha});
+    let upload = env
+        .installer
+        .handle_upload_start(&tx, &start)
+        .await
+        .map_err(|e| e.message)
+        .unwrap()["uploadId"]
+        .clone();
+    let wrong = json!({"uploadId": upload, "offset": 5, "data": "AAAA"});
+    assert_eq!(
+        code(env.installer.handle_upload_chunk(&other, &wrong).await),
+        "not_found"
+    );
+    assert_eq!(
+        code(env.installer.handle_upload_chunk(&tx, &wrong).await),
+        "invalid_request"
+    );
+    assert_eq!(
+        code(env.installer.handle_upload_chunk(&tx, &wrong).await),
+        "not_found"
+    );
+    let left: Vec<_> = fs::read_dir(&env.plugin_dir).unwrap().flatten().collect();
+    assert!(left.is_empty(), "leftovers: {left:?}");
+    env.finish().await;
+}
+
 #[test]
 fn extraction_is_capped_by_actual_bytes_and_entries() {
     let tmp = tempfile::tempdir().unwrap();

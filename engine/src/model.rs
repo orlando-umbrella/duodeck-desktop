@@ -66,14 +66,19 @@ type ImageCache =
 pub struct Plugin {
     pub root: PathBuf,
     pub manifest: Manifest,
+    /// The SHA-256 of the archive a phone uploaded, when this bundle did not come from the catalogue
+    /// (`install/sideload.rs`).
+    pub sideloaded: Option<String>,
     /// Data URLs by (size cap, manifest name). engine.info is rebuilt every second per phone, so files
     /// are read and base64-encoded once. A reinstalled plugin is a new `Plugin` with an empty cache.
     images: ImageCache,
 }
 impl Plugin {
     pub fn discover_one(root: &Path) -> Result<Self> {
-        let mut manifest: Manifest =
-            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let raw = fs::read(root.join("manifest.json"))?;
+        // Some editors save a UTF-8 byte order mark, which Elgato's app accepts.
+        let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let mut manifest: Manifest = serde_json::from_slice(raw)?;
         if manifest.uuid.is_empty() {
             manifest.uuid = root
                 .file_stem()
@@ -92,6 +97,7 @@ impl Plugin {
         let plugin = Self {
             root: root.canonicalize()?,
             manifest,
+            sideloaded: crate::install::sideload::marker(root),
             images: Default::default(),
         };
         plugin.launch_kind()?;
