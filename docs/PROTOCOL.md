@@ -279,6 +279,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
+| `appearance` | none | Live tile ([below](#live-tile-values)). Key down toggles the Mac between Light and Dark mode. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
@@ -294,7 +295,7 @@ it. Built-ins are not exposed through the legacy profile surface.
 
 #### Live tile values
 
-`cpu`, `memory`, `disk`, `battery`, `network` and `now-playing` are keypad-only, macOS-only, need no Accessibility permission and take no
+`cpu`, `memory`, `disk`, `battery`, `network`, `now-playing` and `appearance` are keypad-only, macOS-only, need no Accessibility permission and take no
 settings. Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
 without a live value has no `value` key):
 
@@ -306,6 +307,7 @@ without a live value has no `value` key):
 | `battery` | `{ "kind": "battery", "percent": 87.0 \| null, "charging": false }`: `percent` is `null` on a Mac with no battery; `charging` is true on mains power (charging or full). |
 | `network` | `{ "kind": "network", "downBps": 1200.0, "upBps": 40.0 }`: bytes per second received and sent over the physical interfaces (`en*`) since the previous sample. |
 | `now-playing` | `{ "kind": "nowPlaying", "player": "Music" \| "Spotify", "title": "…", "artist": "…", "album": "…", "position": 83.4, "duration": 238.0, "playing": true, "art": "data:image/jpeg;base64,…" \| null }`. Nothing open, nothing playing, or Automation permission refused: `{ "kind": "nowPlaying", "playing": false, "title": null }`. |
+| `appearance` | `{ "kind": "appearance", "mode": "dark" \| "light" }`: the Mac's Light or Dark mode, read from `defaults read -g AppleInterfaceStyle` (the command prints `Dark` in Dark mode; in Light the key does not exist and the command fails, which reads as Light). |
 
 `position` and `duration` are seconds. The phone interpolates `position` while `playing`.
 `art` is JPEG or PNG, at most 256 KiB, else `null`; it is read once per track and repeated in each render.
@@ -313,10 +315,16 @@ Key down on `now-playing` runs a fixed script that plays or pauses the playing p
 otherwise the first one with a track; it never launches a player and no setting becomes script text. The
 first use asks for macOS Automation permission.
 
+Key down on `appearance` runs one fixed `osascript` invocation (never a shell, never settings as script
+text) that tells System Events to flip Dark mode, so the Mac follows along wherever it was set. The first
+use triggers the macOS Automation prompt for System Events once; a refusal surfaces as the slot's error
+alert. Because the mode is re-read on each sample, the tile also follows changes made on the Mac itself
+(System Settings, Control Center) while the tile is visible.
+
 Rates: each kind is sampled every 2 s. A render is sent when the value changed, and while a track plays
 also when the playhead jumps (a seek) and when 5 s have passed since the last render, so in practice
-every 6 s (the check runs on the 2 s poll). The CPU comes from `host_statistics`; the player from `osascript`; memory, disk,
-battery and network from fixed system programs (`vm_stat` and `sysctl`, `df`, `pmset`, `netstat`) run with argument arrays, no shell.
+every 6 s (the check runs on the 2 s poll). The CPU comes from `host_statistics`; the player and the appearance toggle from `osascript`; memory, disk,
+battery, network and the appearance mode from fixed system programs (`vm_stat` and `sysctl`, `df`, `pmset`, `netstat`, `defaults`) run with argument arrays, no shell.
 
 **Battery rule:** a kind is sampled only while at least one connected phone has a slot of that action in
 its current `slots.show`. With none visible the engine runs no timer, reads no counters and starts no
