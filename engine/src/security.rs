@@ -163,6 +163,16 @@ pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     }
     result
 }
+/// The file's bytes, or `None` only when it certainly does not exist. Any other failure is an error:
+/// `Path::exists` answers `false` for a file it may not read, and the caller would then replace a
+/// good identity or device list with a new one, which unpairs every phone.
+fn read_existing(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {} (not replaced)", path.display())),
+    }
+}
 impl Security {
     fn fixture_auth(&self) -> bool {
         #[cfg(test)]
@@ -179,10 +189,10 @@ impl Security {
         fs::create_dir_all(base)?;
         fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
         let path = base.join("devices.json");
-        let devices = if path.exists() {
-            serde_json::from_slice(&fs::read(&path)?)?
-        } else {
-            Vec::new()
+        let devices = match read_existing(&path)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("invalid {} (not overwritten)", path.display()))?,
+            None => Vec::new(),
         };
         Ok(Self {
             path,
@@ -589,12 +599,19 @@ impl Security {
     }
 }
 
+/// This engine's certificate and key. Created once, then loaded for good: phones pin its fingerprint, so an
+/// identity that exists but cannot be read or parsed stops the engine instead of being replaced.
 pub async fn certificate(base: &Path) -> Result<(axum_server::tls_rustls::RustlsConfig, String)> {
     let path = base.join("identity.json");
     // One atomic file means a crash cannot leave a mismatched key/certificate pair.
-    let identity: Value = if path.exists() {
-        serde_json::from_slice(&fs::read(&path)?)?
+    let identity: Value = if let Some(bytes) = read_existing(&path)? {
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid {} (not replaced)", path.display()))?
     } else {
+        eprintln!(
+            "Identity: none at {}; creating one. Phones paired before must pair again.",
+            path.display()
+        );
         let key = rcgen::KeyPair::generate()?;
         let cert = rcgen::CertificateParams::new(vec!["localhost".into(), "duodeck.local".into()])?
             .self_signed(&key)?;
@@ -624,6 +641,59 @@ pub async fn certificate(base: &Path) -> Result<(axum_server::tls_rustls::Rustls
 mod tests {
     use super::*;
     use crate::cpace::tests::Initiator;
+    #[tokio::test]
+    async fn the_identity_is_created_once_and_then_loaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, first) = certificate(tmp.path()).await.unwrap();
+        let path = tmp.path().join("identity.json");
+        let stored = fs::read(&path).unwrap();
+        // Every engine start (so every update) after the first one.
+        for _ in 0..2 {
+            let (_, again) = certificate(tmp.path()).await.unwrap();
+            assert_eq!(again, first);
+        }
+        assert_eq!(fs::read(&path).unwrap(), stored);
+    }
+    /// The file format of 0.1.0 to 0.1.5, written here by hand: those installs keep their identity.
+    #[tokio::test]
+    async fn an_identity_from_an_earlier_version_keeps_its_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into(), "duodeck.local".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let old =
+            json!({"cert":cert.pem(),"key":key.serialize_pem(),"fingerprint":hash(cert.der())});
+        fs::write(tmp.path().join("identity.json"), old.to_string()).unwrap();
+        let (_, fingerprint) = certificate(tmp.path()).await.unwrap();
+        assert_eq!(fingerprint, hash(cert.der()));
+    }
+    #[tokio::test]
+    async fn an_unreadable_or_damaged_identity_is_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("identity.json");
+        fs::write(&path, "{ damaged").unwrap();
+        assert!(certificate(tmp.path()).await.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ damaged");
+        // A directory fails to read with something other than NotFound, for root too (CI).
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(certificate(tmp.path()).await.is_err());
+        assert!(path.is_dir());
+    }
+    #[test]
+    fn an_unreadable_or_damaged_device_list_is_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("devices.json");
+        fs::write(&path, "[ damaged").unwrap();
+        assert!(Security::load(tmp.path()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ damaged");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(Security::load(tmp.path()).is_err());
+        assert!(path.is_dir());
+    }
     #[test]
     fn claim_expiry_single_use_hash_restart_and_revoke() {
         let tmp = tempfile::tempdir().unwrap();
