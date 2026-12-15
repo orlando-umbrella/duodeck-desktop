@@ -3,14 +3,13 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 16] = [
+const ACTIONS: [(&str, &str); 15] = [
     ("open-link", "Open link"),
     ("open-app", "Open app"),
     ("shortcut", "Run Apple Shortcut"),
     ("paste", "Paste text"),
     ("hotkey", "Hotkey"),
     ("media", "Media"),
-    ("screen", "Lock or sleep screen"),
     ("volume", "System volume"),
     ("brightness", "Screen brightness"),
     ("scrub", "Media scrub"),
@@ -228,29 +227,6 @@ async fn run(program: &str, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-/// The exact fixed command the `screen` built-in runs (program and argument array, never a shell);
-/// the unit tests pin both as the fake runner. A missing or null `mode` defaults to lock, as `media`
-/// defaults to `playPause`; any other value only errors, so a wrong mode can never shut down, restart
-/// or log out. Lock switches to the login window with the binary the menu bar's user menu runs (no
-/// Accessibility permission involved); sleep-display is `pmset displaysleepnow`. Both only affect
-/// the user's own Mac, so the key asks for no confirmation.
-fn screen_command(settings: &Value) -> Result<(&'static str, &'static [&'static str])> {
-    let mode = match settings.get("mode") {
-        None | Some(Value::Null) => None,
-        Some(mode) => Some(
-            mode.as_str()
-                .context("screen mode must be lock or sleep-display")?,
-        ),
-    };
-    match mode {
-        None | Some("lock") => Ok((
-            "/System/Library/CoreServices/Menu Extras/user.menu/Contents/Resources/CGSession",
-            &["-suspend"],
-        )),
-        Some("sleep-display") => Ok(("/usr/bin/pmset", &["displaysleepnow"])),
-        Some(other) => bail!("screen mode must be lock or sleep-display, not {other:?}"),
-    }
-}
 pub async fn execute(action: &str, settings: &Value) -> Result<()> {
     execute_with_accessibility(action, settings, accessibility()).await
 }
@@ -346,10 +322,6 @@ async fn execute_with_accessibility(action: &str, settings: &Value, trusted: boo
             );
             run("/usr/bin/osascript", &["-l", "JavaScript", "-e", &script]).await
         }
-        "screen" => {
-            let (program, args) = screen_command(settings)?;
-            run(program, args).await
-        }
         // The live value is sampled by `tiles`; the key itself does nothing.
         "cpu" | "memory" | "disk" | "battery" | "network" => Ok(()),
         "now-playing" => crate::tiles::play_pause().await,
@@ -392,70 +364,5 @@ mod bundle_tests {
         ] {
             assert!(!valid_bundle_id(bad), "{bad}");
         }
-    }
-}
-
-#[cfg(test)]
-mod screen_tests {
-    use super::*;
-    const LOCK: (&str, &[&str]) = (
-        "/System/Library/CoreServices/Menu Extras/user.menu/Contents/Resources/CGSession",
-        &["-suspend"],
-    );
-    const SLEEP: (&str, &[&str]) = ("/usr/bin/pmset", &["displaysleepnow"]);
-
-    /// The fake runner: the exact fixed command each `screen` mode runs, pinned. Neither can shut
-    /// down, restart or log out, and neither asks for a confirmation.
-    #[test]
-    fn the_exact_command_per_screen_mode() {
-        assert_eq!(
-            screen_command(&json!({})).unwrap(),
-            LOCK,
-            "no mode defaults to lock"
-        );
-        assert_eq!(screen_command(&json!({"mode":null})).unwrap(), LOCK);
-        assert_eq!(screen_command(&json!({"mode":"lock"})).unwrap(), LOCK);
-        assert_eq!(
-            screen_command(&json!({"mode":"sleep-display"})).unwrap(),
-            SLEEP
-        );
-    }
-
-    /// Any other mode (or a non-string one) does nothing and returns an error, never a command.
-    #[test]
-    fn any_other_screen_mode_only_errors() {
-        for settings in [
-            json!({"mode":"shut-down"}),
-            json!({"mode":"shutdown"}),
-            json!({"mode":"restart"}),
-            json!({"mode":"logout"}),
-            json!({"mode":"sleep"}),
-            json!({"mode":"lock screen"}),
-            json!({"mode":""}),
-            json!({"mode":5}),
-        ] {
-            assert!(
-                screen_command(&settings).is_err(),
-                "mode {:?} must be refused",
-                settings["mode"]
-            );
-        }
-    }
-
-    /// The descriptor: a Keypad built-in that needs no Accessibility and exists only on macOS.
-    #[test]
-    fn screen_is_an_unconditional_macos_keypad_builtin() {
-        assert!(is_action("com.duodeck.computer.screen"));
-        assert_eq!(controllers("com.duodeck.computer.screen"), &["Keypad"]);
-        let screen = info()["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["uuid"] == "com.duodeck.computer.screen")
-            .unwrap()
-            .clone();
-        assert_eq!(screen["controllers"], json!(["Keypad"]));
-        assert_eq!(screen["requiresAccessibility"], false);
-        assert_eq!(screen["available"], cfg!(target_os = "macos"));
     }
 }
