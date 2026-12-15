@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-15T18:05:40Z",
+  "updatedAt": "2026-12-15T19:45:44Z",
   "plugins": [
     {
       "id": "de.felitendo.obs-tools",
@@ -750,6 +750,64 @@
         "testedAt": "2026-12-13",
         "engineVersion": "0.1.0",
         "notes": "Failed on macOS arm64: launched but did not connect over SDK WebSocket within 8s"
+      }
+    },
+    {
+      "id": "com.duodeck.keepawake",
+      "name": "Keep Mac awake",
+      "author": "DuoDeck",
+      "description": "Keep your Mac from sleeping with one key: on/off toggle with an optional timer. Uses macOS caffeinate.",
+      "category": "productivity",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/orlando-umbrella/duodeck-desktop/tree/main/plugins/keep-awake",
+      "version": "0.1.0",
+      "runtime": "nodejs",
+      "os": [
+        "macos"
+      ],
+      "download": {
+        "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.15/com.duodeck.keepawake.streamDeckPlugin",
+        "sha256": "5659139852ab26193542679b5f8d3cc60b1fdc4207c4bb5a725eb72f9063560f",
+        "sizeBytes": 7122
+      },
+      "actionsCount": 1,
+      "tested": {
+        "status": "untested",
+        "os": [
+          "macos"
+        ],
+        "testedAt": "2026-12-15",
+        "engineVersion": "0.1.6",
+        "notes": "First-party; unit-tested in CI (fake spawner/clock). Fixed caffeinate argv, no shell."
+      }
+    },
+    {
+      "id": "com.duodeck.btbattery",
+      "name": "Bluetooth battery",
+      "author": "DuoDeck",
+      "description": "Battery level of AirPods, keyboards, mice and controllers connected to your Mac, as a live ring.",
+      "category": "productivity",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/orlando-umbrella/duodeck-desktop/tree/main/plugins/bt-battery",
+      "version": "0.1.0",
+      "runtime": "nodejs",
+      "os": [
+        "macos"
+      ],
+      "download": {
+        "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.15/com.duodeck.btbattery.streamDeckPlugin",
+        "sha256": "adcb9f66cec36a3f1357f7fe3ddc295bff6e25ee748081266244927ced06c315",
+        "sizeBytes": 10042
+      },
+      "actionsCount": 1,
+      "tested": {
+        "status": "untested",
+        "os": [
+          "macos"
+        ],
+        "testedAt": "2026-12-15",
+        "engineVersion": "0.1.6",
+        "notes": "First-party; unit-tested in CI with ioreg/system_profiler fixtures. execFile with fixed argv, no shell, no network."
       }
     }
   ]
