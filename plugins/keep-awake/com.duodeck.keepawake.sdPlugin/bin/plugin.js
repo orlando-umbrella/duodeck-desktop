@@ -15,7 +15,7 @@
 const { spawn: spawnChild } = require('node:child_process');
 
 // `caffeinate -d` keeps the display awake, `-i` keeps the system awake on idle; one argument, one fixed argv.
-const CAFFEINATE = 'caffeinate';
+const CAFFEINATE = '/usr/bin/caffeinate';
 const CAFFEINATE_ARGV = ['-di'];
 
 // The manifest's `duration` options, as milliseconds. Anything else (or missing) means indefinite.
@@ -108,9 +108,19 @@ function createKeepAwake({
         turnOff(context);
       } else {
         key.on = true;
-        key.child = spawn(CAFFEINATE, CAFFEINATE_ARGV);
-        if (typeof key.child.on === 'function') {
-          key.child.on('error', (error) => log(`keep-awake: ${CAFFEINATE}: ${error.message}`));
+        const child = spawn(CAFFEINATE, CAFFEINATE_ARGV);
+        key.child = child;
+        if (typeof child.on === 'function') {
+          // The hold is gone if caffeinate fails to start or dies: show off, never a false "on".
+          // release() clears key.child before killing, so a deliberate off is not reported here.
+          const lost = (why) => {
+            if (key.child !== child) return;
+            log(`keep-awake: ${CAFFEINATE}: ${why}`);
+            key.child = null;
+            turnOff(context);
+          };
+          child.on('error', (error) => lost(error.message));
+          child.on('exit', (code, signal) => lost(`exited (${signal || code})`));
         }
         arm(context);
       }
