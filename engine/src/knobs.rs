@@ -570,7 +570,13 @@ pub async fn run(
             // only fills a key that just appeared and has no value yet.
             for (device, position, kind) in keys {
                 if let Some(face) = faces.get(&kind) {
-                    host.apply_knob_face(&device, position, kind, face, readings.contains_key(&kind));
+                    host.apply_knob_face(
+                        &device,
+                        position,
+                        kind,
+                        face,
+                        readings.contains_key(&kind),
+                    );
                 }
             }
         }
@@ -1217,7 +1223,11 @@ mod tests {
         let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display));
         let mut rx = {
             let mut host = shared.lock().await;
-            show_knob_keys(&mut host, "volume", &[("up", Some("up")), ("down", Some("down"))])
+            show_knob_keys(
+                &mut host,
+                "volume",
+                &[("up", Some("up")), ("down", Some("down"))],
+            )
         };
         let mut faces = Faces::default();
         // Every key's face shows the level: 50 %.
@@ -1276,9 +1286,8 @@ mod tests {
     async fn the_brightness_dial_still_steps_five_percent_per_detent_through_the_backend() {
         let sink: Arc<dyn AudioSink> = Arc::new(FakeSink::new(0.5, false));
         let display: Arc<dyn BrightnessBackend> = Arc::new(FakeBrightness::new(0.5));
-        let level = |backend: &Arc<dyn BrightnessBackend>| {
-            backend.brightness().unwrap().level.unwrap()
-        };
+        let level =
+            |backend: &Arc<dyn BrightnessBackend>| backend.brightness().unwrap().level.unwrap();
         rotate(Kind::Brightness, 2, &sink, &display).await.unwrap();
         assert_eq!(level(&display), 0.6);
         rotate(Kind::Brightness, -6, &sink, &display).await.unwrap();
