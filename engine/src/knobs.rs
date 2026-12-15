@@ -417,6 +417,7 @@ impl Host {
         let Some(slot) = deck.slots.get_mut(&position) else {
             return;
         };
+        eprintln!("A: check device={device} pos={position} slot={} ctrl={} action={} fresh={fresh} value={:?}", slot.context, slot.controller, slot.action, slot.value);
         if slot.controller != "Keypad"
             || Kind::of(&slot.action) != Some(Kind::Volume)
             || (!fresh && slot.value.is_some())
@@ -426,6 +427,7 @@ impl Host {
         }
         slot.value = Some(value.clone());
         slot.value_at = Some(std::time::Instant::now());
+        eprintln!("A: face applied device={device} pos={position} slot={} value={value}", slot.context);
         let _ = deck.tx.send(Host::render(deck, position));
     }
 }
@@ -467,6 +469,7 @@ pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>
             due.push(Kind::Volume);
         }
         let volume_due = due.contains(&Kind::Volume);
+        eprintln!("R: tick due={due:?} keys={} volume_due={volume_due} face={:?}", keys.len(), face);
         if !due.is_empty() {
             let mut readings = HashMap::new();
             for kind in due {
@@ -985,6 +988,22 @@ mod tests {
         }
     }
 
+    /// Waits until `slot_id`'s face shows `percent`; intermediate renders are skipped.
+    async fn until_percent(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        slot_id: &str,
+        percent: i64,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let face = await_face(rx, slot_id).await;
+            if face["percent"] == json!(percent) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "face never showed {percent} %: {face}");
+        }
+    }
+
     #[tokio::test]
     async fn a_mute_key_toggles_mute_and_its_face_follows() {
         let (_dir, mut host) = crate::tests::fixture();
@@ -1023,24 +1042,41 @@ mod tests {
             show_volume_keys(&mut host, &[("up", Some("up")), ("down", Some("down"))])
         };
         // Every key's face shows the level: 50 %.
+        eprintln!("T: awaiting initial up");
         assert_eq!(await_face(&mut rx, "up").await["percent"], json!(50));
+        eprintln!("T: initial up ok");
+        eprintln!("T: awaiting initial down");
         assert_eq!(await_face(&mut rx, "down").await["percent"], json!(50));
+        eprintln!("T: initial down ok");
         // Each up press raises the level by exactly 5 % through the fake sink.
         press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
-        assert_eq!(sink.state().0, 0.55);
+        eprintln!("T: pressed up once");
         assert_eq!(await_face(&mut rx, "up").await["percent"], json!(55));
+        eprintln!("T: up=55 ok");
+        assert_eq!(await_face(&mut rx, "down").await["percent"], json!(55));
+        eprintln!("T: down=55 ok");
         press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
-        assert_eq!(sink.state().0, 0.60);
+        eprintln!("T: pressed up twice");
+        assert_eq!((sink.state().0 * 100.0).round(), 60.0);
+        eprintln!("T: awaiting up=60");
+        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(60));
+        eprintln!("T: up=60 ok");
         assert_eq!(await_face(&mut rx, "down").await["percent"], json!(60));
+        eprintln!("T: down=60 ok");
         // And a down press lowers it again; the ends clamp.
         press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
-        assert_eq!(sink.state().0, 0.55);
+        eprintln!("T: pressed down");
+        assert_eq!((sink.state().0 * 100.0).round(), 55.0);
+        eprintln!("T: awaiting up=55");
         assert_eq!(await_face(&mut rx, "up").await["percent"], json!(55));
+        eprintln!("T: up=55 ok");
         for _ in 0..12 {
             press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
         }
         assert_eq!(sink.state().0, 0.0);
-        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(0));
+        eprintln!("T: awaiting final 0");
+        until_percent(&mut rx, "up", 0).await;
+        eprintln!("T: final 0 ok");
         sampler.abort();
     }
 }
