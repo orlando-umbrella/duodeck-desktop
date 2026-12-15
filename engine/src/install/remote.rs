@@ -21,7 +21,7 @@ use std::{
 /// The catalogue signing public key (base64, 32 bytes), pinned in the engine. Empty means remote
 /// catalogues are off and the engine uses its built-in copy only. The private half is the login
 /// keychain item "DuoDeck catalogue signing key" on the release Mac (`tools/sign-catalogue`).
-pub const PUBLIC_KEY: &str = "";
+pub const PUBLIC_KEY: &str = "6Eztg8nrUqfZd3Q3PjXnsL0NLtQJZWZKtgSjTfft0rU=";
 pub const CATALOGUE_URL: &str =
     "https://orlando-umbrella.github.io/duodeck-desktop/catalogue/catalogue.json";
 pub const REFRESH_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
