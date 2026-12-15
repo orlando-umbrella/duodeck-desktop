@@ -45,6 +45,12 @@ The old arrangement tied the engine to the UI app: quit the app and the phone lo
 
 How it works: the app embeds the project's EdDSA **public** key (`SUPublicEDKey`) and a feed URL (`SUFeedURL`). Once a day (and from the menu item **Check for Updates…**) Sparkle downloads `appcast.xml`, verifies each item's EdDSA signature against the key, downloads the zip (or a small delta from the installed version), replaces the app atomically and relaunches. macOS then runs the new engine because the app restarts the agent.
 
+Updates download and install in the background by default (`SUAutomaticallyUpdate` and `SUEnableAutomaticChecks` in `Info.plist`): Sparkle installs a downloaded update when the app quits, with no prompt. **Update automatically** in the settings window turns that off (Sparkle then asks before installing); the choice is kept in Sparkle's user defaults across updates. On first launch the toggle carries a one-line recommendation to leave it on; when it is off it explains why it matters ("New buttons and fixes arrive through updates. Keep this on to get them automatically."). The app reports the choice to the engine, and the phone shows a one-time tip when it is off.
+
+**Pushing an update.** The signed catalogue (below) may carry `"engine": { "latest": "0.1.5", "minimum": "0.1.4", "urgent": false }`. The engine relays it to the app on every status poll (about every 2 s); when `latest` is newer than the app's `CFBundleShortVersionString`, the app runs a Sparkle check at once instead of waiting for the daily one: with auto-update on it downloads and installs silently on quit. `urgent: true`, or an app older than `minimum`, installs as soon as the download finishes (the app relaunches itself), and with auto-update off Sparkle shows the update even if the user skipped it before. Below `minimum` the phone also says "Update DuoDeck on your Mac". `"app": { "minimumBuild": 1010 }` makes phones older than that build suggest an App Store / TestFlight update (the phone cannot update itself). Both blocks are read only from the Ed25519-signed catalogue, so nobody else can push an update; Sparkle still verifies every download against `SUPublicEDKey`. To push: publish the release (appcast), then add or bump the block and sign the catalogue as below.
+
+New buttons do not need an app update at all: they ship as first-party plugins through the signed catalogue (below).
+
 | Alternative | Verdict |
 |---|---|
 | Sparkle vs a custom updater | Custom means writing signature verification, atomic replace, rollback, relaunch, deltas and an update UI, and keeping them secure. Sparkle is the maintained answer for this exact case. **Sparkle.** |
@@ -93,6 +99,29 @@ engine/desktop/appcast.sh <folder> https://github.com/orlando-umbrella/duodeck-d
 - Notarization uses `notarytool` with an App Store Connect API key. `package.sh` reads `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID` from the dotenv file named by `DUODECK_ASC_ENV`, inside a subshell, and never prints them. The app is submitted and stapled first, then the dmg is built from the stapled app, signed, submitted and stapled.
 - `build.sh` stays the quick dev build (debug engine, ad-hoc, child-process engine, `--screenshot` hook).
 
+### Plugin catalogue releases
+
+The engine reads the plugin catalogue from GitHub Pages of this repository, signed with an Ed25519 key that only the release Mac holds (docs/PROTOCOL.md, "Plugin management surface"). Publishing a new first-party button (plugins/README.md) or a catalogue change needs no engine or app release:
+
+```sh
+# One-time: create the signing key in the login keychain ("DuoDeck catalogue signing key"); prints only the public key.
+tools/sign-catalogue --generate
+#   -> pin that public key as PUBLIC_KEY in engine/src/install/remote.rs (one engine release turns remote catalogues on)
+
+# Each catalogue release:
+#   1. new plugin: upload the archive the Plugins workflow packed to a GitHub release of this repository;
+#      add its entry to catalogue/catalogue.json with download.url, sha256 and sizeBytes from the workflow output
+#   2. bump "updatedAt" in catalogue/catalogue.json (UTC, 2026-12-15T10:00:00Z form; engines refuse anything not newer)
+tools/sign-catalogue
+#   -> docs/catalogue/catalogue.json + catalogue.json.sig (refuses an updatedAt that is not newer than the published one,
+#      and a key that is not the one pinned in the engine)
+#   3. commit catalogue/ and docs/catalogue/ in one PR and merge: Pages serves it; engines pick it up within 6 hours
+```
+
+- The tool never prints the private key; `--public-key` prints the public half. Back up the keychain item (a password manager), never commit it: a lost key needs an engine release to pin a new one, and engines keep using their last good catalogue meanwhile.
+- `catalogue/catalogue.json` is also the copy built into each engine release, so a fresh install with no network still has a catalogue.
+- `tools/sign-catalogue --self-test` (CI) signs with a throwaway key and checks the signature; it touches no keychain.
+
 ### Hosting the updates
 
 Recommended: **GitHub Releases of this repository** (`orlando-umbrella/duodeck-desktop`). Free, global CDN, no size problem, and deltas are just more assets. Update checks fetch `https://github.com/orlando-umbrella/duodeck-desktop/releases/latest/download/appcast.xml`, which redirects to the newest release's `appcast.xml` (each release uploads the full appcast).
@@ -129,5 +158,6 @@ Menu bar → **Uninstall DuoDeck…** (or `DuoDeck --uninstall [--remove-data]`)
 |---|---|---|
 | Developer ID key access | The first `codesign` call can wait for a Keychain "Always Allow" dialog, so a headless run hangs. | Run `engine/desktop/package.sh --sign developer-id ...` once at the Mac's screen and click **Always Allow**, or use a dedicated release keychain unlocked by the release script. |
 | Sparkle key | Losing the private key means users cannot be updated without a re-download. | Run `generate_keys` (step 1 above) and keep the exported file in a password manager. Never commit it. |
+| Catalogue key | Losing it means an engine release before the catalogue can change again. | Run `tools/sign-catalogue --generate` once, pin the printed key in `engine/src/install/remote.rs`, back the keychain item up. Never commit it. |
 | Feed domain | The URL is baked into every build. | Decide the domain before the first public release. |
 | Permission prompts | They need a GUI click. | Install the notarized dmg on a Mac that never ran DuoDeck and follow First run. |

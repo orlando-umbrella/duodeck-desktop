@@ -1,0 +1,10 @@
+#!/bin/bash
+# Signs catalogue/catalogue.json for the engine's remote catalogue and writes docs/catalogue/catalogue.json(.sig).
+# The private key is the login keychain item "DuoDeck catalogue signing key"; it is never printed.
+#   tools/sign-catalogue                 sign catalogue/catalogue.json into docs/catalogue/
+#   tools/sign-catalogue --generate      create the key once (prints only the public key)
+#   tools/sign-catalogue --public-key    print the public key of the keychain key
+#   tools/sign-catalogue --self-test     sign and verify with a throwaway key (no keychain; CI runs this)
+# See docs/DESKTOP-DISTRIBUTION.md, "Plugin catalogue releases".
+set -euo pipefail
+exec /usr/bin/env swift "$(cd "$(dirname "$0")" && pwd)/sign-catalogue.swift" "$@"

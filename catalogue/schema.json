@@ -15,6 +15,26 @@
       "type": "string",
       "format": "date-time"
     },
+    "engine": {
+      "type": "object",
+      "description": "Update push for the desktop app; engines read it only from the signed catalogue.",
+      "required": ["latest"],
+      "additionalProperties": false,
+      "properties": {
+        "latest": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){0,3}$" },
+        "minimum": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){0,3}$" },
+        "urgent": { "type": "boolean" }
+      }
+    },
+    "app": {
+      "type": "object",
+      "description": "Oldest phone app build these engines support; older phones suggest a store update.",
+      "required": ["minimumBuild"],
+      "additionalProperties": false,
+      "properties": {
+        "minimumBuild": { "type": "integer", "minimum": 1 }
+      }
+    },
     "plugins": {
       "type": "array",
       "items": {

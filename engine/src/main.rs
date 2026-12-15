@@ -1,6 +1,7 @@
 mod apps;
 mod computer;
 mod cpace;
+mod declared;
 mod desktop;
 mod dials;
 mod host;
@@ -55,11 +56,11 @@ async fn main() -> Result<()> {
     let mut insecure_dev = false;
     let mut pair_host = None;
     let mut log_to_file = false;
+    // Developer override (unsigned file or URL); otherwise the signed remote catalogue, see below.
     let mut catalogue_source = env::var("DUODECK_CATALOGUE")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(|s| CatalogueSource::from_arg(&s))
-        .unwrap_or(CatalogueSource::Embedded);
+        .map(|s| CatalogueSource::from_arg(&s));
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -73,9 +74,9 @@ async fn main() -> Result<()> {
                 store_arg = Some(args.next().context("--settings requires a path")?.into())
             }
             "--catalogue" => {
-                catalogue_source = CatalogueSource::from_arg(
+                catalogue_source = Some(CatalogueSource::from_arg(
                     &args.next().context("--catalogue requires a path or URL")?,
-                );
+                ));
             }
             "--listen" => listen = args.next().context("--listen requires an address")?,
             "--no-mdns" => mdns = false,
@@ -129,6 +130,20 @@ async fn main() -> Result<()> {
     let phone_listener = TcpListener::bind(&listen).await?;
     let phone_address = phone_listener.local_addr()?;
     let phone_port = phone_address.port();
+    let catalogue_source =
+        catalogue_source.unwrap_or_else(|| match install::remote::pinned_key() {
+            Some(key) => CatalogueSource::Signed(Arc::new(install::remote::SignedCatalogue::new(
+                key,
+                install::remote::CATALOGUE_URL.to_owned(),
+                base.join("Catalogue"),
+            ))),
+            None => CatalogueSource::Embedded,
+        });
+    // Update pushes (`engine` / `app` blocks) are read only from the signed catalogue.
+    let releases = match &catalogue_source {
+        CatalogueSource::Signed(signed) => Some(signed.clone()),
+        _ => None,
+    };
     let shared = Arc::new(Mutex::new(Host {
         security,
         plugins: plugins.clone(),
@@ -139,6 +154,8 @@ async fn main() -> Result<()> {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
+        releases,
+        desktop: Default::default(),
     }));
     tokio::spawn(knobs::run(shared.clone(), knobs::core_audio()));
     tokio::spawn(tiles::run(
@@ -151,6 +168,9 @@ async fn main() -> Result<()> {
         .with_state(shared.clone());
     let plugin_server = tokio::spawn(async move { axum::serve(plugin_listener, plugin_app).await });
     let installer = Arc::new(Installer::new(plugin_dir, plugin_port, catalogue_source));
+    if let CatalogueSource::Signed(signed) = &installer.catalogue_source {
+        signed.clone().spawn_refresh(installer.client.clone());
+    }
     installer.launch_all(&plugins).await?;
     let advertisement = if mdns {
         let daemon = mdns_sd::ServiceDaemon::new()?;

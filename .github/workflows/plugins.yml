@@ -1,0 +1,49 @@
+name: Plugins
+
+# Packs each first-party plugin (plugins/<name>/<uuid>.sdPlugin) into a .streamDeckPlugin and prints the SHA-256 and
+# size a catalogue entry pins. The engine's `cargo test` validates the same bundles (manifest, DuoDeck block, CodePath).
+# Uploading an archive to a release and signing the catalogue are release steps (docs/DESKTOP-DISTRIBUTION.md).
+on:
+  push:
+    branches: [main]
+    paths: ["plugins/**", "tools/**", "catalogue/**", ".github/workflows/plugins.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["plugins/**", "tools/**", "catalogue/**", ".github/workflows/plugins.yml"]
+
+concurrency:
+  group: plugins-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Syntax-check plugin code
+        run: |
+          for f in plugins/*/*.sdPlugin/bin/*.js; do node --check "$f"; done
+      - name: Pack, print SHA-256 and size
+        run: |
+          ./plugins/pack.sh dist | tee "$RUNNER_TEMP/pack.txt"
+          { echo '### First-party plugins'; echo '```'; cat "$RUNNER_TEMP/pack.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamDeckPlugins
+          path: dist/*.streamDeckPlugin
+          if-no-files-found: error
+
+  sign-tool:
+    # The catalogue signing tool's self-test (throwaway key, no keychain): it must keep compiling and signing.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./tools/sign-catalogue --self-test

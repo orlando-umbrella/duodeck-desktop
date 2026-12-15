@@ -42,6 +42,17 @@ pub struct Host {
     pub decks: HashMap<String, Deck>,
     pub connections: HashMap<String, Sender>,
     pub inspectors: HashMap<String, crate::inspector::Inspector>,
+    /// The signed catalogue, for its update push (`engine` / `app` blocks); `None` without one.
+    pub releases: Option<std::sync::Arc<crate::install::remote::SignedCatalogue>>,
+    /// What the menu-bar app last reported over the control socket.
+    pub desktop: DesktopReport,
+}
+/// The menu-bar app's version and its "Update automatically" choice; both unknown until it reports
+/// (an engine run from the command line never does).
+#[derive(Default)]
+pub struct DesktopReport {
+    pub version: Option<String>,
+    pub auto_update: Option<bool>,
 }
 fn send(tx: &Sender, value: Value) {
     let _ = tx.send(value);
@@ -338,6 +349,9 @@ impl Host {
             self.inspector_broadcast(context, json!({"event":event,"action":msg.get("action").cloned().unwrap_or_else(|| json!(self.decks[&device].slots[&position].action)),"context":context,"payload":msg["payload"]}));
             return Ok(());
         }
+        if event == "setFeedback" && self.decks[&device].slots[&position].controller != "Encoder" {
+            return self.key_feedback(plugin_id, &device, position, &msg);
+        }
         if matches!(
             event,
             "setFeedback" | "setFeedbackLayout" | "setTriggerDescription"
@@ -456,6 +470,39 @@ impl Host {
 }
 
 impl Host {
+    /// `setFeedback` on a key: allowed for actions that declare a `level`, `onoff` or `text` live face
+    /// (`declared.rs`); the reading becomes the slot's `slot.render` `value`.
+    fn key_feedback(
+        &mut self,
+        plugin_id: &str,
+        device: &str,
+        position: usize,
+        msg: &Value,
+    ) -> Result<()> {
+        let action_id = self.decks[device].slots[&position].action.clone();
+        let live = self
+            .plugins
+            .iter()
+            .find(|p| p.manifest.uuid == plugin_id)
+            .and_then(|p| p.manifest.actions.iter().find(|a| a.uuid == action_id))
+            .and_then(|a| a.duodeck.as_ref())
+            .and_then(|d| d.live);
+        let Some(live) = live else {
+            bail!("feedback on a key needs a declared DuoDeck Live face");
+        };
+        let value = live.feedback_value(&msg["payload"])?;
+        let deck = self.decks.get_mut(device).unwrap();
+        let slot = deck.slots.get_mut(&position).unwrap();
+        if slot.value.as_ref() == Some(&value) {
+            return Ok(());
+        }
+        slot.value = Some(value);
+        slot.value_at = Some(std::time::Instant::now());
+        if deck.relay {
+            send(&deck.tx, Self::render(deck, position));
+        }
+        Ok(())
+    }
     pub(crate) fn render(deck: &Deck, position: usize) -> Value {
         let slot = &deck.slots[&position];
         if slot.controller == "Encoder" {
@@ -563,7 +610,30 @@ impl Host {
         })).collect();
         let builtin = crate::computer::info();
         plugins.push(builtin.clone());
-        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()}})
+        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+    }
+    /// The update push as the phone sees it: whether the Mac app is out of date (`available`) or too old
+    /// (`desktopBelowMinimum`, the phone says "Update DuoDeck on your Mac"), and the oldest phone build
+    /// the catalogue still supports (`appMinimumBuild`). Comes only from the signed catalogue.
+    pub fn update_info(&self) -> Value {
+        use crate::install::catalogue::version_lt;
+        let (engine, app) = self
+            .releases
+            .as_ref()
+            .map(|r| r.releases())
+            .unwrap_or_default();
+        let version = self.desktop.version.as_deref();
+        let latest = engine.as_ref().map(|e| e.latest.as_str());
+        let minimum = engine.as_ref().and_then(|e| e.minimum.as_deref());
+        json!({
+            "desktopVersion": version,
+            "latest": latest,
+            "minimum": minimum,
+            "urgent": engine.as_ref().is_some_and(|e| e.urgent),
+            "available": matches!((version, latest), (Some(v), Some(l)) if version_lt(v, l)),
+            "desktopBelowMinimum": matches!((version, minimum), (Some(v), Some(m)) if version_lt(v, m)),
+            "appMinimumBuild": app.map(|a| a.minimum_build),
+        })
     }
     pub fn slot_event(&self, device: &str, session: &str, slot_id: &str, down: bool) -> Result<()> {
         let deck = self
@@ -914,12 +984,17 @@ impl Host {
 /// One installed action as the phone sees it in `engine.info` and `plugin.list`.
 /// `icon` is the action-list icon (falls back to the key image), `keyImage` the default key look; both
 /// are PNG data URLs (`@2x` preferred) or null.
+/// `duodeck` (declared settings, icon and live face) is present only when the manifest declares it.
 fn action_descriptor(plugin: &Plugin, action: &crate::model::Action) -> Value {
-    json!({
+    let mut descriptor = json!({
         "uuid": action.uuid,
         "name": action.name,
         "icon": plugin.action_icon(action),
         "keyImage": plugin.key_image(action),
         "controllers": action.controllers,
-    })
+    });
+    if let Some(declared) = &action.duodeck {
+        descriptor["duodeck"] = declared.to_json();
+    }
+    descriptor
 }

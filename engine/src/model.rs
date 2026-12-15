@@ -56,6 +56,9 @@ pub struct Action {
     pub encoder: Value,
     #[serde(default)]
     pub property_inspector_path: Option<String>,
+    /// DuoDeck's extension: declared settings, icon and live face (`declared.rs`).
+    #[serde(rename = "DuoDeck", default)]
+    pub duodeck: Option<crate::declared::Declared>,
 }
 type ImageCache =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(usize, String), Option<String>>>>;
@@ -78,6 +81,13 @@ impl Plugin {
                 .filter(|s| !s.is_empty())
                 .context("manifest missing UUID and folder stem")?
                 .to_owned();
+        }
+        for action in &manifest.actions {
+            if let Some(declared) = &action.duodeck {
+                declared
+                    .validate()
+                    .with_context(|| format!("action {}: DuoDeck", action.uuid))?;
+            }
         }
         let plugin = Self {
             root: root.canonicalize()?,

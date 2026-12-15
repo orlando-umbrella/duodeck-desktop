@@ -10,7 +10,9 @@ final class SettingsModel: ObservableObject {
     struct Phone: Decodable, Identifiable { let deviceId: String; let deviceName: String; var id: String { deviceId } }
     /// A phone that found this Mac over Bonjour and asked to pair: read `code` out on the phone.
     struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
-    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool? }
+    /// The signed catalogue's update push (`engine` block), relayed by the engine.
+    struct Release: Decodable, Equatable { let latest: String; let minimum: String?; let urgent: Bool? }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release? }
     @Published var phones: [Phone] = []
     @Published var requests: [Request] = []
     /// Too many wrong codes were tried from the network: code pairing waits for the person here.
@@ -26,6 +28,18 @@ final class SettingsModel: ObservableObject {
     @Published var version = ""
     @Published var error: String?
     @Published var login = false
+    /// "Update automatically" (Sparkle's automatic download and install). The app delegate wires it to the updater.
+    @Published var autoUpdate = true
+    var applyAutoUpdate: (Bool) -> Void = { _ in }
+    /// First launch: recommend leaving automatic updates on (shown this session only).
+    let firstLaunch: Bool = {
+        let seen = UserDefaults.standard.bool(forKey: "autoUpdateRecommended")
+        UserDefaults.standard.set(true, forKey: "autoUpdateRecommended")
+        return !seen
+    }()
+    /// Called with every update push the engine relays from the signed catalogue.
+    var onRelease: ((Release) -> Void)?
+    func setAutoUpdate(_ on: Bool) { autoUpdate = on; applyAutoUpdate(on) }
     private var expires = Date.distantPast
     private var refreshing = false
     private var engine: Process?
@@ -122,7 +136,10 @@ final class SettingsModel: ObservableObject {
     func refresh() async {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
         do {
-            let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status"]))
+            // Tell the engine this app's version and update choice: the phone sees both in engine.info.
+            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status", "appVersion": appVersion, "autoUpdate": autoUpdate ? "true" : "false"]))
+            if let release = status.release { onRelease?(release) }
             if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
             phones = status.devices; accessibility = status.accessibility; version = status.version
             let known = Set(requests.map(\.id))
@@ -236,6 +253,15 @@ struct SettingsView: View {
                 if model.canStartAtLogin {
                     Toggle("Start at login", isOn: Binding(get: { model.login }, set: { model.setLogin($0) })).toggleStyle(.switch).controlSize(.small)
                 }
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Update automatically", isOn: Binding(get: { model.autoUpdate }, set: { model.setAutoUpdate($0) })).toggleStyle(.switch).controlSize(.small)
+                        .accessibilityIdentifier("auto-update")
+                    if !model.autoUpdate {
+                        Text("New buttons and fixes arrive through updates. Keep this on to get them automatically.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if model.firstLaunch {
+                        Text("Recommended: new buttons and fixes install on their own.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Accessibility")
@@ -255,12 +281,26 @@ struct SettingsView: View {
     }
 }
 
-/// `--install-updates-now` (demos/tests): install a downloaded update immediately instead of on next quit.
+/// `--install-updates-now` (demos/tests), or an urgent push from the signed catalogue: install a downloaded update
+/// immediately instead of on next quit.
 final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
+    var urgent = false
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock: @escaping () -> Void) -> Bool {
-        guard CommandLine.arguments.contains("--install-updates-now") else { return false }
+        guard urgent || CommandLine.arguments.contains("--install-updates-now") else { return false }
         immediateInstallationBlock(); return true
     }
+}
+
+/// True when release number `a` is older than `b` (`0.1.9` < `0.1.10`); false if either is not numeric.
+func isOlder(_ a: String, than b: String) -> Bool {
+    let parse = { (v: String) -> [Int]? in
+        let parts = v.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        return parts.contains(where: { $0 == nil }) || parts.isEmpty ? nil : parts.map { $0! }
+    }
+    guard var x = parse(a), var y = parse(b) else { return false }
+    let n = max(x.count, y.count)
+    x += Array(repeating: 0, count: n - x.count); y += Array(repeating: 0, count: n - y.count)
+    return x.lexicographicallyPrecedes(y)
 }
 
 @MainActor
@@ -296,6 +336,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.onNewRequest = { [weak self] in self?.show() }
         model.qrWanted = { [weak self] in self?.window.isVisible ?? false }
+        // Sparkle keeps "Update automatically" in its own user defaults (default on: SUAutomaticallyUpdate), so it outlives updates.
+        model.autoUpdate = updater.updater.automaticallyDownloadsUpdates
+        model.applyAutoUpdate = { [weak self] on in
+            guard let self else { return }
+            self.updater.updater.automaticallyDownloadsUpdates = on
+            if on { self.updater.updater.automaticallyChecksForUpdates = true }
+        }
+        model.onRelease = { [weak self] release in self?.handle(release) }
         window.center(); show(); model.start()
         // Dev builds ship no update key; Sparkle refuses to start without one.
         if !((Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? "").isEmpty { updater.startUpdater() }
@@ -317,6 +365,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         #endif
+    }
+    /// The signed catalogue says a newer release exists: check now instead of waiting for the daily check.
+    /// Auto-update on: it downloads and installs silently. Urgent: install as soon as it is downloaded (the
+    /// app relaunches), and with auto-update off Sparkle shows the update even if the user skipped it before.
+    private var pushed: String?
+    func handle(_ release: SettingsModel.Release) {
+        let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        guard isOlder(mine, than: release.latest), pushed != release.latest, updater.updater.canCheckForUpdates else { return }
+        pushed = release.latest
+        let urgent = release.urgent == true || release.minimum.map { isOlder(mine, than: $0) } == true
+        updateDelegate.urgent = urgent
+        if urgent && !updater.updater.automaticallyDownloadsUpdates { updater.checkForUpdates(nil) }
+        else { updater.updater.checkForUpdatesInBackground() }
     }
     @objc func quit() { model.stopEngine(); NSApp.terminate(nil) }
     @objc func confirmUninstall() {
