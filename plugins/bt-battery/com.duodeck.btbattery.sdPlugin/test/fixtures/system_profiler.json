@@ -1,0 +1,46 @@
+{
+  "SPBluetoothDataType" : [
+    {
+      "controller_properties" : {
+        "controller_address" : "AA:BB:CC:00:11:EE",
+        "controller_state" : "attribute value omitted"
+      },
+      "device_connected" : [
+        {
+          "AAPLBluetoothAddress" : "AA:BB:CC:01:22:F1",
+          "device_name" : "AirPods Pro",
+          "device_isConnected" : true,
+          "device_majorServiceClass" : "0x100",
+          "device_services" : "",
+          "batteryPercentLeft" : 91,
+          "batteryPercentRight" : 89,
+          "batteryPercentCase" : 88
+        },
+        {
+          "AAPLBluetoothAddress" : "AA:BB:CC:02:33:F2",
+          "device_name" : "Magic Keyboard",
+          "device_isConnected" : true,
+          "device_majorServiceClass" : "0xC00",
+          "device_services" : "",
+          "device_batteryString" : "62%"
+        },
+        {
+          "AAPLBluetoothAddress" : "AA:BB:CC:03:44:F3",
+          "device_name" : "Wireless Controller",
+          "device_isConnected" : true,
+          "device_majorServiceClass" : "0x240404",
+          "device_services" : "",
+          "device_batteryString" : "55%"
+        }
+      ],
+      "device_not_connected" : [
+        {
+          "AAPLBluetoothAddress" : "AA:BB:CC:04:55:F4",
+          "device_name" : "Old Headphones",
+          "device_isConnected" : false,
+          "device_services" : ""
+        }
+      ]
+    }
+  ]
+}
