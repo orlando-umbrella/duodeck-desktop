@@ -417,7 +417,6 @@ impl Host {
         let Some(slot) = deck.slots.get_mut(&position) else {
             return;
         };
-        eprintln!("A: check device={device} pos={position} slot={} ctrl={} action={} fresh={fresh} value={:?}", slot.context, slot.controller, slot.action, slot.value);
         if slot.controller != "Keypad"
             || Kind::of(&slot.action) != Some(Kind::Volume)
             || (!fresh && slot.value.is_some())
@@ -427,7 +426,6 @@ impl Host {
         }
         slot.value = Some(value.clone());
         slot.value_at = Some(std::time::Instant::now());
-        eprintln!("A: face applied device={device} pos={position} slot={} value={value}", slot.context);
         let _ = deck.tx.send(Host::render(deck, position));
     }
 }
@@ -469,7 +467,6 @@ pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>
             due.push(Kind::Volume);
         }
         let volume_due = due.contains(&Kind::Volume);
-        eprintln!("R: tick due={due:?} keys={} volume_due={volume_due} face={:?}", keys.len(), face);
         if !due.is_empty() {
             let mut readings = HashMap::new();
             for kind in due {
@@ -497,7 +494,9 @@ pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>
                     }
                 }
             }
-        } else if let Some(face) = face.clone() {
+        } else if !keys.is_empty()
+            && let Some(face) = face.clone()
+        {
             // No fresh read this tick: a key that just appeared still gets the last face.
             let mut host = shared.lock().await;
             for (device, position) in keys {
@@ -858,17 +857,32 @@ mod tests {
             crate::computer::controllers("com.duodeck.computer.brightness"),
             &["Encoder"]
         );
-        assert_eq!(crate::computer::controllers("com.duodeck.computer.scrub"), &["Encoder"]);
-        assert_eq!(crate::computer::controllers("com.duodeck.computer.media"), &["Keypad"]);
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.scrub"),
+            &["Encoder"]
+        );
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.media"),
+            &["Keypad"]
+        );
     }
 
     #[test]
     fn volume_mode_is_mute_up_or_down_and_defaults_to_mute() {
         assert_eq!(volume_mode(&json!({})).unwrap(), VolumeMode::Mute);
-        assert_eq!(volume_mode(&json!({"mode":null})).unwrap(), VolumeMode::Mute);
-        assert_eq!(volume_mode(&json!({"mode":"mute"})).unwrap(), VolumeMode::Mute);
+        assert_eq!(
+            volume_mode(&json!({"mode":null})).unwrap(),
+            VolumeMode::Mute
+        );
+        assert_eq!(
+            volume_mode(&json!({"mode":"mute"})).unwrap(),
+            VolumeMode::Mute
+        );
         assert_eq!(volume_mode(&json!({"mode":"up"})).unwrap(), VolumeMode::Up);
-        assert_eq!(volume_mode(&json!({"mode":"down"})).unwrap(), VolumeMode::Down);
+        assert_eq!(
+            volume_mode(&json!({"mode":"down"})).unwrap(),
+            VolumeMode::Down
+        );
         for bad in [
             json!({"mode":"sideways"}),
             json!({"mode":""}),
@@ -883,23 +897,44 @@ mod tests {
     #[test]
     fn volume_states_read_the_same_as_before() {
         assert_eq!(
-            volume_reading(&VolumeState { level: Some(0.62), muted: false }),
-            Reading { value: "62%".into(), level: Some(0.62) }
+            volume_reading(&VolumeState {
+                level: Some(0.62),
+                muted: false
+            }),
+            Reading {
+                value: "62%".into(),
+                level: Some(0.62)
+            }
         );
         assert_eq!(
-            volume_reading(&VolumeState { level: Some(0.62), muted: true }),
-            Reading { value: "Muted".into(), level: Some(0.0) }
+            volume_reading(&VolumeState {
+                level: Some(0.62),
+                muted: true
+            }),
+            Reading {
+                value: "Muted".into(),
+                level: Some(0.0)
+            }
         );
         assert_eq!(
-            volume_reading(&VolumeState { level: None, muted: false }),
+            volume_reading(&VolumeState {
+                level: None,
+                muted: false
+            }),
             Reading::none("No volume control")
         );
         assert_eq!(
-            volume_value(&VolumeState { level: Some(0.5), muted: true }),
+            volume_value(&VolumeState {
+                level: Some(0.5),
+                muted: true
+            }),
             json!({"kind":"volume","muted":true,"percent":50})
         );
         assert_eq!(
-            volume_value(&VolumeState { level: None, muted: false }),
+            volume_value(&VolumeState {
+                level: None,
+                muted: false
+            }),
             json!({"kind":"volume","muted":false,"percent":null})
         );
     }
@@ -919,7 +954,10 @@ mod tests {
     impl AudioSink for FakeSink {
         fn volume(&self) -> Result<VolumeState> {
             let (level, muted) = self.state();
-            Ok(VolumeState { level: Some(level), muted })
+            Ok(VolumeState {
+                level: Some(level),
+                muted,
+            })
         }
         fn step_volume(&self, delta: f64) -> Result<()> {
             let mut state = self.0.lock().unwrap();
@@ -968,45 +1006,58 @@ mod tests {
         rx
     }
 
-    /// Waits for the next face render of `slot_id` that carries a value.
-    async fn await_face(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-        slot_id: &str,
-    ) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let msg = tokio::time::timeout_at(deadline, rx.recv())
-                .await
-                .expect("no face rendered")
-                .unwrap();
-            if msg["type"] == "slot.render"
-                && msg["data"]["slotId"] == slot_id
-                && msg["data"].get("value").is_some()
-            {
-                return msg["data"]["value"].clone();
+    /// Collects faces as they arrive: the sampler's apply order is not fixed, so a render for one key
+    /// must not be lost while a test waits for another.
+    #[derive(Default)]
+    struct Faces(std::collections::HashMap<String, Value>);
+    impl Faces {
+        /// Waits for the next face of `slot_id`, keeping the others for their own waits.
+        async fn face(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+            slot_id: &str,
+        ) -> Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(face) = self.0.remove(slot_id) {
+                    return face;
+                }
+                let msg = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .expect("no face rendered")
+                    .unwrap();
+                if msg["type"] == "slot.render"
+                    && let Some(value) = msg["data"].get("value").cloned()
+                    && let Some(id) = msg["data"]["slotId"].as_str()
+                {
+                    self.0.insert(id.to_owned(), value);
+                }
             }
         }
-    }
-
-    /// Waits until `slot_id`'s face shows `percent`; intermediate renders are skipped.
-    async fn until_percent(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-        slot_id: &str,
-        percent: i64,
-    ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let face = await_face(rx, slot_id).await;
-            if face["percent"] == json!(percent) {
-                return;
+        /// Waits until `slot_id`'s face shows `percent`; intermediate faces are skipped.
+        async fn until_percent(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+            slot_id: &str,
+            percent: i64,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let face = self.face(rx, slot_id).await;
+                if face["percent"] == json!(percent) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "face never showed {percent} %: {face}"
+                );
             }
-            assert!(tokio::time::Instant::now() < deadline, "face never showed {percent} %: {face}");
         }
     }
 
     #[tokio::test]
     async fn a_mute_key_toggles_mute_and_its_face_follows() {
-        let (_dir, mut host) = crate::tests::fixture();
+        let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
         let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
@@ -1014,26 +1065,27 @@ mod tests {
             let mut host = shared.lock().await;
             show_volume_keys(&mut host, &[("mute", None)])
         };
+        let mut faces = Faces::default();
         // The face shows the live state at once: 50 %, not muted.
-        let face = await_face(&mut rx, "mute").await;
+        let face = faces.face(&mut rx, "mute").await;
         assert_eq!(face, json!({"kind":"volume","muted":false,"percent":50}));
         // A press of the default mode (absent setting = mute) flips mute through the fake sink.
         let mode = volume_mode(&json!({})).unwrap();
         press_volume(mode, sink.clone()).await.unwrap();
         assert!(sink.state().1);
-        let face = await_face(&mut rx, "mute").await;
+        let face = faces.face(&mut rx, "mute").await;
         assert_eq!(face, json!({"kind":"volume","muted":true,"percent":50}));
         // And back: the face says unmuted again.
         press_volume(mode, sink.clone()).await.unwrap();
         assert!(!sink.state().1);
-        let face = await_face(&mut rx, "mute").await;
+        let face = faces.face(&mut rx, "mute").await;
         assert_eq!(face["muted"], false);
         sampler.abort();
     }
 
     #[tokio::test]
     async fn up_and_down_keys_step_five_percent_and_the_face_shows_the_level() {
-        let (_dir, mut host) = crate::tests::fixture();
+        let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
         let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
@@ -1041,42 +1093,27 @@ mod tests {
             let mut host = shared.lock().await;
             show_volume_keys(&mut host, &[("up", Some("up")), ("down", Some("down"))])
         };
+        let mut faces = Faces::default();
         // Every key's face shows the level: 50 %.
-        eprintln!("T: awaiting initial up");
-        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(50));
-        eprintln!("T: initial up ok");
-        eprintln!("T: awaiting initial down");
-        assert_eq!(await_face(&mut rx, "down").await["percent"], json!(50));
-        eprintln!("T: initial down ok");
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(50));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(50));
         // Each up press raises the level by exactly 5 % through the fake sink.
         press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
-        eprintln!("T: pressed up once");
-        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(55));
-        eprintln!("T: up=55 ok");
-        assert_eq!(await_face(&mut rx, "down").await["percent"], json!(55));
-        eprintln!("T: down=55 ok");
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(55));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(55));
         press_volume(VolumeMode::Up, sink.clone()).await.unwrap();
-        eprintln!("T: pressed up twice");
         assert_eq!((sink.state().0 * 100.0).round(), 60.0);
-        eprintln!("T: awaiting up=60");
-        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(60));
-        eprintln!("T: up=60 ok");
-        assert_eq!(await_face(&mut rx, "down").await["percent"], json!(60));
-        eprintln!("T: down=60 ok");
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(60));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(60));
         // And a down press lowers it again; the ends clamp.
         press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
-        eprintln!("T: pressed down");
         assert_eq!((sink.state().0 * 100.0).round(), 55.0);
-        eprintln!("T: awaiting up=55");
-        assert_eq!(await_face(&mut rx, "up").await["percent"], json!(55));
-        eprintln!("T: up=55 ok");
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(55));
         for _ in 0..12 {
             press_volume(VolumeMode::Down, sink.clone()).await.unwrap();
         }
         assert_eq!(sink.state().0, 0.0);
-        eprintln!("T: awaiting final 0");
-        until_percent(&mut rx, "up", 0).await;
-        eprintln!("T: final 0 ok");
+        faces.until_percent(&mut rx, "up", 0).await;
         sampler.abort();
     }
 }
