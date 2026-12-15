@@ -271,7 +271,7 @@ where
 }
 /// No confirmation is asked: a press runs the command directly (it only affects the user's own Mac).
 async fn execute_screen(settings: &Value) -> Result<()> {
-    execute_screen_with(settings, |program, args| run(program, args)).await
+    execute_screen_with(settings, run).await
 }
 pub async fn execute(action: &str, settings: &Value) -> Result<()> {
     execute_with_accessibility(action, settings, accessibility()).await
@@ -434,7 +434,11 @@ mod screen_tests {
             })
             .await
             .unwrap();
-            assert_eq!(ran.len(), 1, "one press runs exactly one command: {settings}");
+            assert_eq!(
+                ran.len(),
+                1,
+                "one press runs exactly one command: {settings}"
+            );
             assert_eq!(ran[0].0, expected.program, "{settings}");
             assert_eq!(ran[0].1, expected.args, "{settings}");
         }
@@ -478,11 +482,21 @@ mod screen_tests {
             ScreenCommand::parse(&json!({"mode": "sleep-display"})).unwrap(),
             SLEEP_DISPLAY
         );
-        for forbidden in ["shutdown", "restart", "reboot", "logout", "logOut", "terminate"] {
+        for forbidden in [
+            "shutdown",
+            "restart",
+            "reboot",
+            "logout",
+            "logOut",
+            "terminate",
+        ] {
             assert!(ScreenCommand::parse(&json!({"mode": forbidden})).is_err());
             for command in [&LOCK_SCREEN, &SLEEP_DISPLAY] {
                 let text = format!("{} {:?}", command.program, command.args);
-                assert!(!text.contains(forbidden), "{command:?} must never {forbidden}");
+                assert!(
+                    !text.contains(forbidden),
+                    "{command:?} must never {forbidden}"
+                );
             }
         }
     }

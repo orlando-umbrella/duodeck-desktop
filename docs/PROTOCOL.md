@@ -246,7 +246,7 @@ file; a manifest that only ships SVG/JPEG/GIF gets that file under its own MIME 
 the phone draws its own. The same fields are in `plugin.list`. Images are read once per installed
 plugin and cached, not on every `engine.info`.
 
-`builtins` contains every built-in action descriptor (eleven); the same descriptors
+`builtins` contains every built-in action descriptor (sixteen); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently
 available only on macOS). Bundles installed from outside the engine are discovered at engine startup; plugins installed, updated or removed through the
@@ -279,6 +279,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
+| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`CGSession -suspend`) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
