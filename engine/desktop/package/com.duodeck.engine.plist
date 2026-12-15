@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.duodeck.engine</string>
-<key>BundleProgram</key><string>Contents/Helpers/duodeck-engine</string>
+<key>BundleProgram</key><string>Contents/Library/LoginItems/DuoDeck Engine.app/Contents/MacOS/duodeck-engine</string>
 <key>ProgramArguments</key><array><string>duodeck-engine</string><string>--log</string></array>
 <key>AssociatedBundleIdentifiers</key><array><string>com.duodeck.desktop</string></array>
 <key>RunAtLoad</key><true/>

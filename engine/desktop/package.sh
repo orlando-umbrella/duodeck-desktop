@@ -59,22 +59,26 @@ node_for() { # arch -> path of node binary
   echo "$CACHE/node/node-$arch"
 }
 
-# --- engine (own target dir: the embedded Info.plist changes rustflags) ---
+# --- engine ---
 STAGE=$ENGINE_DIR/target/pkg-stage; rm -rf "$STAGE"; mkdir -p "$STAGE"
-sed "s/@VERSION@/$VERSION/g; s/@BUILD@/$BUILD/g" desktop/package/engine-Info.plist > "$STAGE/engine-Info.plist"
 MODE=release; CARGO_FLAGS=--release; SWIFT_FLAGS=(-O)
 [ "$DEV" = 1 ] && { MODE=debug; CARGO_FLAGS=; SWIFT_FLAGS=(-O -DDEBUG); }
 ARCHS=(arm64); [ "$UNIVERSAL" = 1 ] && ARCHS=(arm64 x86_64)
 rust_triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
 for arch in "${ARCHS[@]}"; do
   # shellcheck disable=SC2086
-  RUSTFLAGS="-C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$STAGE/engine-Info.plist" CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$ENGINE_DIR/target/pkg" \
+  CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$ENGINE_DIR/target/pkg" \
     "${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}" build $CARGO_FLAGS --target "$(rust_triple $arch)"
 done
 
 # --- app bundle ---
-APP=$OUT/DuoDeck.app; rm -rf "$APP"; mkdir -p "$APP/Contents"/{MacOS,Helpers,Frameworks,Resources,Library/LaunchAgents}
+# The engine is the process that posts input events, so it is the one macOS lists under Accessibility. It lives in its
+# own helper app named "DuoDeck" (bundle id com.duodeck.engine) so that is one recognisable entry that has the app icon
+# and survives updates: macOS matches the signature identifier + Developer ID, and both stay the same.
+APP=$OUT/DuoDeck.app; rm -rf "$APP"; mkdir -p "$APP/Contents"/{MacOS,Frameworks,Resources,Library/LaunchAgents}
+HELPER=$APP/Contents/Library/LoginItems/DuoDeck\ Engine.app; mkdir -p "$HELPER/Contents"/{MacOS,Resources}
 sed "s|@VERSION@|$VERSION|g; s|@BUILD@|$BUILD|g; s|@FEED_URL@|$FEED_URL|g; s|@SU_PUBLIC_KEY@|$PUBLIC_KEY|g" desktop/package/Info.plist > "$APP/Contents/Info.plist"
+sed "s|@VERSION@|$VERSION|g; s|@BUILD@|$BUILD|g" desktop/package/engine-Info.plist > "$HELPER/Contents/Info.plist"
 cp desktop/package/com.duodeck.engine.plist "$APP/Contents/Library/LaunchAgents/"
 join_arch() { # output, inputs... (lipo when universal)
   local out=$1; shift; if [ $# -gt 1 ]; then lipo -create "$@" -output "$out"; else cp "$1" "$out"; fi
@@ -89,8 +93,8 @@ for arch in "${ARCHS[@]}"; do
   mains+=("$STAGE/$arch/DuoDeck")
 done
 join_arch "$APP/Contents/MacOS/DuoDeck" "${mains[@]}"
-join_arch "$APP/Contents/Helpers/duodeck-engine" "${engines[@]}"
-join_arch "$APP/Contents/Helpers/node" "${nodes[@]}"
+join_arch "$HELPER/Contents/MacOS/duodeck-engine" "${engines[@]}"
+join_arch "$HELPER/Contents/MacOS/node" "${nodes[@]}"   # next to the engine, which looks for it there
 ditto "$SPARKLE/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"   # only needed by sandboxed apps; DuoDeck is not (it posts input events)
 # App icon (1024px PNG, see NOTICE for the trademark note), converted to .icns.
@@ -99,7 +103,7 @@ if [ -f "$ICON" ]; then
   if [ ! -f "$CACHE/AppIcon.icns" ] || [ "$ICON" -nt "$CACHE/AppIcon.icns" ]; then
     SET=$STAGE/AppIcon.iconset; swift desktop/tools/iconset.swift "$ICON" "$SET"; iconutil -c icns "$SET" -o "$CACHE/AppIcon.icns"
   fi
-  cp "$CACHE/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+  cp "$CACHE/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"; cp "$CACHE/AppIcon.icns" "$HELPER/Contents/Resources/AppIcon.icns"
 fi
 
 # --- sign, inside out ---
@@ -108,8 +112,8 @@ if [ "$SIGN" = adhoc ]; then TS=(--timestamp=none); RT=(); ID=-; else TS=(--time
 sign() { local out; out=$(codesign --force --sign "$ID" ${RT[@]+"${RT[@]}"} "${TS[@]}" "$@" 2>&1) || { echo "$out" >&2; exit 1; }; }
 FW=$APP/Contents/Frameworks/Sparkle.framework/Versions/B
 sign "$FW/Autoupdate"; sign "$FW/Updater.app"; sign "$APP/Contents/Frameworks/Sparkle.framework"
-sign --entitlements desktop/package/node.entitlements -i com.duodeck.node "$APP/Contents/Helpers/node"
-sign -i com.duodeck.engine "$APP/Contents/Helpers/duodeck-engine"
+sign --entitlements desktop/package/node.entitlements -i com.duodeck.node "$HELPER/Contents/MacOS/node"
+sign -i com.duodeck.engine "$HELPER"
 sign "$APP"
 codesign --verify --deep --strict "$APP"
 echo "signed: $([ "$SIGN" = adhoc ] && echo ad-hoc || echo "Developer ID ($SIGN)")"

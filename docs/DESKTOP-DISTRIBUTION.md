@@ -19,8 +19,9 @@ The macOS part is built and demonstrated locally (ad-hoc signed); official relea
 DuoDeck.app
   Contents/
     MacOS/DuoDeck                      menu-bar app: pairing QR, phones, Start at login, Accessibility, updates, uninstall
-    Helpers/duodeck-engine             the Rust engine (own signature, embedded Info.plist, id com.duodeck.engine)
-    Helpers/node                       Node 24.24.0 for JS plugins (own signature + JIT entitlements)
+    Library/LoginItems/DuoDeck Engine.app   helper app named "DuoDeck" (id com.duodeck.engine, app icon, no Dock icon): the one entry macOS lists under Accessibility
+      Contents/MacOS/duodeck-engine     the Rust engine (the process that posts input events)
+      Contents/MacOS/node               Node 24.24.0 for JS plugins (own signature + JIT entitlements), next to the engine
     Library/LaunchAgents/com.duodeck.engine.plist   the launchd job SMAppService registers
     Frameworks/Sparkle.framework       Sparkle 2.11.0 (XPC services removed: DuoDeck is not sandboxed)
     Resources/AppIcon.icns             converted from `engine/desktop/package/AppIcon.png`
@@ -36,9 +37,9 @@ The old arrangement tied the engine to the UI app: quit the app and the phone lo
 
 - `RunAtLoad` starts the engine at login; `KeepAlive {SuccessfulExit: false}` restarts it after a crash (10 s throttle) but leaves it stopped after a clean exit, which is what **Quit DuoDeck** does.
 - The engine now handles SIGTERM (what launchd sends) as well as Ctrl-C and reaps its plugins first.
-- The agent runs `Contents/Helpers/duodeck-engine --log` straight from the app bundle (`BundleProgram`), so there is no separate install step and the Login Items list shows "DuoDeck". `--log` makes the engine append its own output to `~/Library/Application Support/DuoDeck/Logs/engine.log`, because a launchd plist cannot expand `~`.
-- The engine finds the bundled Node by itself (`Contents/Helpers/node`, next to the engine). `DUODECK_NODE` still overrides it, and `node` on `PATH` is the last fallback, so the dev workflow is unchanged.
-- **Start at login** in the settings window turns the agent (and the menu-bar app's own login item) on or off. First run turns it on. If it is off, or macOS wants approval, the app runs the engine as its own child process, as before (also the mode used by tests and `build.sh`).
+- The agent runs `Contents/Library/LoginItems/DuoDeck Engine.app/Contents/MacOS/duodeck-engine --log` straight from the app bundle (`BundleProgram`), so there is no separate install step and the Login Items list shows "DuoDeck". `--log` makes the engine append its own output to `~/Library/Application Support/DuoDeck/Logs/engine.log`, because a launchd plist cannot expand `~`.
+- The engine finds the bundled Node by itself (`Contents/MacOS/node` inside the helper app, next to the engine). `DUODECK_NODE` still overrides it, and `node` on `PATH` is the last fallback, so the dev workflow is unchanged.
+- **Start at login** in the settings window turns the agent (and the menu-bar app's own login item) on or off. First run turns it on. If it is off, or macOS wants approval, the app starts the helper app through Launch Services instead of spawning the engine as its child, so macOS sees the same app either way. Tests and `build.sh` (`DUODECK_DATA_DIR`, `--spawn-engine`) still run the engine as a child process.
 - After an update the helper on disk is new but launchd still holds the old process, so the app restarts the agent once per build (`kickstart -k`).
 
 ## Updates: Sparkle 2
@@ -104,16 +105,16 @@ Alternative: self-hosted static files. It works the same, but then the project p
 ## First run
 
 1. Open `DuoDeck.app` from Applications. Notarized and stapled, so no Gatekeeper warning.
-2. The app registers the engine agent. macOS shows its "item added" notice; the item appears under System Settings → General → Login Items & Extensions as **DuoDeck**. If approval is required the app opens that pane and meanwhile runs the engine itself.
+2. The app registers the engine agent. macOS shows its "item added" notice; the item appears under System Settings → General → Login Items & Extensions as **DuoDeck**. If approval is required the app opens that pane and meanwhile starts the engine's helper app itself.
 3. The window shows the pairing QR. The phone scans it and confirms the code.
-4. **Accessibility** (needed for keyboard actions): the row shows **Allow…**. It asks the *engine* (the process that posts the key events) to request access, which makes macOS list "duodeck-engine" under Privacy & Security → Accessibility and shows its prompt; if access is still missing the pane opens. A launch agent has no window, so without this the user would have to add the binary by hand.
+4. **Accessibility** (needed for keyboard actions): macOS keys this permission to the process that posts the events, so there is exactly **one** entry, **DuoDeck** (the helper app, `com.duodeck.engine`); the menu-bar app never asks for it. The first time the engine is up without access the app shows macOS's prompt once; afterwards the row shows **Fix permissions**, which asks again and opens the pane. The grant survives updates because macOS matches the helper's signature identifier (`com.duodeck.engine`) and the Developer ID, and both stay the same when Sparkle replaces the app. Older builds ran the engine as a bare binary and, when started by the app, as a child of it, so people could end up with two similarly named entries; the first launch of this version clears the app's stray one (`tccutil reset Accessibility com.duodeck.desktop`).
 5. **Local network**: the app and the engine both carry `NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_duodeck._tcp`), so macOS can ask once when the engine first advertises and accepts the phone.
 
 Steps 4 and 5 depend on macOS prompts; check them on a clean Mac with the notarized build.
 
 ## Uninstall
 
-Menu bar → **Uninstall DuoDeck…** (or `DuoDeck --uninstall [--remove-data]`): stops the engine, unregisters the agent and the login item, resets the engine's Accessibility entry (`tccutil`), optionally deletes `~/Library/Application Support/DuoDeck` (pairing, installed plugins, logs), clears the app's preferences and moves the app to the Trash. Profiles live on the phone, so nothing there is lost. Dragging the app to the Trash by hand skips these steps, so the engine keeps running until restart and its login-item entry may linger (not tested); point people to the menu item.
+Menu bar → **Uninstall DuoDeck…** (or `DuoDeck --uninstall [--remove-data]`): stops the engine, unregisters the agent and the login item, resets the Accessibility entries (`tccutil`), optionally deletes `~/Library/Application Support/DuoDeck` (pairing, installed plugins, logs), clears the app's preferences and moves the app to the Trash. Profiles live on the phone, so nothing there is lost. Dragging the app to the Trash by hand skips these steps, so the engine keeps running until restart and its login-item entry may linger (not tested); point people to the menu item.
 
 ## Windows (later)
 
