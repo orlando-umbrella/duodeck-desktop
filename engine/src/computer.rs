@@ -22,13 +22,15 @@ const ACTIONS: [(&str, &str); 16] = [
     ("now-playing", "Now playing"),
     ("appearance", "Appearance"),
 ];
-/// Dial-only built-ins (`knobs.rs`); every other built-in is a key.
+/// Dial-and-key built-ins (`knobs.rs`); every other built-in is a key.
 fn is_dial(id: &str) -> bool {
     matches!(id, "volume" | "brightness" | "scrub")
 }
 /// The controllers a built-in action can sit on.
 pub fn controllers(action: &str) -> &'static [&'static str] {
     match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
+        // The volume action also runs as keys: mute, up and down (its `mode` setting).
+        Some("volume") => &["Encoder", "Keypad"],
         Some(id) if is_dial(id) => &["Encoder"],
         _ => &["Keypad"],
     }
@@ -383,7 +385,11 @@ async fn execute_for(
             }
             key(code as u16, flags)
         }
-        "volume" | "brightness" | "scrub" => bail!("dial actions run from a dial"),
+        "volume" => {
+            let mode = crate::knobs::volume_mode(settings)?;
+            crate::knobs::press_volume(mode, crate::knobs::core_audio()).await
+        }
+        "brightness" | "scrub" => bail!("dial actions run from a dial"),
         "media" => {
             let code = match text(settings, "command")? {
                 "playPause" => 16,

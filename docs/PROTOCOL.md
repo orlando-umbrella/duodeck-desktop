@@ -276,6 +276,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
+| `volume` | `{ "mode": "mute" }` (the default), or `{ "mode": "up" }` / `{ "mode": "down" }` | The one built-in that sits on both controllers: also a key. `mute` toggles mute of the default output device; `up` and `down` step its volume by 5 % each press, and turning up from muted unmutes. Unknown mode values are refused. While shown, the key's face carries a live `volume` value (`muted`, `percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
@@ -296,7 +297,8 @@ it. Built-ins are not exposed through the legacy profile surface.
 #### Live tile values
 
 `cpu`, `memory`, `disk`, `battery`, `network`, `now-playing` and `appearance` are keypad-only, macOS-only, need no Accessibility permission and take no
-settings. Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
+settings; a `volume` key is the same live kind but takes the `mode` setting (see the table above).
+Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
 without a live value has no `value` key):
 
 | Action | `value` |
@@ -308,6 +310,7 @@ without a live value has no `value` key):
 | `network` | `{ "kind": "network", "downBps": 1200.0, "upBps": 40.0 }`: bytes per second received and sent over the physical interfaces (`en*`) since the previous sample. |
 | `now-playing` | `{ "kind": "nowPlaying", "player": "Music" \| "Spotify", "title": "…", "artist": "…", "album": "…", "position": 83.4, "duration": 238.0, "playing": true, "art": "data:image/jpeg;base64,…" \| null }`. Nothing open, nothing playing, or Automation permission refused: `{ "kind": "nowPlaying", "playing": false, "title": null }`. |
 | `appearance` | `{ "kind": "appearance", "mode": "light" \| "dark" }`: the Mac's current appearance, read from `defaults read -g AppleInterfaceStyle` — `Dark` means dark, a missing key means light. |
+| `volume` (key) | `{ "kind": "volume", "muted": false, "percent": 62 }`: the default output device's mute state and level percentage (0–100). `percent` is `null` when it could not be read (a device without a volume control, or the system refused). Sampled every 400 ms while a volume key is shown, and at once after each press; a press toggles mute or steps the level by 5 %. |
 
 `position` and `duration` are seconds. The phone interpolates `position` while `playing`.
 `art` is JPEG or PNG, at most 256 KiB, else `null`; it is read once per track and repeated in each render.
@@ -530,9 +533,11 @@ The phone renders these layouts; engine support does not imply phone UI support.
 
 ### First-party dial actions on the Mac
 
-Three built-ins under `com.duodeck.computer.` declare `controllers: ["Encoder"]` (all others stay `Keypad`)
-and are placed with `slots.show` like any dial action. They take no settings and run in the engine, not in a
-plugin process.
+Three built-ins under `com.duodeck.computer.` declare `controllers: ["Encoder"]`
+and are placed with `slots.show` like any dial action. They run in the engine, not in a plugin process.
+`volume` additionally declares `Keypad` (all other built-ins are keys only): as a key it takes the
+`mode` setting described in the built-ins table above, and its key face shows the live `volume` value.
+Brightness and scrub take no settings at all.
 
 | Suffix | Rotate (per detent) | Push (`dial.down`) | `dial.render` value |
 |---|---|---|---|
@@ -545,10 +550,10 @@ clamshell); external displays are not supported. Scrub follows only scriptable p
 "now playing" (MediaRemote) is private and restricted from macOS 15.4. Music or Spotify asks for Automation
 permission on first use; a denial shows `Unavailable`.
 
-**Live values.** The engine reads these from the Mac **only for dials a phone has in its current `slots.show`**.
-Volume is read every 400 ms, brightness every 1.5 s, scrub every 1 s (it starts a short script); a rotate or push
-also reads at once. With no such slot visible the sampler task sleeps and does nothing. On every change the engine
-sends a `dial.render` (full snapshot, with `level`) to that phone; unchanged readings send nothing. So a volume set
+**Live values.** The engine reads these from the Mac **only for dials (or volume keys) a phone has in its current `slots.show`**.
+Volume is read every 400 ms, brightness every 1.5 s, scrub every 1 s (it starts a short script); a rotate, push or
+volume key press also reads at once. With no such slot visible the sampler task sleeps and does nothing. On every change the engine
+sends a `dial.render` (full snapshot, with `level`) to that phone, and a volume key's `slot.render` `value`; unchanged readings send nothing. So a volume set
 on the Mac, in the menu bar or by another app, moves the arc within half a second. A dial's layout is the custom
 `duodeck.level` layout (a title and one large value); the trigger descriptions are `rotate` (the name) and, where
 there is one, `push`.
