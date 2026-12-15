@@ -534,7 +534,7 @@ async fn phone_message(
             host.security
                 .authenticate(session, device, p["token"].as_str().unwrap_or(""))?;
             *identity = Some((device.to_owned(), name.to_owned()));
-            let _ = tx.send(json!({"id":id,"ok":true,"result":{"engine":env!("CARGO_PKG_VERSION"),"engineId":host.store.engine_id,"computerName":host.computer_name}}));
+            let _ = tx.send(json!({"id":id,"ok":true,"result":{"engine":host::ENGINE_VERSION,"engineId":host.store.engine_id,"computerName":host.computer_name}}));
         }
         "deck.register" => {
             let (device, name) = identity.as_ref().context("send hello first")?;
@@ -544,6 +544,11 @@ async fn phone_message(
             }
             let geometry: Geometry = serde_json::from_value(msg["params"]["geometry"].clone())?;
             host.register_deck(device, session, name, geometry, tx.clone(), id.clone())?;
+        }
+        "update.check" => {
+            identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("update.check is a request")?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":host.request_update_check()}));
         }
         "engine.info" => {
             identity.as_ref().context("send hello first")?;

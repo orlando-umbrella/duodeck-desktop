@@ -1866,3 +1866,29 @@ fn engine_info_reports_auto_update_and_the_signed_update_push() {
     assert_eq!(update["available"], false);
     assert_eq!(update["desktopBelowMinimum"], false);
 }
+
+#[test]
+fn update_check_is_handed_to_a_running_app_once_and_reports_versions() {
+    let (_dir, mut host) = fixture();
+    assert_eq!(host.engine_info()["engineVersion"], host::ENGINE_VERSION);
+    // No menu-bar app polling (an engine run from a terminal): nothing to hand the check to.
+    let reply = host.request_update_check();
+    assert_eq!(reply["current"], host::ENGINE_VERSION);
+    assert_eq!(reply["checking"], false);
+    assert_eq!(reply["updating"], false);
+    assert!(!host.desktop_poll(Some("0.1.3"), Some(true)));
+    // The app is running: the check is queued, handed over on the next poll, and only once.
+    let reply = host.request_update_check();
+    assert_eq!(reply["current"], "0.1.3");
+    assert!(reply["latest"].is_null());
+    assert_eq!(reply["checking"], true);
+    assert_eq!(reply["updating"], true);
+    assert!(host.desktop_poll(None, None));
+    assert!(!host.desktop_poll(None, None));
+    // Automatic updates off: the app still checks (and asks on the Mac), but does not install by itself.
+    host.desktop_poll(None, Some(false));
+    let reply = host.request_update_check();
+    assert_eq!(reply["checking"], true);
+    assert_eq!(reply["updating"], false);
+    assert!(host.desktop_poll(None, None));
+}

@@ -267,6 +267,22 @@ ends the user's session or is otherwise worth a second look, so a phone should a
 confirmation before sending its press. Today only Lock or sleep screen is sensitive. The flag is advice for the client;
 the engine runs the action the same way either way.
 
+`engineVersion` is the release number the engine was packaged as (`package.sh --version`, the same as
+the Mac app's version; a development build reports Cargo's version). `hello` returns the same string as
+`engine`.
+
+**`update.check`** (request, paired phones only, after `hello`): `{}` →
+`{ "current": "0.1.3", "latest": "0.1.5" | null, "checking": true, "updating": true }`. It asks the Mac's
+menu-bar app to run an update check now instead of waiting for the daily one; the app picks the request up
+on its next status poll (about 2 s). `current` is the Mac app's version (the engine's when no app has
+reported), `latest` the signed catalogue's `engine.latest` (`null` without one). `checking`: the app is
+running and took the request (`false` for an engine run without the app: nothing happens). `updating`:
+it will also install without asking — automatic updates are on and a newer release is listed or none is
+known yet; the app relaunches with the new version and the phone reconnects. With automatic updates off
+the check still runs and the update is offered on the Mac for the person to accept. Repeated requests
+before the app's next poll make one check. The phone shows "Update now" for a request whose button needs
+a newer engine.
+
 `builtins` contains every built-in action descriptor (sixteen); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
 (`windows` / `linux` on those build targets; computer actions are currently

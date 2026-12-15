@@ -12,7 +12,7 @@ final class SettingsModel: ObservableObject {
     struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
     /// The signed catalogue's update push (`engine` block), relayed by the engine.
     struct Release: Decodable, Equatable { let latest: String; let minimum: String?; let urgent: Bool? }
-    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release? }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release?; let checkNow: Bool? }
     @Published var phones: [Phone] = []
     @Published var requests: [Request] = []
     /// Too many wrong codes were tried from the network: code pairing waits for the person here.
@@ -39,6 +39,8 @@ final class SettingsModel: ObservableObject {
     }()
     /// Called with every update push the engine relays from the signed catalogue.
     var onRelease: ((Release) -> Void)?
+    /// A paired phone asked for an update check (`update.check`).
+    var onCheckNow: (() -> Void)?
     func setAutoUpdate(_ on: Bool) { autoUpdate = on; applyAutoUpdate(on) }
     private var expires = Date.distantPast
     private var refreshing = false
@@ -169,6 +171,7 @@ final class SettingsModel: ObservableObject {
             let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
             let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status", "appVersion": appVersion, "autoUpdate": autoUpdate ? "true" : "false"]))
             if let release = status.release { onRelease?(release) }
+            if status.checkNow == true { onCheckNow?() }
             if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
             phones = status.devices; accessibility = status.accessibility; version = status.version
             askAccessibilityOnce()
@@ -387,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if on { self.updater.updater.automaticallyChecksForUpdates = true }
         }
         model.onRelease = { [weak self] release in self?.handle(release) }
+        model.onCheckNow = { [weak self] in self?.checkNow() }
         window.center(); show(); model.start()
         // Dev builds ship no update key; Sparkle refuses to start without one.
         if !((Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? "").isEmpty { updater.startUpdater() }
@@ -421,6 +425,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateDelegate.urgent = urgent
         if urgent && !updater.updater.automaticallyDownloadsUpdates { updater.checkForUpdates(nil) }
         else { updater.updater.checkForUpdatesInBackground() }
+    }
+    /// "Update now" from the phone: check at once. With automatic updates on, a found update installs as soon as it
+    /// is downloaded (the app relaunches); with them off, Sparkle shows the update here for the person to accept.
+    func checkNow() {
+        guard updater.updater.canCheckForUpdates else { return }
+        updateDelegate.urgent = updater.updater.automaticallyDownloadsUpdates
+        updater.updater.checkForUpdatesInBackground()
     }
     @objc func quit() { model.stopEngine(); NSApp.terminate(nil) }
     @objc func confirmUninstall() {
