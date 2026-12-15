@@ -124,12 +124,26 @@ final class SettingsModel: ObservableObject {
             let updated = defaults.string(forKey: "engineBuild") != build
             defaults.set(build, forKey: "engineBuild")
             launchctl(updated ? ["kickstart", "-k", agentTarget] : ["kickstart", agentTarget])
+            Task { await repairAgent() }
         case .requiresApproval:
             SMAppService.openSystemSettingsLoginItems()
             try? spawnEngine()
         default:
             try? spawnEngine()
         }
+        login = agent.status == .enabled
+    }
+    /// launchd keeps the job as it was registered, so after an update that moved the engine inside the app (0.1.5 did) it can go on
+    /// starting a path that is gone while the status still says enabled. If the engine does not answer, register the job again.
+    private func repairAgent() async {
+        for _ in 0..<15 {
+            try? await Task.sleep(for: .seconds(1))
+            if (try? await command(["type": "status"])) != nil { return }
+        }
+        // Still wanted: the person may have turned Start at login off meanwhile.
+        guard agent.status == .enabled else { return }
+        do { try await agent.unregister(); try agent.register() } catch { self.error = "Login item: \(error.localizedDescription)" }
+        if agent.status == .enabled { launchctl(["kickstart", agentTarget]) } else { try? spawnEngine() }
         login = agent.status == .enabled
     }
     /// Quit DuoDeck from the menu also stops a launchd-run engine (until next login or next open).

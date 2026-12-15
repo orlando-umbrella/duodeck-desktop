@@ -105,6 +105,12 @@ async fn main() -> Result<()> {
     if log_to_file {
         redirect_output(&base.join("Logs/engine.log"))?;
     }
+    // Take the port before touching the data directory. Two engines can start at once (launchd and the
+    // menu-bar app); the one that loses must exit before it writes an identity or engine id of its own over
+    // the winner's, which would only show at the next restart, as a changed certificate.
+    let phone_listener = TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("cannot listen on {listen}; is DuoDeck already running?"))?;
     let mut security = security::Security::load(&base)?;
     apps::init(&base);
     input::warm();
@@ -127,7 +133,6 @@ async fn main() -> Result<()> {
     let engine_id = store.engine_id.clone();
     let plugin_listener = TcpListener::bind("127.0.0.1:0").await?;
     let plugin_port = plugin_listener.local_addr()?.port();
-    let phone_listener = TcpListener::bind(&listen).await?;
     let phone_address = phone_listener.local_addr()?;
     let phone_port = phone_address.port();
     let catalogue_source =
