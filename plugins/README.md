@@ -11,7 +11,7 @@ Start from [`template/`](template/): plain Node 24 with no dependencies.
 
 1. Add `plugins/<name>/<uuid>.sdPlugin` (the folder name is the manifest `UUID`). `cargo test` in `engine/` loads it the
    way an installed bundle is loaded and fails on a bad manifest or `DuoDeck` block.
-2. Open a PR. The **Plugins** workflow packs every bundle and prints each archive's SHA-256 and size (job summary,
+2. Open a PR. The **Plugins** workflow starts each plugin against a local fake socket and requires it to register (`plugins/smoke.mjs`, run by `pack.sh`), then packs every bundle and prints each archive's SHA-256 and size (job summary,
    artifact `streamDeckPlugins`). Packing is deterministic: the same source gives the same hash.
 3. A reviewer works through the checklist below against the exact files in the PR.
 4. After merge, a maintainer uploads the archive to a release, adds the catalogue entry (`download.url`, `sha256`,

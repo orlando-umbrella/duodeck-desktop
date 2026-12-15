@@ -42,7 +42,7 @@ test('on spawns exactly caffeinate -di, no shell; the face shows on', () => {
   press();
   assert.strictEqual(spawner.calls.length, 1);
   const call = spawner.calls[0];
-  assert.strictEqual(call.program, 'caffeinate');
+  assert.strictEqual(call.program, '/usr/bin/caffeinate');
   assert.deepStrictEqual(call.argv, CAFFEINATE_ARGV); // exactly ['-di'], one argument
   assert.strictEqual(call.argv[0], '-di');
   assert.ok(!call.options?.shell); // never a shell
@@ -133,4 +133,27 @@ test('stop and release are safe to repeat', () => {
   assert.strictEqual(spawner.children[1].killed, false);
   awake.stop();
   assert.strictEqual(spawner.children[1].killed, true);
+});
+
+test('caffeinate dying or failing to start shows off, never a false on', () => {
+  for (const [event, args] of [['exit', [1, null]], ['error', [new Error('spawn ENOENT')]]]) {
+    const { spawner, press, face } = setup();
+    press();
+    assert.strictEqual(face(), true);
+    spawner.children[0].emit(event, ...args);
+    assert.strictEqual(face(), false);
+    press(); // a fresh press turns it on again with a new child
+    assert.strictEqual(spawner.calls.length, 2);
+    assert.strictEqual(face(), true);
+  }
+});
+
+test('a deliberate off is not reported as a lost hold', () => {
+  const { spawner, press, face, sent } = setup();
+  press();
+  press(); // off: release() clears the child before killing it
+  const before = sent.length;
+  spawner.children[0].emit('exit', null, 'SIGTERM');
+  assert.strictEqual(sent.length, before); // nothing more sent
+  assert.strictEqual(face(), false);
 });

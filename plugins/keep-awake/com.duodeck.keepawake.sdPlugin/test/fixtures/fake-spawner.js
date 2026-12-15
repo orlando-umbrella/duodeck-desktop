@@ -15,7 +15,13 @@ function createFakeSpawner() {
         argv,
         killed: false,
         killSignals: [],
-        on() {},
+        listeners: {},
+        on(event, fn) {
+          (this.listeners[event] ||= []).push(fn);
+        },
+        emit(event, ...args) {
+          for (const fn of this.listeners[event] || []) fn(...args);
+        },
         kill(signal = 'SIGTERM') {
           this.killed = true;
           this.killSignals.push(signal);

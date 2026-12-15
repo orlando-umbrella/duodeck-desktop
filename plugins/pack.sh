@@ -17,6 +17,8 @@ for bundle in "${bundles[@]}"; do
   if find "$bundle" -name node_modules -o -name '.*' -not -name '.' | grep -q .; then
     echo "$bundle: no node_modules or hidden files in a first-party bundle" >&2; exit 1
   fi
+  # Startup smoke test: the plugin must start and register against a local fake socket.
+  node plugins/smoke.mjs "$bundle" || { echo "$bundle: failed the startup smoke test" >&2; exit 1; }
   archive=$(cd "$OUT" && pwd)/$uuid.streamDeckPlugin
   stage=$(mktemp -d "${TMPDIR:-/tmp}/pack.XXXXXX")
   cp -R "$bundle" "$stage/"
