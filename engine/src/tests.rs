@@ -32,7 +32,6 @@ fn fixture() -> (tempfile::TempDir, Host) {
         decks: HashMap::new(),
         connections: HashMap::new(),
         inspectors: HashMap::new(),
-        audio: std::sync::Arc::new(crate::knobs::CoreAudioSink),
     };
     (dir, host)
 }
@@ -467,26 +466,20 @@ async fn builtins_reject_invalid_input_and_missing_permission_cleanly() {
     assert!(
         computer::execute(
             "com.duodeck.computer.open-link",
-            &json!({"url":"file:///tmp/a"}),
-            std::sync::Arc::new(crate::knobs::CoreAudioSink)
+            &json!({"url":"file:///tmp/a"})
         )
         .await
         .is_err()
     );
     assert!(
-        computer::execute(
-            "com.duodeck.computer.hotkey",
-            &json!({"keyCode":999}),
-            std::sync::Arc::new(crate::knobs::CoreAudioSink)
-        )
-        .await
-        .is_err()
+        computer::execute("com.duodeck.computer.hotkey", &json!({"keyCode":999}))
+            .await
+            .is_err()
     );
     if !computer::accessibility() {
         let error = computer::execute(
             "com.duodeck.computer.paste",
             &json!({"text":"must not reach clipboard"}),
-            std::sync::Arc::new(crate::knobs::CoreAudioSink),
         )
         .await
         .unwrap_err();
@@ -1433,7 +1426,7 @@ async fn code_pairing_through_a_relay_with_another_certificate_fails() {
 }
 
 #[test]
-fn first_party_dials_are_sampled_only_while_visible() {
+fn first_party_dials_are_encoder_only_and_sampled_only_while_visible() {
     use crate::knobs::{Kind, Reading};
     let (_dir, mut host) = fixture();
     let info = host.engine_info();
@@ -1446,23 +1439,21 @@ fn first_party_dials_are_sampled_only_while_visible() {
             .unwrap()["controllers"]
             .clone()
     };
-    // Volume is both a dial and keys (the key paths are tested in `knobs.rs`, through a fake sink).
-    assert_eq!(controllers("volume"), json!(["Encoder", "Keypad"]));
-    for dial in ["brightness", "scrub"] {
+    for dial in ["volume", "brightness", "scrub"] {
         assert_eq!(controllers(dial), json!(["Encoder"]));
     }
     assert_eq!(controllers("media"), json!(["Keypad"]));
     let (tx, mut phone) = mpsc::unbounded_channel();
     let geometry = json!({"rows":1,"columns":1,"dials":4,"strip":true});
     let place = |controller: &str, action: &str| json!({"geometry":geometry,"slots":[{"slotId":"d","position":0,"controller":controller,"action":format!("com.duodeck.computer.{action}"),"settings":{},"state":0}]});
-    // A dial-only action on a key, and a key action on a dial, are refused.
+    // A dial action on a key, and a key action on a dial, are refused.
     assert!(
         host.show_slots(
             "phone",
             "s",
             "Phone",
             tx.clone(),
-            &place("Keypad", "brightness"),
+            &place("Keypad", "volume"),
             json!(1)
         )
         .is_err()
