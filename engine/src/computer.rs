@@ -916,7 +916,12 @@ mod screen_tests {
         // Locking or sleeping ends the session: the phone confirms it first. Ordinary keys carry no such flag.
         assert_eq!(listed["sensitive"], true);
         for plain in ["open-link", "hotkey", "volume", "appearance"] {
-            let entry = info["actions"].as_array().unwrap().iter().find(|a| a["uuid"] == format!("{PLUGIN_ID}.{plain}")).unwrap();
+            let entry = info["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["uuid"] == format!("{PLUGIN_ID}.{plain}"))
+                .unwrap();
             assert_eq!(entry["sensitive"], false, "{plain}");
         }
     }
