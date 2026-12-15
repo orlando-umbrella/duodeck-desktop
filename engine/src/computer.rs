@@ -67,7 +67,8 @@ unsafe extern "C" {
     ) -> *const std::ffi::c_void;
 }
 /// Asks macOS to list this process under Privacy & Security > Accessibility and show its prompt.
-/// A launch-agent helper has no window, so without this the user would have to find the binary by hand.
+/// The engine is the only DuoDeck process that asks (it posts the events). In the installed app it runs
+/// as the helper app "DuoDeck", so that is the single entry the user sees; the menu-bar app never asks.
 pub fn request_accessibility() -> bool {
     #[cfg(target_os = "macos")]
     unsafe {

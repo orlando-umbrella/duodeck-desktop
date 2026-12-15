@@ -35,6 +35,10 @@ final class SettingsModel: ObservableObject {
     private let agentAvailable = FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.duodeck.engine.plist").path)
         && ProcessInfo.processInfo.environment["DUODECK_DATA_DIR"] == nil && !CommandLine.arguments.contains("--spawn-engine")
     var canStartAtLogin: Bool { agentAvailable }
+    /// The engine's own app ("DuoDeck", com.duodeck.engine). It is the only process that asks for Accessibility, because it posts the
+    /// input events. macOS keys that permission to whoever is responsible for the process, so it must never be a child of this app.
+    private let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/DuoDeck Engine.app")
+    private var testMode: Bool { !agentAvailable }
     let base = ProcessInfo.processInfo.environment["DUODECK_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DuoDeck")
     var control: URL { base.appendingPathComponent("control.json") }
 
@@ -55,25 +59,36 @@ final class SettingsModel: ObservableObject {
             }
         }
     }
-    func stop() { engine?.interrupt(); engine = nil }
+    func stop() { engine?.interrupt(); engine = nil; if let app = helperApp { kill(app.processIdentifier, SIGINT); helperApp = nil } }
+    private var helperApp: NSRunningApplication?
+    /// Runs the engine when the launch agent is off or not approved yet: through Launch Services, so it is its own app, not our child.
     private func spawnEngine(log: URL? = nil) throws {
-        guard engine == nil else { return }
+        guard engine == nil, helperApp == nil else { return }
+        if !testMode { return launchHelper() }
         let log = log ?? base.appendingPathComponent("Logs/engine.log")
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
         let handle = try FileHandle(forWritingTo: log); try handle.seekToEnd()
         let process = Process()
-        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/duodeck-engine")
+        process.executableURL = helper.appendingPathComponent("Contents/MacOS/duodeck-engine")
         process.arguments = ["--data-dir", base.path, "--settings", base.appendingPathComponent("settings.json").path]
         // Finder/login items do not inherit a shell's Homebrew PATH. The engine itself prefers the bundled Node.
         var environment = ProcessInfo.processInfo.environment
-        if environment["DUODECK_NODE"] == nil, !FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/node").path),
+        if environment["DUODECK_NODE"] == nil, !FileManager.default.isExecutableFile(atPath: helper.appendingPathComponent("Contents/MacOS/node").path),
            let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
             environment["DUODECK_NODE"] = node
         }
         process.environment = environment
         process.standardOutput = handle; process.standardError = handle
         try process.run(); engine = process
+    }
+    private func launchHelper() {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false; configuration.addsToRecentItems = false
+        configuration.arguments = ["--log"]
+        NSWorkspace.shared.openApplication(at: helper, configuration: configuration) { app, error in
+            Task { @MainActor in if let app { self.helperApp = app } else { self.error = "Engine did not start: \(error?.localizedDescription ?? "unknown")" } }
+        }
     }
     private func launchctl(_ arguments: [String]) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = arguments
@@ -125,6 +140,7 @@ final class SettingsModel: ObservableObject {
             let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status"]))
             if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
             phones = status.devices; accessibility = status.accessibility; version = status.version
+            askAccessibilityOnce()
             let known = Set(requests.map(\.id))
             requests = status.pending
             let wasPaused = paused
@@ -167,6 +183,20 @@ final class SettingsModel: ObservableObject {
             login = agent.status == .enabled
         } catch { self.error = "Login item: \(error.localizedDescription)" }
     }
+    /// The first time the engine is up without access, show macOS's own prompt once. Later the row in the window ("Allow…") is the way back.
+    private func askAccessibilityOnce() {
+        let defaults = UserDefaults.standard
+        // Older builds could leave a second, stray "DuoDeck" entry (the app itself); the app needs no permission of its own.
+        if !defaults.bool(forKey: "clearedAppAccessibility") { defaults.set(true, forKey: "clearedAppAccessibility"); resetAccessibility("com.duodeck.desktop") }
+        guard !accessibility, !defaults.bool(forKey: "askedAccessibility") else { return }
+        defaults.set(true, forKey: "askedAccessibility")
+        Task { _ = try? await command(["type": "accessibility-prompt"]) }
+    }
+    private func resetAccessibility(_ bundleID: String) {
+        let tcc = Process(); tcc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); tcc.arguments = ["reset", "Accessibility", bundleID]
+        tcc.standardOutput = FileHandle.nullDevice; tcc.standardError = FileHandle.nullDevice
+        try? tcc.run(); tcc.waitUntilExit()
+    }
     func allowAccessibility() {
         Task {
             _ = try? await command(["type": "accessibility-prompt"])
@@ -178,8 +208,7 @@ final class SettingsModel: ObservableObject {
     func uninstall(removeData: Bool) {
         stop()
         try? agent.unregister(); try? SMAppService.mainApp.unregister()
-        let tcc = Process(); tcc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); tcc.arguments = ["reset", "Accessibility", "com.duodeck.engine"]; tcc.standardError = FileHandle.nullDevice
-        try? tcc.run(); tcc.waitUntilExit()
+        for id in ["com.duodeck.engine", "com.duodeck.desktop"] { resetAccessibility(id) }
         if removeData { try? FileManager.default.removeItem(at: base) }
         UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.duodeck.desktop")
         try? FileManager.default.trashItem(at: Bundle.main.bundleURL, resultingItemURL: nil)
@@ -239,10 +268,10 @@ struct SettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Accessibility")
-                        Text(model.accessibility ? "Allowed" : "Needed for keyboard actions").font(.caption).foregroundStyle(.secondary)
+                        Text(model.accessibility ? "Allowed" : "Needed to press keys and move the pointer").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if !model.accessibility { Button("Allow…") { model.allowAccessibility() } }
+                    if !model.accessibility { Button("Fix permissions") { model.allowAccessibility() } }
                 }
             }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.orange) }

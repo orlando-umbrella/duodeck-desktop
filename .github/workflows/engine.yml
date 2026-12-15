@@ -66,3 +66,8 @@ jobs:
         run: |
           codesign --verify --deep --strict engine/target/dist/DuoDeck.app
           test -x engine/target/dist/DuoDeck.app/Contents/MacOS/DuoDeck
+          helper="engine/target/dist/DuoDeck.app/Contents/Library/LoginItems/DuoDeck Engine.app"
+          test -x "$helper/Contents/MacOS/duodeck-engine"
+          test -x "$helper/Contents/MacOS/node"
+          # One Accessibility entry: the helper is the only code that carries com.duodeck.engine.
+          codesign -dv "$helper" 2>&1 | grep -q "Identifier=com.duodeck.engine"

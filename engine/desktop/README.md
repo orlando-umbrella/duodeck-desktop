@@ -27,8 +27,8 @@ Application Support/DuoDeck/Logs/engine.log, and accesses its private loopback
 control endpoint using the 0600 control file. Pairing/revocation audit events
 also live in Application Support/DuoDeck/security.log. Open logs reveals Logs. Copy link puts the current pairing link
 (`duodeck://pair?…`, the same as the QR) on the clipboard for pairing a phone that cannot scan.
-Accessibility status comes from the engine (the process posting input); the
-button opens Privacy & Security → Accessibility. Permission and login-item
+Accessibility status comes from the engine (the process posting input; in the
+installed app a helper app named "DuoDeck"); the button opens Privacy & Security → Accessibility. Permission and login-item
 approval remain macOS-controlled. Start at login uses SMAppService.mainApp;
 production distribution needs a stable signed/notarized app in /Applications.
 The build script's ad-hoc signature is for local review, not distribution.
