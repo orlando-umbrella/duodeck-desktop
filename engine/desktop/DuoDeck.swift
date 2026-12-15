@@ -329,7 +329,7 @@ final class SettingsModel: ObservableObject {
     /// Removes the login items, the app and (optionally) pairing + settings. Layouts live on the phone, so nothing is lost there.
     func uninstall(removeData: Bool) async {
         stop()
-        try? agent.unregister(); try? SMAppService.mainApp.unregister()
+        try? await agent.unregister(); try? await SMAppService.mainApp.unregister()
         for id in ["com.duodeck.engine", "com.duodeck.desktop"] { await resetAccessibility(id) }
         if removeData { try? FileManager.default.removeItem(at: base) }
         UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.duodeck.desktop")
