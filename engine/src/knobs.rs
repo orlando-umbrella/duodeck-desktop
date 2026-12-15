@@ -988,6 +988,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn brightness_mode_is_up_or_down_and_defaults_to_up() {
+        assert_eq!(brightness_mode(&json!({})).unwrap(), BrightnessMode::Up);
+        assert_eq!(
+            brightness_mode(&json!({"mode":null})).unwrap(),
+            BrightnessMode::Up
+        );
+        assert_eq!(
+            brightness_mode(&json!({"mode":"up"})).unwrap(),
+            BrightnessMode::Up
+        );
+        assert_eq!(
+            brightness_mode(&json!({"mode":"down"})).unwrap(),
+            BrightnessMode::Down
+        );
+        // `mute` is the volume key's mode, not a brightness one; anything else is refused too.
+        for bad in [
+            json!({"mode":"mute"}),
+            json!({"mode":"sideways"}),
+            json!({"mode":""}),
+            json!({"mode":3}),
+            json!({"mode":["up"]}),
+        ] {
+            assert!(brightness_mode(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// A volume state reaches the dial as the exact text it has always shown.
     #[test]
     fn volume_states_read_the_same_as_before() {
@@ -1071,9 +1098,10 @@ mod tests {
         }
     }
 
-    /// Shows volume keys on one phone; `(id, mode)` with `mode: None` for the default (mute).
-    fn show_volume_keys(
+    /// Shows keys of one first-party dial action on one phone; `(id, mode)` with `mode: None` for the default.
+    fn show_knob_keys(
         host: &mut Host,
+        action: &str,
         keys: &[(&str, Option<&str>)],
     ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1086,7 +1114,7 @@ mod tests {
                     settings["mode"] = json!(mode);
                 }
                 json!({"slotId":id,"position":position,"controller":"Keypad",
-                    "action":"com.duodeck.computer.volume","settings":settings,"state":0})
+                    "action":format!("com.duodeck.computer.{action}"),"settings":settings,"state":0})
             })
             .collect();
         host.show_slots(
@@ -1154,11 +1182,13 @@ mod tests {
     async fn a_mute_key_toggles_mute_and_its_face_follows() {
         let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        // no brightness slot is visible, so the sampler never reads the display fake.
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
-        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display));
         let mut rx = {
             let mut host = shared.lock().await;
-            show_volume_keys(&mut host, &[("mute", None)])
+            show_knob_keys(&mut host, "volume", &[("mute", None)])
         };
         let mut faces = Faces::default();
         // The face shows the live state at once: 50 %, not muted.
@@ -1182,11 +1212,12 @@ mod tests {
     async fn up_and_down_keys_step_five_percent_and_the_face_shows_the_level() {
         let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
-        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display));
         let mut rx = {
             let mut host = shared.lock().await;
-            show_volume_keys(&mut host, &[("up", Some("up")), ("down", Some("down"))])
+            show_knob_keys(&mut host, "volume", &[("up", Some("up")), ("down", Some("down"))])
         };
         let mut faces = Faces::default();
         // Every key's face shows the level: 50 %.
@@ -1209,6 +1240,123 @@ mod tests {
         }
         assert_eq!(sink.state().0, 0.0);
         faces.until_percent(&mut rx, "up", 0).await;
+        sampler.abort();
+    }
+
+    // ---- brightness: the fake backend and the keys ----------------------------------------------------------
+
+    /// A fake that mirrors the DisplayServices rules: the level clamps to 0..1.
+    struct FakeBrightness(std::sync::Mutex<f64>);
+    impl FakeBrightness {
+        fn new(level: f64) -> Self {
+            FakeBrightness(std::sync::Mutex::new(level))
+        }
+        fn level(&self) -> f64 {
+            *self.0.lock().unwrap()
+        }
+    }
+    impl BrightnessBackend for FakeBrightness {
+        fn brightness(&self) -> Result<Reading> {
+            let level = self.level();
+            Ok(Reading {
+                value: percent(level),
+                level: Some(level),
+            })
+        }
+        fn step_brightness(&self, delta: f64) -> Result<()> {
+            let mut level = self.0.lock().unwrap();
+            *level = (*level + delta).clamp(0.0, 1.0);
+            Ok(())
+        }
+    }
+
+    /// The dial path is exactly as before behind the seam: a detent still steps 5 %, and a read is
+    /// the same text the dial has always shown.
+    #[tokio::test]
+    async fn the_brightness_dial_still_steps_five_percent_per_detent_through_the_backend() {
+        let sink: Arc<dyn AudioSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<dyn BrightnessBackend> = Arc::new(FakeBrightness::new(0.5));
+        let level = |backend: &Arc<dyn BrightnessBackend>| {
+            backend.brightness().unwrap().level.unwrap()
+        };
+        rotate(Kind::Brightness, 2, &sink, &display).await.unwrap();
+        assert_eq!(level(&display), 0.6);
+        rotate(Kind::Brightness, -6, &sink, &display).await.unwrap();
+        assert_eq!(level(&display), 0.3);
+        assert_eq!(
+            display.brightness().unwrap(),
+            Reading {
+                value: "30%".into(),
+                level: Some(0.3)
+            }
+        );
+        // a face carries no percentage when the level could not be read
+        assert_eq!(
+            brightness_value(&Reading::none("No built-in display")),
+            json!({"kind":"brightness","percent":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn up_and_down_brightness_keys_step_a_sixteenth_per_press_and_the_face_shows_the_level() {
+        let (_dir, host) = crate::tests::fixture();
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
+        let shared = Arc::new(tokio::sync::Mutex::new(host));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display.clone()));
+        let mut rx = {
+            let mut host = shared.lock().await;
+            show_knob_keys(
+                &mut host,
+                "brightness",
+                &[("up", Some("up")), ("down", Some("down"))],
+            )
+        };
+        let mut faces = Faces::default();
+        // Every key's face shows the level: 50 %.
+        assert_eq!(
+            faces.face(&mut rx, "up").await,
+            json!({"kind":"brightness","percent":50})
+        );
+        assert_eq!(
+            faces.face(&mut rx, "down").await,
+            json!({"kind":"brightness","percent":50})
+        );
+        // Each up press raises the level by exactly 6.25 % through the fake backend.
+        press_brightness(BrightnessMode::Up, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.5625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(56));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(56));
+        press_brightness(BrightnessMode::Up, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(63));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(63));
+        // And a down press lowers it again; the ends clamp.
+        press_brightness(BrightnessMode::Down, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.5625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(56));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(56));
+        for _ in 0..12 {
+            press_brightness(BrightnessMode::Down, display.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(display.level(), 0.0);
+        faces.until_percent(&mut rx, "up", 0).await;
+        // And back up: the top clamps too.
+        for _ in 0..20 {
+            press_brightness(BrightnessMode::Up, display.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(display.level(), 1.0);
+        faces.until_percent(&mut rx, "up", 100).await;
         sampler.abort();
     }
 }
