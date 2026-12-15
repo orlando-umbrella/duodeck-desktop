@@ -78,6 +78,9 @@ pub struct Setting {
     /// `entity` only: which integration's devices to pick from (for example `home-assistant`).
     #[serde(default)]
     pub integration: Option<String>,
+    /// The phone will not save the key until this setting has a value.
+    #[serde(default)]
+    pub required: bool,
 }
 
 const MAX_SETTINGS: usize = 32;
@@ -120,6 +123,13 @@ impl Setting {
         }
         if self.kind != SettingType::Entity && self.integration.is_some() {
             bail!("{}: integration only applies to entity", self.key);
+        }
+        // The phone's app and device pickers store their choice under these keys.
+        if self.kind == SettingType::App && self.key != "bundleId" {
+            bail!("{}: an app setting's key is bundleId", self.key);
+        }
+        if self.kind == SettingType::Entity && self.key != "entityId" {
+            bail!("{}: an entity setting's key is entityId", self.key);
         }
         let default = self.default.as_ref().filter(|v| !v.is_null());
         match self.kind {
@@ -236,6 +246,9 @@ impl Setting {
         if let Some(integration) = &self.integration {
             out["integration"] = json!(integration);
         }
+        if self.required {
+            out["required"] = json!(true);
+        }
         out
     }
 }
@@ -336,7 +349,7 @@ mod tests {
                 {"key": "mode", "type": "enum", "label": "Mode", "default": "up",
                  "options": [{"value": "up", "label": "Up"}, {"value": "down", "label": "Down"}]},
                 {"key": "level", "type": "number", "label": "Level", "min": 0, "max": 100, "step": 5, "default": 50},
-                {"key": "name", "type": "text", "label": "Name"},
+                {"key": "name", "type": "text", "label": "Name", "required": true},
                 {"key": "loud", "type": "toggle", "label": "Loud", "default": false},
                 {"key": "bundleId", "type": "app", "label": "App"},
                 {"key": "entityId", "type": "entity", "label": "Light", "integration": "home-assistant"},
@@ -359,6 +372,8 @@ mod tests {
         assert_eq!(out["settings"][5]["integration"], "home-assistant");
         assert_eq!(out["settings"][6]["multiple"], true);
         assert!(out["settings"][2].get("default").is_none());
+        assert_eq!(out["settings"][2]["required"], true);
+        assert!(out["settings"][0].get("required").is_none());
     }
 
     #[test]
@@ -388,6 +403,8 @@ mod tests {
             json!({"key": "a", "type": "text", "label": "X", "min": 1}),
             json!({"key": "a", "type": "entity", "label": "X"}),
             json!({"key": "a", "type": "text", "label": "X", "integration": "home-assistant"}),
+            json!({"key": "app", "type": "app", "label": "X"}),
+            json!({"key": "light", "type": "entity", "label": "X", "integration": "home-assistant"}),
         ];
         for setting in bad {
             assert!(

@@ -512,8 +512,10 @@ computer; the phone renders the declaration. Manifest (per action):
 | `number` | a number | `min`, `max`, `step` (> 0), `default` |
 | `text` | a string | `default` |
 | `toggle` | `true` / `false` | `default` |
-| `app` | a bundle id from [`engine.apps`](#installed-apps) | none |
-| `entity` | a device id of the named integration (the phone's own integration, for example `home-assistant`) | `integration` (required), no `default` |
+| `app` | a bundle id from [`engine.apps`](#installed-apps); `key` must be `bundleId` (the phone also stores `appName`) | none |
+| `entity` | a device id of the named integration (the phone's own integration, for example `home-assistant`); `key` must be `entityId` | `integration` (required), no `default` |
+
+Any setting may carry `"required": true`: the phone does not save the key until it has a value.
 
 `label` (1–80 characters) is required on every setting; `key` is 1–64 letters, digits, `_`, `-`, `.`,
 unique per action; at most 32 settings. `options` only on `enum`, `min`/`max`/`step` only on `number`,

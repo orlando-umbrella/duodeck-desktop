@@ -137,24 +137,24 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
         let entries: [(&str, Value); 17] = [
             (
                 "open-link",
-                json!({"Settings":[{"key":"url","type":"text","label":"Link"}],"Icon":"link"}),
+                json!({"Settings":[{"key":"url","type":"text","label":"Link","required":true}],"Icon":"link"}),
             ),
             (
                 "open-app",
-                json!({"Settings":[{"key":"bundleId","type":"app","label":"App"}],"Icon":"app-window"}),
+                json!({"Settings":[{"key":"bundleId","type":"app","label":"App","required":true}],"Icon":"app-window"}),
             ),
             (
                 "shortcut",
-                json!({"Settings":[{"key":"name","type":"text","label":"Shortcut name"}],"Icon":"lightning"}),
+                json!({"Settings":[{"key":"name","type":"text","label":"Shortcut name","required":true}],"Icon":"lightning"}),
             ),
             (
                 "paste",
-                json!({"Settings":[{"key":"text","type":"text","label":"Text"}],"Icon":"clipboard"}),
+                json!({"Settings":[{"key":"text","type":"text","label":"Text","required":true}],"Icon":"clipboard"}),
             ),
             (
                 "hotkey",
                 json!({"Settings":[
-                {"key":"keyCode","type":"enum","label":"Key","options":keys},
+                {"key":"keyCode","type":"enum","label":"Key","required":true,"options":keys},
                 {"key":"modifiers","type":"enum","label":"Modifiers","multiple":true,"options":[
                     {"value":"command","label":"Command"},{"value":"shift","label":"Shift"},
                     {"value":"option","label":"Option"},{"value":"control","label":"Control"}]}
