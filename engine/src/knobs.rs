@@ -1,7 +1,7 @@
 //! First-party dial actions on this Mac: system volume, screen brightness, media scrub.
 //!
-//! The volume action also runs as **keys** (`mode` setting: mute, up, down), so this module is also the
-//! key face sampler for volume keys.
+//! The volume and brightness actions also run as **keys** (their `mode` setting: volume mute, up and
+//! down; brightness up and down), so this module is also the key face sampler for those keys.
 //!
 //! Their live values are sampled **only while a phone shows the slot** (`slots.show` is the visible set):
 //! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate, push or
@@ -9,8 +9,9 @@
 //! and the key's face value, so a change made on the Mac itself (keyboard, menu bar, another app)
 //! reaches the phone on the next sample.
 //!
-//! Volume is read and written through an [`AudioSink`], so tests drive keys and dials with a fake
-//! instead of Core Audio; the engine wires [`CoreAudioSink`].
+//! Volume is read and written through an [`AudioSink`] and brightness through a [`BrightnessBackend`],
+//! so tests drive keys and dials with a fake instead of Core Audio or a real display; the engine wires
+//! [`CoreAudioSink`] and [`MacBrightness`].
 //!
 //! Only public APIs are used, except brightness, which has no public API on Apple Silicon: it loads
 //! `DisplayServices` (a private framework, stable since macOS 10.12) at run time with `dlopen`, so a Mac
@@ -28,6 +29,8 @@ static POKE: Notify = Notify::const_new();
 
 /// Percent a volume or brightness dial moves per detent, and a volume key per press.
 const STEP_PERCENT: f64 = 5.0;
+/// Percent a brightness key steps per press, like the macOS brightness keys (not the dial's 5 % detent).
+const BRIGHTNESS_KEY_STEP: f64 = 6.25;
 /// Seconds a scrub dial seeks per detent.
 const STEP_SECONDS: i64 = 5;
 
@@ -49,6 +52,25 @@ pub fn volume_mode(settings: &Value) -> Result<VolumeMode> {
         Some("up") => Ok(VolumeMode::Up),
         Some("down") => Ok(VolumeMode::Down),
         _ => bail!("mode must be mute, up or down"),
+    }
+}
+
+/// What a brightness key does: `up` and `down` step the level by 6.25 %.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BrightnessMode {
+    Up,
+    Down,
+}
+/// The `mode` setting of a brightness key: up (the default when the setting is absent) or down.
+/// Any other value, including a non-string, is refused.
+pub fn brightness_mode(settings: &Value) -> Result<BrightnessMode> {
+    let Some(mode) = settings.get("mode").filter(|mode| !mode.is_null()) else {
+        return Ok(BrightnessMode::Up);
+    };
+    match mode.as_str() {
+        Some("up") => Ok(BrightnessMode::Up),
+        Some("down") => Ok(BrightnessMode::Down),
+        _ => bail!("mode must be up or down"),
     }
 }
 
@@ -201,8 +223,41 @@ pub fn core_audio() -> Arc<dyn AudioSink> {
     Arc::new(CoreAudioSink)
 }
 
-/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the sink can block.
-pub async fn rotate(kind: Kind, ticks: i64, sink: &Arc<dyn AudioSink>) -> Result<()> {
+/// Where brightness readings and writes go. The engine wires [`MacBrightness`]; tests inject a fake,
+/// so keys and dials run with no real display.
+pub trait BrightnessBackend: Send + Sync + 'static {
+    /// The built-in display's brightness as a dial reading.
+    fn brightness(&self) -> Result<Reading>;
+    /// Moves the level by a signed fraction of full scale.
+    fn step_brightness(&self, delta: f64) -> Result<()>;
+}
+/// The production backend: the built-in display through DisplayServices, exactly as before.
+pub struct MacBrightness;
+impl BrightnessBackend for MacBrightness {
+    fn brightness(&self) -> Result<Reading> {
+        mac::brightness()
+    }
+    fn step_brightness(&self, delta: f64) -> Result<()> {
+        mac::step_brightness(delta)
+    }
+}
+/// The backend the engine's own callers use; its tests pass a fake instead.
+pub fn mac_brightness() -> Arc<dyn BrightnessBackend> {
+    Arc::new(MacBrightness)
+}
+/// A brightness reading as a key face: the level percentage (`null` when it could not be read).
+pub fn brightness_value(reading: &Reading) -> Value {
+    json!({"kind":"brightness",
+        "percent": reading.level.map(|level| (level * 100.0).round() as i64)})
+}
+
+/// Turns a dial `ticks` detents (clockwise positive). Runs off the async threads: the backends can block.
+pub async fn rotate(
+    kind: Kind,
+    ticks: i64,
+    sink: &Arc<dyn AudioSink>,
+    display: &Arc<dyn BrightnessBackend>,
+) -> Result<()> {
     let ticks = ticks.clamp(-1000, 1000);
     match kind {
         Kind::Volume => {
@@ -211,7 +266,8 @@ pub async fn rotate(kind: Kind, ticks: i64, sink: &Arc<dyn AudioSink>) -> Result
             blocking(move || sink.step_volume(delta)).await
         }
         Kind::Brightness => {
-            blocking(move || mac::step_brightness(ticks as f64 * STEP_PERCENT / 100.0)).await
+            let display = display.clone();
+            blocking(move || display.step_brightness(ticks as f64 * STEP_PERCENT / 100.0)).await
         }
         Kind::Scrub => scrub_command(&format!("seek({})", ticks * STEP_SECONDS))
             .await
@@ -240,6 +296,20 @@ pub async fn press_volume(mode: VolumeMode, sink: Arc<dyn AudioSink>) -> Result<
     POKE.notify_one();
     pressed
 }
+/// A brightness key press: `up` and `down` step the level by 6.25 %, like the macOS brightness keys.
+/// The sampler is poked so the key's face (and any visible dial) follow the press at once.
+pub async fn press_brightness(
+    mode: BrightnessMode,
+    display: Arc<dyn BrightnessBackend>,
+) -> Result<()> {
+    let delta = match mode {
+        BrightnessMode::Up => BRIGHTNESS_KEY_STEP,
+        BrightnessMode::Down => -BRIGHTNESS_KEY_STEP,
+    } / 100.0;
+    let pressed = blocking(move || display.step_brightness(delta)).await;
+    POKE.notify_one();
+    pressed
+}
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(f)).await {
         Ok(joined) => joined?,
@@ -262,12 +332,19 @@ async fn read_volume(sink: &Arc<dyn AudioSink>) -> (Reading, Value) {
         ),
     }
 }
-pub async fn sample(kind: Kind, sink: &Arc<dyn AudioSink>) -> Reading {
+pub async fn sample(
+    kind: Kind,
+    sink: &Arc<dyn AudioSink>,
+    display: &Arc<dyn BrightnessBackend>,
+) -> Reading {
     match kind {
         Kind::Volume => read_volume(sink).await.0,
-        Kind::Brightness => blocking(mac::brightness)
-            .await
-            .unwrap_or_else(|_| Reading::none("Unavailable")),
+        Kind::Brightness => {
+            let display = display.clone();
+            blocking(move || display.brightness())
+                .await
+                .unwrap_or_else(|_| Reading::none("Unavailable"))
+        }
         Kind::Scrub => scrub_reading()
             .await
             .unwrap_or_else(|_| Reading::none("Unavailable")),
@@ -357,8 +434,8 @@ impl Host {
         }
         found
     }
-    /// The volume keys a phone is showing right now: (device, position).
-    pub(crate) fn visible_volume_keys(&self) -> Vec<(String, usize)> {
+    /// The volume or brightness keys a phone is showing right now: (device, position, kind).
+    pub(crate) fn visible_knob_keys(&self) -> Vec<(String, usize, Kind)> {
         let mut found = Vec::new();
         for (device, deck) in &self.decks {
             if !deck.relay {
@@ -367,9 +444,10 @@ impl Host {
             for (position, slot) in &deck.slots {
                 if slot.controller == "Keypad"
                     && slot.plugin == crate::computer::PLUGIN_ID
-                    && Kind::of(&slot.action) == Some(Kind::Volume)
+                    && let Some(kind) = Kind::of(&slot.action)
+                    && matches!(kind, Kind::Volume | Kind::Brightness)
                 {
-                    found.push((device.clone(), *position));
+                    found.push((device.clone(), *position, kind));
                 }
             }
         }
@@ -402,12 +480,14 @@ impl Host {
         feedback.values["value"] = text;
         let _ = deck.tx.send(slot.feedback.render(&slot.context));
     }
-    /// Stores a reading as a volume key's face value and renders it, only if it changed. A reading that
-    /// is not `fresh` (reused for a key that just appeared) only fills a key that has no value yet.
-    pub(crate) fn apply_volume_face(
+    /// Stores a reading as a volume or brightness key's face value and renders it, only if it changed.
+    /// A reading that is not `fresh` (reused for a key that just appeared) only fills a key that has no
+    /// value yet.
+    pub(crate) fn apply_knob_face(
         &mut self,
         device: &str,
         position: usize,
+        kind: Kind,
         value: &Value,
         fresh: bool,
     ) {
@@ -418,7 +498,7 @@ impl Host {
             return;
         };
         if slot.controller != "Keypad"
-            || Kind::of(&slot.action) != Some(Kind::Volume)
+            || Kind::of(&slot.action) != Some(kind)
             || (!fresh && slot.value.is_some())
             || slot.value.as_ref() == Some(value)
         {
@@ -430,25 +510,29 @@ impl Host {
     }
 }
 
-/// Runs for the life of the engine; costs nothing while no first-party dial or volume key is visible.
-pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>) {
+/// Runs for the life of the engine; costs nothing while no first-party dial or key is visible.
+pub async fn run(
+    shared: Arc<tokio::sync::Mutex<Host>>,
+    sink: Arc<dyn AudioSink>,
+    display: Arc<dyn BrightnessBackend>,
+) {
     let mut last: HashMap<Kind, tokio::time::Instant> = HashMap::new();
-    // The last face a volume read produced, so a key that just appears gets one at once.
-    let mut face: Option<Value> = None;
+    // The last face each kind's read produced, so a key that just appears gets one at once.
+    let mut faces: HashMap<Kind, Value> = HashMap::new();
     loop {
         let (wanted, keys) = {
             let host = shared.lock().await;
-            (host.visible_knobs(), host.visible_volume_keys())
+            (host.visible_knobs(), host.visible_knob_keys())
         };
         if wanted.is_empty() && keys.is_empty() {
             last.clear();
-            face = None;
+            faces.clear();
             WAKE.notified().await;
             continue;
         }
         let now = tokio::time::Instant::now();
         let mut due: Vec<Kind> = Vec::new();
-        for (_, _, kind) in &wanted {
+        for (_, _, kind) in wanted.iter().chain(&keys) {
             if !due.contains(kind)
                 && last
                     .get(kind)
@@ -457,50 +541,43 @@ pub async fn run(shared: Arc<tokio::sync::Mutex<Host>>, sink: Arc<dyn AudioSink>
                 due.push(*kind);
             }
         }
-        // A visible volume key keeps the volume read on the same schedule as a dial.
-        if !keys.is_empty()
-            && !due.contains(&Kind::Volume)
-            && last
-                .get(&Kind::Volume)
-                .is_none_or(|at| now.duration_since(*at) >= Kind::Volume.period())
-        {
-            due.push(Kind::Volume);
+        let mut readings = HashMap::new();
+        for kind in due {
+            let reading = match kind {
+                Kind::Volume => {
+                    let (reading, key_face) = read_volume(&sink).await;
+                    faces.insert(kind, key_face);
+                    reading
+                }
+                Kind::Brightness => {
+                    let reading = sample(Kind::Brightness, &sink, &display).await;
+                    faces.insert(kind, brightness_value(&reading));
+                    reading
+                }
+                Kind::Scrub => sample(Kind::Scrub, &sink, &display).await,
+            };
+            readings.insert(kind, reading);
+            last.insert(kind, tokio::time::Instant::now());
         }
-        let volume_due = due.contains(&Kind::Volume);
-        if !due.is_empty() {
-            let mut readings = HashMap::new();
-            for kind in due {
-                let reading = match kind {
-                    Kind::Volume => {
-                        let (reading, key_face) = read_volume(&sink).await;
-                        face = Some(key_face);
-                        reading
-                    }
-                    _ => sample(kind, &sink).await,
-                };
-                readings.insert(kind, reading);
-                last.insert(kind, tokio::time::Instant::now());
-            }
+        if !readings.is_empty() || !keys.is_empty() {
             let mut host = shared.lock().await;
             for (device, position, kind) in wanted {
                 if let Some(reading) = readings.get(&kind) {
                     host.apply_reading(&device, position, kind, reading);
                 }
             }
-            if volume_due {
-                for (device, position) in keys {
-                    if let Some(face) = &face {
-                        host.apply_volume_face(&device, position, face, true);
-                    }
+            // A key read this tick gets the fresh face; one not due still gets the last face, which
+            // only fills a key that just appeared and has no value yet.
+            for (device, position, kind) in keys {
+                if let Some(face) = faces.get(&kind) {
+                    host.apply_knob_face(
+                        &device,
+                        position,
+                        kind,
+                        face,
+                        readings.contains_key(&kind),
+                    );
                 }
-            }
-        } else if !keys.is_empty()
-            && let Some(face) = face.clone()
-        {
-            // No fresh read this tick: a key that just appeared still gets the last face.
-            let mut host = shared.lock().await;
-            for (device, position) in keys {
-                host.apply_volume_face(&device, position, &face, false);
             }
         }
         tokio::select! {
@@ -514,6 +591,7 @@ impl Host {
     /// A dial event for a first-party slot: acts on the Mac, then asks for a fresh reading.
     pub fn knob_event(&self, kind: Kind, event: &str, data: &Value) -> Result<()> {
         let sink = core_audio();
+        let display = mac_brightness();
         match event {
             "dial.rotate" => {
                 let ticks = data["ticks"]
@@ -524,7 +602,7 @@ impl Host {
                     bail!("pressed must be boolean");
                 }
                 tokio::spawn(async move {
-                    if let Err(e) = rotate(kind, ticks, &sink).await {
+                    if let Err(e) = rotate(kind, ticks, &sink, &display).await {
                         eprintln!("Dial {kind:?}: {e:#}");
                     }
                     POKE.notify_one();
@@ -824,8 +902,9 @@ mod tests {
     #[ignore]
     async fn live_mac_readings() {
         let sink = core_audio();
+        let display = mac_brightness();
         for kind in [Kind::Volume, Kind::Brightness, Kind::Scrub] {
-            println!("{kind:?}: {:?}", sample(kind, &sink).await);
+            println!("{kind:?}: {:?}", sample(kind, &sink, &display).await);
         }
         println!("built-in display: {}", has_builtin_display());
     }
@@ -854,9 +933,31 @@ mod tests {
         assert_eq!(volume["controllers"], json!(["Encoder", "Keypad"]));
         // the other dials stay dial-only, plain keys stay keys
         assert_eq!(
-            crate::computer::controllers("com.duodeck.computer.brightness"),
+            crate::computer::controllers("com.duodeck.computer.scrub"),
             &["Encoder"]
         );
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.media"),
+            &["Keypad"]
+        );
+    }
+
+    #[test]
+    fn the_brightness_action_declares_the_keypad_controller_next_to_its_dial() {
+        assert_eq!(
+            crate::computer::controllers("com.duodeck.computer.brightness"),
+            &["Encoder", "Keypad"]
+        );
+        // the catalogue the phone reads says so too
+        let brightness = crate::computer::info()["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["uuid"] == "com.duodeck.computer.brightness")
+            .unwrap()
+            .clone();
+        assert_eq!(brightness["controllers"], json!(["Encoder", "Keypad"]));
+        // scrub stays dial-only, plain keys stay keys
         assert_eq!(
             crate::computer::controllers("com.duodeck.computer.scrub"),
             &["Encoder"]
@@ -890,6 +991,33 @@ mod tests {
             json!({"mode":["up"]}),
         ] {
             assert!(volume_mode(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn brightness_mode_is_up_or_down_and_defaults_to_up() {
+        assert_eq!(brightness_mode(&json!({})).unwrap(), BrightnessMode::Up);
+        assert_eq!(
+            brightness_mode(&json!({"mode":null})).unwrap(),
+            BrightnessMode::Up
+        );
+        assert_eq!(
+            brightness_mode(&json!({"mode":"up"})).unwrap(),
+            BrightnessMode::Up
+        );
+        assert_eq!(
+            brightness_mode(&json!({"mode":"down"})).unwrap(),
+            BrightnessMode::Down
+        );
+        // `mute` is the volume key's mode, not a brightness one; anything else is refused too.
+        for bad in [
+            json!({"mode":"mute"}),
+            json!({"mode":"sideways"}),
+            json!({"mode":""}),
+            json!({"mode":3}),
+            json!({"mode":["up"]}),
+        ] {
+            assert!(brightness_mode(&bad).is_err(), "{bad}");
         }
     }
 
@@ -976,9 +1104,10 @@ mod tests {
         }
     }
 
-    /// Shows volume keys on one phone; `(id, mode)` with `mode: None` for the default (mute).
-    fn show_volume_keys(
+    /// Shows keys of one first-party dial action on one phone; `(id, mode)` with `mode: None` for the default.
+    fn show_knob_keys(
         host: &mut Host,
+        action: &str,
         keys: &[(&str, Option<&str>)],
     ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -991,7 +1120,7 @@ mod tests {
                     settings["mode"] = json!(mode);
                 }
                 json!({"slotId":id,"position":position,"controller":"Keypad",
-                    "action":"com.duodeck.computer.volume","settings":settings,"state":0})
+                    "action":format!("com.duodeck.computer.{action}"),"settings":settings,"state":0})
             })
             .collect();
         host.show_slots(
@@ -1059,11 +1188,13 @@ mod tests {
     async fn a_mute_key_toggles_mute_and_its_face_follows() {
         let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        // no brightness slot is visible, so the sampler never reads the display fake.
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
-        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display));
         let mut rx = {
             let mut host = shared.lock().await;
-            show_volume_keys(&mut host, &[("mute", None)])
+            show_knob_keys(&mut host, "volume", &[("mute", None)])
         };
         let mut faces = Faces::default();
         // The face shows the live state at once: 50 %, not muted.
@@ -1087,11 +1218,16 @@ mod tests {
     async fn up_and_down_keys_step_five_percent_and_the_face_shows_the_level() {
         let (_dir, host) = crate::tests::fixture();
         let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
         let shared = Arc::new(tokio::sync::Mutex::new(host));
-        let sampler = tokio::spawn(run(shared.clone(), sink.clone()));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display));
         let mut rx = {
             let mut host = shared.lock().await;
-            show_volume_keys(&mut host, &[("up", Some("up")), ("down", Some("down"))])
+            show_knob_keys(
+                &mut host,
+                "volume",
+                &[("up", Some("up")), ("down", Some("down"))],
+            )
         };
         let mut faces = Faces::default();
         // Every key's face shows the level: 50 %.
@@ -1114,6 +1250,122 @@ mod tests {
         }
         assert_eq!(sink.state().0, 0.0);
         faces.until_percent(&mut rx, "up", 0).await;
+        sampler.abort();
+    }
+
+    // ---- brightness: the fake backend and the keys ----------------------------------------------------------
+
+    /// A fake that mirrors the DisplayServices rules: the level clamps to 0..1.
+    struct FakeBrightness(std::sync::Mutex<f64>);
+    impl FakeBrightness {
+        fn new(level: f64) -> Self {
+            FakeBrightness(std::sync::Mutex::new(level))
+        }
+        fn level(&self) -> f64 {
+            *self.0.lock().unwrap()
+        }
+    }
+    impl BrightnessBackend for FakeBrightness {
+        fn brightness(&self) -> Result<Reading> {
+            let level = self.level();
+            Ok(Reading {
+                value: percent(level),
+                level: Some(level),
+            })
+        }
+        fn step_brightness(&self, delta: f64) -> Result<()> {
+            let mut level = self.0.lock().unwrap();
+            *level = (*level + delta).clamp(0.0, 1.0);
+            Ok(())
+        }
+    }
+
+    /// The dial path is exactly as before behind the seam: a detent still steps 5 %, and a read is
+    /// the same text the dial has always shown.
+    #[tokio::test]
+    async fn the_brightness_dial_still_steps_five_percent_per_detent_through_the_backend() {
+        let sink: Arc<dyn AudioSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<dyn BrightnessBackend> = Arc::new(FakeBrightness::new(0.5));
+        let level =
+            |backend: &Arc<dyn BrightnessBackend>| backend.brightness().unwrap().level.unwrap();
+        rotate(Kind::Brightness, 2, &sink, &display).await.unwrap();
+        assert_eq!(level(&display), 0.6);
+        rotate(Kind::Brightness, -6, &sink, &display).await.unwrap();
+        assert_eq!(level(&display), 0.3);
+        assert_eq!(
+            display.brightness().unwrap(),
+            Reading {
+                value: "30%".into(),
+                level: Some(0.3)
+            }
+        );
+        // a face carries no percentage when the level could not be read
+        assert_eq!(
+            brightness_value(&Reading::none("No built-in display")),
+            json!({"kind":"brightness","percent":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn up_and_down_brightness_keys_step_a_sixteenth_per_press_and_the_face_shows_the_level() {
+        let (_dir, host) = crate::tests::fixture();
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
+        let shared = Arc::new(tokio::sync::Mutex::new(host));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display.clone()));
+        let mut rx = {
+            let mut host = shared.lock().await;
+            show_knob_keys(
+                &mut host,
+                "brightness",
+                &[("up", Some("up")), ("down", Some("down"))],
+            )
+        };
+        let mut faces = Faces::default();
+        // Every key's face shows the level: 50 %.
+        assert_eq!(
+            faces.face(&mut rx, "up").await,
+            json!({"kind":"brightness","percent":50})
+        );
+        assert_eq!(
+            faces.face(&mut rx, "down").await,
+            json!({"kind":"brightness","percent":50})
+        );
+        // Each up press raises the level by exactly 6.25 % through the fake backend.
+        press_brightness(BrightnessMode::Up, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.5625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(56));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(56));
+        press_brightness(BrightnessMode::Up, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(63));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(63));
+        // And a down press lowers it again; the ends clamp.
+        press_brightness(BrightnessMode::Down, display.clone())
+            .await
+            .unwrap();
+        assert_eq!(display.level(), 0.5625);
+        assert_eq!(faces.face(&mut rx, "up").await["percent"], json!(56));
+        assert_eq!(faces.face(&mut rx, "down").await["percent"], json!(56));
+        for _ in 0..12 {
+            press_brightness(BrightnessMode::Down, display.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(display.level(), 0.0);
+        faces.until_percent(&mut rx, "up", 0).await;
+        // And back up: the top clamps too.
+        for _ in 0..20 {
+            press_brightness(BrightnessMode::Up, display.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(display.level(), 1.0);
+        faces.until_percent(&mut rx, "up", 100).await;
         sampler.abort();
     }
 }

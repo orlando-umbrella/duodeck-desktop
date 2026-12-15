@@ -157,7 +157,11 @@ async fn main() -> Result<()> {
         releases,
         desktop: Default::default(),
     }));
-    tokio::spawn(knobs::run(shared.clone(), knobs::core_audio()));
+    tokio::spawn(knobs::run(
+        shared.clone(),
+        knobs::core_audio(),
+        knobs::mac_brightness(),
+    ));
     tokio::spawn(tiles::run(
         shared.clone(),
         Arc::new(tiles::MacSource::new()),

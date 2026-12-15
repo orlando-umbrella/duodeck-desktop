@@ -30,8 +30,9 @@ fn is_dial(id: &str) -> bool {
 /// The controllers a built-in action can sit on.
 pub fn controllers(action: &str) -> &'static [&'static str] {
     match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
-        // The volume action also runs as keys: mute, up and down (its `mode` setting).
-        Some("volume") => &["Encoder", "Keypad"],
+        // The volume and brightness actions also run as keys: their `mode` setting (volume mute, up
+        // and down; brightness up and down).
+        Some("volume" | "brightness") => &["Encoder", "Keypad"],
         Some(id) if is_dial(id) => &["Encoder"],
         _ => &["Keypad"],
     }
@@ -585,7 +586,11 @@ async fn execute_for(
             let mode = crate::knobs::volume_mode(settings)?;
             crate::knobs::press_volume(mode, crate::knobs::core_audio()).await
         }
-        "brightness" | "scrub" => bail!("dial actions run from a dial"),
+        "brightness" => {
+            let mode = crate::knobs::brightness_mode(settings)?;
+            crate::knobs::press_brightness(mode, crate::knobs::mac_brightness()).await
+        }
+        "scrub" => bail!("dial actions run from a dial"),
         "screen" => execute_screen(settings).await,
         "media" => {
             let code = match text(settings, "command")? {

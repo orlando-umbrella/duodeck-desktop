@@ -1428,7 +1428,7 @@ async fn code_pairing_through_a_relay_with_another_certificate_fails() {
 }
 
 #[test]
-fn first_party_dials_and_volume_keys_are_sampled_only_while_visible() {
+fn first_party_dials_and_keys_are_sampled_only_while_visible() {
     use crate::knobs::{Kind, Reading};
     let (_dir, mut host) = fixture();
     let info = host.engine_info();
@@ -1441,11 +1441,10 @@ fn first_party_dials_and_volume_keys_are_sampled_only_while_visible() {
             .unwrap()["controllers"]
             .clone()
     };
-    // Volume sits on both controllers; brightness and scrub stay dials.
+    // Volume and brightness sit on both controllers; scrub stays a dial.
     assert_eq!(controllers("volume"), json!(["Encoder", "Keypad"]));
-    for dial in ["brightness", "scrub"] {
-        assert_eq!(controllers(dial), json!(["Encoder"]));
-    }
+    assert_eq!(controllers("brightness"), json!(["Encoder", "Keypad"]));
+    assert_eq!(controllers("scrub"), json!(["Encoder"]));
     assert_eq!(controllers("media"), json!(["Keypad"]));
     assert_eq!(controllers("appearance"), json!(["Keypad"]));
     assert_eq!(controllers("screen"), json!(["Keypad"]));
@@ -1459,7 +1458,7 @@ fn first_party_dials_and_volume_keys_are_sampled_only_while_visible() {
             "s",
             "Phone",
             tx.clone(),
-            &place("Keypad", "brightness"),
+            &place("Keypad", "scrub"),
             json!(1)
         )
         .is_err()
