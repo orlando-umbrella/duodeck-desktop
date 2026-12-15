@@ -27,6 +27,11 @@ const ACTIONS: [(&str, &str); 17] = [
 fn is_dial(id: &str) -> bool {
     matches!(id, "volume" | "brightness" | "scrub")
 }
+/// Built-ins a phone should confirm before running (`sensitive` in `engine.info`): locking or sleeping the computer ends the
+/// user's session. A phone may ask for Face ID or a passcode first; the engine itself never changes how the action runs.
+pub fn is_sensitive(id: &str) -> bool {
+    matches!(id, "screen")
+}
 /// The controllers a built-in action can sit on.
 pub fn controllers(action: &str) -> &'static [&'static str] {
     match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
@@ -43,7 +48,7 @@ pub fn is_action(action: &str) -> bool {
 }
 pub fn info() -> Value {
     json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":env!("CARGO_PKG_VERSION"),"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
-        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media")});
+        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media"),"sensitive":is_sensitive(id)});
         if let Some(declared) = DECLARED.get(id) {
             action["duodeck"] = declared.clone();
         }
@@ -908,5 +913,11 @@ mod screen_tests {
         assert_eq!(listed["name"], "Lock or sleep screen");
         assert_eq!(listed["controllers"], json!(["Keypad"]));
         assert_eq!(listed["requiresAccessibility"], false);
+        // Locking or sleeping ends the session: the phone confirms it first. Ordinary keys carry no such flag.
+        assert_eq!(listed["sensitive"], true);
+        for plain in ["open-link", "hotkey", "volume", "appearance"] {
+            let entry = info["actions"].as_array().unwrap().iter().find(|a| a["uuid"] == format!("{PLUGIN_ID}.{plain}")).unwrap();
+            assert_eq!(entry["sensitive"], false, "{plain}");
+        }
     }
 }

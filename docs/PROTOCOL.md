@@ -230,10 +230,10 @@ Example `engine.info` result (icons may be embedded data URLs or null):
     },
     {
       "id": "com.duodeck.computer", "version": "0.1.0", "builtin": true,
-      "actions": [ { "uuid": "com.duodeck.computer.hotkey", "name": "Hotkey", "icon": null, "controllers": ["Keypad"], "available": true, "requiresAccessibility": true } ]
+      "actions": [ { "uuid": "com.duodeck.computer.hotkey", "name": "Hotkey", "icon": null, "controllers": ["Keypad"], "available": true, "requiresAccessibility": true, "sensitive": false } ]
     }
   ],
-  "builtins": [ { "uuid": "com.duodeck.computer.hotkey", "name": "Hotkey", "icon": null, "controllers": ["Keypad"], "available": true, "requiresAccessibility": true } ],
+  "builtins": [ { "uuid": "com.duodeck.computer.hotkey", "name": "Hotkey", "icon": null, "controllers": ["Keypad"], "available": true, "requiresAccessibility": true, "sensitive": false } ],
   "permissions": { "accessibility": true }
 }
 ```
@@ -261,6 +261,11 @@ reported it, for example an engine run from a terminal). `update` is the signed 
 shows a gentle "Update DuoDeck" note (App Store / TestFlight); the phone cannot update itself. Release
 numbers compare numerically (`0.1.9` < `0.1.10`). The values come from the catalogue's `engine` and `app`
 blocks (`catalogue/schema.json`) and only from the signed catalogue, never from a developer override.
+
+**Sensitive actions.** A built-in action descriptor carries `sensitive` (boolean, `false` when absent): the action
+ends the user's session or is otherwise worth a second look, so a phone should ask for Face ID, a passcode or an explicit
+confirmation before sending its press. Today only Lock or sleep screen is sensitive. The flag is advice for the client;
+the engine runs the action the same way either way.
 
 `builtins` contains every built-in action descriptor (sixteen); the same descriptors
 are also under the built-in plugin in `plugins`. `os` is `macos` on Mac
