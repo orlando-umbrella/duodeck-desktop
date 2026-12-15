@@ -1,0 +1,30 @@
+'use strict';
+
+// A fake child_process.spawn for the keep-awake tests: it records every call (program, argv, options) and
+// hands back fake children whose kill() is observable. The plugin never uses a shell, so neither does this.
+function createFakeSpawner() {
+  const calls = [];
+  const children = [];
+  return {
+    calls,
+    children,
+    spawn(program, argv, options) {
+      calls.push({ program, argv, options });
+      const child = {
+        program,
+        argv,
+        killed: false,
+        killSignals: [],
+        on() {},
+        kill(signal = 'SIGTERM') {
+          this.killed = true;
+          this.killSignals.push(signal);
+        },
+      };
+      children.push(child);
+      return child;
+    },
+  };
+}
+
+module.exports = { createFakeSpawner };

@@ -1,0 +1,136 @@
+'use strict';
+
+// Unit tests for the Keep Mac awake plugin: a fake spawner (fixtures/fake-spawner.js) and a fake clock
+// (fixtures/fake-clock.js) are injected into createKeepAwake, so nothing here touches a real caffeinate,
+// a real timer or the network. Run with `node --test` in this bundle's folder. (The runner also loads the plain
+// fixture modules under test/fixtures/ as test files; they define no tests, so they pass trivially.)
+const test = require('node:test');
+const assert = require('node:assert');
+const { createKeepAwake, CAFFEINATE_ARGV, DURATIONS_MS } = require('../bin/plugin.js');
+const { createFakeSpawner } = require('./fixtures/fake-spawner.js');
+const { createFakeClock } = require('./fixtures/fake-clock.js');
+
+// One plugin instance wired to fakes, with one key already on the deck (context 'key').
+function setup(settings = {}) {
+  const spawner = createFakeSpawner();
+  const clock = createFakeClock();
+  const sent = [];
+  const awake = createKeepAwake({
+    spawn: spawner.spawn.bind(spawner),
+    schedule: clock.setTimeout.bind(clock),
+    unschedule: clock.clearTimeout.bind(clock),
+    send: (message) => sent.push(message),
+  });
+  awake.appear('key', settings);
+  return {
+    spawner,
+    clock,
+    sent,
+    awake,
+    // The last on/off face the plugin sent for 'key'.
+    face: () => {
+      const faces = sent.filter((m) => m.event === 'setFeedback' && m.context === 'key');
+      return faces.at(-1)?.payload.on;
+    },
+    press: () => awake.press('key', settings),
+  };
+}
+
+test('on spawns exactly caffeinate -di, no shell; the face shows on', () => {
+  const { spawner, press, face } = setup();
+  assert.strictEqual(face(), false); // starts off
+  press();
+  assert.strictEqual(spawner.calls.length, 1);
+  const call = spawner.calls[0];
+  assert.strictEqual(call.program, 'caffeinate');
+  assert.deepStrictEqual(call.argv, CAFFEINATE_ARGV); // exactly ['-di'], one argument
+  assert.strictEqual(call.argv[0], '-di');
+  assert.ok(!call.options?.shell); // never a shell
+  assert.strictEqual(face(), true);
+});
+
+test('off kills the spawned child and shows off; no respawn', () => {
+  const { spawner, press, face } = setup();
+  press();
+  const child = spawner.children[0];
+  press();
+  assert.strictEqual(spawner.calls.length, 1); // off does not spawn
+  assert.strictEqual(child.killed, true);
+  assert.deepStrictEqual(child.killSignals, ['SIGTERM']);
+  assert.strictEqual(face(), false);
+});
+
+test('a timed duration turns the key off when the time is up', () => {
+  for (const [duration, ms] of Object.entries(DURATIONS_MS)) {
+    const { spawner, clock, press, face } = setup({ duration });
+    press();
+    const child = spawner.children[0];
+    clock.advance(ms - 1);
+    assert.strictEqual(child.killed, false, `${duration}: still on just before the end`);
+    assert.strictEqual(face(), true);
+    clock.advance(1);
+    assert.strictEqual(child.killed, true, `${duration}: released at the deadline`);
+    assert.strictEqual(face(), false);
+  }
+});
+
+test('indefinite never turns the key off by itself', () => {
+  const { spawner, clock, press, face } = setup({ duration: 'indefinite' });
+  press();
+  const child = spawner.children[0];
+  clock.advance(3 * 60 * 60 * 1000); // far past every timed duration
+  assert.strictEqual(child.killed, false);
+  assert.strictEqual(face(), true);
+  assert.strictEqual(clock.pending, 0); // no timer was ever armed
+});
+
+test('changing the duration while on re-arms the auto-off', () => {
+  const { spawner, clock, awake, face } = setup({ duration: 'indefinite' });
+  awake.press('key', { duration: 'indefinite' });
+  awake.settings('key', { duration: '30min' });
+  clock.advance(DURATIONS_MS['30min']);
+  assert.strictEqual(spawner.children[0].killed, true);
+  assert.strictEqual(face(), false);
+});
+
+test('switching to indefinite while on cancels the pending auto-off', () => {
+  const { spawner, clock, awake, face } = setup({ duration: '30min' });
+  awake.press('key', { duration: '30min' });
+  awake.settings('key', { duration: 'indefinite' });
+  clock.advance(2 * 60 * 60 * 1000);
+  assert.strictEqual(spawner.children[0].killed, false);
+  assert.strictEqual(face(), true);
+  assert.strictEqual(clock.pending, 0);
+});
+
+test('the key disappearing releases its child', () => {
+  const { spawner, press, awake } = setup();
+  press();
+  const child = spawner.children[0];
+  awake.disappear('key');
+  assert.strictEqual(child.killed, true);
+  assert.strictEqual(spawner.calls.length, 1);
+});
+
+test('stopping the plugin releases every held child', () => {
+  const { spawner, awake } = setup();
+  awake.press('key');
+  awake.appear('other');
+  awake.press('other');
+  assert.strictEqual(spawner.children.length, 2);
+  awake.stop();
+  assert.ok(spawner.children.every((child) => child.killed));
+  assert.strictEqual(spawner.calls.length, 2); // stop only ends children; it spawns nothing
+});
+
+test('stop and release are safe to repeat', () => {
+  const { spawner, press, awake } = setup();
+  press();
+  awake.stop();
+  awake.stop();
+  press(); // a fresh press after stop spawns a new child and shows on again
+  assert.strictEqual(spawner.calls.length, 2);
+  assert.strictEqual(spawner.children[1].killed, false);
+  awake.stop();
+  assert.strictEqual(spawner.children[1].killed, true);
+});
