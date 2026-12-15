@@ -63,3 +63,8 @@ pair through the private local control channel, and include the token in hello.
 A phone that found this Mac over Bonjour asks to pair: the window comes forward with a card showing the
 phone's name and a 6-digit code to type on the phone (or "Not me" to deny). The code is read from the
 engine's loopback control socket and never leaves this window.
+
+The window and the menu say "Starting…" until the engine answers. The engine opens its control endpoint first and
+loads identity, plugins and Bonjour afterwards, so a slow start is never mistaken for a dead engine. The decisions
+(when to register the login item again, when to restart for Accessibility) are in `EngineState.swift`, tested in CI by
+`tests/EngineStateTests.swift`.

@@ -485,6 +485,8 @@ fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
         let first = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
+                // A permission granted while nobody touched the pad: the next touch must not be refused.
+                TRUSTED.store(poster.trusted(), Ordering::Relaxed);
                 if HELD.load(Ordering::Relaxed) != 0 && last_input.elapsed() > HOLD_LIMIT {
                     let _ = poster.modifiers(0);
                     HELD.store(0, Ordering::Relaxed);
