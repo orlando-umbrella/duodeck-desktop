@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
         connections: HashMap::new(),
         inspectors: HashMap::new(),
     }));
-    tokio::spawn(knobs::run(shared.clone()));
+    tokio::spawn(knobs::run(shared.clone(), knobs::core_audio()));
     tokio::spawn(tiles::run(
         shared.clone(),
         Arc::new(tiles::MacSource::new()),
@@ -594,7 +594,7 @@ async fn plugin_socket(shared: Shared, socket: WebSocket) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The name the user gave the computer (System Settings > General > About), not its network hostname.
 fn friendly_computer_name() -> String {
