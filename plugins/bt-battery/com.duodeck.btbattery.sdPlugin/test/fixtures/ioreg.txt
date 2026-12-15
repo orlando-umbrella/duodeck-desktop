@@ -1,0 +1,52 @@
++-o Device  <class IOHIDDevice, id 0x100000f12, registered, matched, active, busy 0 (0 ms), retain 8>
+    {
+      "Transport" = "Bluetooth"
+      "VendorID" = 76
+      "ProductID" = 617
+      "Product" = "Magic Keyboard"
+      "SerialNumber" = "DQ7PMK0FIXT1"
+      "ReportInterval" = 2000
+      "BatteryPercent" = 62
+      "Charging" = Yes
+    }
+
++-o Device  <class IOHIDDevice, id 0x100000f2a, registered, matched, active, busy 0 (0 ms), retain 6>
+    {
+      "Transport" = "Bluetooth"
+      "VendorID" = 76
+      "ProductID" = 617
+      "Product" = "Magic Mouse"
+      "SerialNumber" = "DQ8PMM2FIXT2"
+      "ReportInterval" = 2000
+      "BatteryPercent" = 77
+      "Charging" = No
+    }
+
++-o Device  <class IOHIDDevice, id 0x100000f36, registered, matched, active, busy 0 (0 ms), retain 7>
+    {
+      "Transport" = "Bluetooth"
+      "VendorID" = 76
+      "ProductID" = 633
+      "Product" = "Magic Trackpad"
+      "SerialNumber" = "DQ9PMT4FIXT3"
+      "ReportInterval" = 2000
+      "BatteryPercent" = 41
+      "Charging" = No
+    }
+
++-o Wireless Controller  <class IOHIDDevice, id 0x100000f44, registered, matched, active, busy 0 (0 ms), retain 9>
+    {
+      "Transport" = "Bluetooth"
+      "VendorID" = 1356
+      "ProductID" = 3302
+      "Product" = "Wireless Controller"
+      "SerialNumber" = "fake-controller-serial-01"
+      "HIDDefaultKeyboardEPSize" = 9
+      "BatteryPercent" = 55
+    }
+
++-o AppleDeviceManagementHIDEventDriver  <class AppleDeviceManagementHIDEventDriver, id 0x100000f52, registered, matched, active, busy 0 (0 ms), retain 5>
+    {
+      "VersionNumber" = 3
+      "BatteryPercent" = 62
+    }

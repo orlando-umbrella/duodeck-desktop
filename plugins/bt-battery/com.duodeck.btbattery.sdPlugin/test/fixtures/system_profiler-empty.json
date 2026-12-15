@@ -1,0 +1,18 @@
+{
+  "SPBluetoothDataType" : [
+    {
+      "controller_properties" : {
+        "controller_address" : "AA:BB:CC:00:11:EE",
+        "controller_state" : "attribute value omitted"
+      },
+      "device_not_connected" : [
+        {
+          "AAPLBluetoothAddress" : "AA:BB:CC:05:66:F5",
+          "device_name" : "Old Headphones",
+          "device_isConnected" : false,
+          "device_services" : ""
+        }
+      ]
+    }
+  ]
+}
