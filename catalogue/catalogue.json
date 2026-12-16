@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-16T16:09:06Z",
+  "updatedAt": "2026-12-16T17:24:32Z",
   "engine": { "latest": "0.1.11", "urgent": true },
   "plugins": [
     {
@@ -442,37 +442,6 @@
         "sizeBytes": 5026456
       },
       "actionsCount": 2,
-      "tested": {
-        "status": "verified",
-        "os": [
-          "macos"
-        ],
-        "testedAt": "2026-12-13",
-        "engineVersion": "0.1.0",
-        "notes": "Verified on macOS arm64: plugin.install (SHA-256 + unpack), SDK registerPlugin, slots.show (willAppear), slot.down/up, slot.render, and plugin.remove all passed."
-      }
-    },
-    {
-      "id": "com.gdwhisper.tikclock",
-      "name": "TikClock",
-      "author": "GDWhisper",
-      "description": "Display a digital clock across Stream Deck keys.",
-      "category": "productivity",
-      "license": "MIT",
-      "repository": "https://github.com/GDWhisper/opendeck-tikclock",
-      "version": "1.1.1",
-      "runtime": "native",
-      "os": [
-        "windows",
-        "macos",
-        "linux"
-      ],
-      "download": {
-        "url": "https://github.com/GDWhisper/opendeck-tikclock/releases/download/v1.1.1/com.gdwhisper.tikclock.zip",
-        "sha256": "39835ffedebe536db25b48b988da6091724e50ec80f9ea837fc47962e8e8a3f2",
-        "sizeBytes": 2947383
-      },
-      "actionsCount": 1,
       "tested": {
         "status": "verified",
         "os": [
