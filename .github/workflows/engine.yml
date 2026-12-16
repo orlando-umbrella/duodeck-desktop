@@ -60,6 +60,18 @@ jobs:
           total = sum(len(a["iconPngBase64"]) for a in icons)
           print(f"{len(icons)} icons, all 64x64, {total // 1024} KiB of base64")
           PY
+      - name: app.icon renders one app at 256 x 256 px
+        run: |
+          osascript -l JavaScript engine/src/apps.jxa.js icon 256 /System/Applications/Calculator.app > "$RUNNER_TEMP/icon.b64"
+          python3 -I - "$RUNNER_TEMP/icon.b64" <<'PY'
+          import base64, struct, sys
+          text = open(sys.argv[1]).read().strip()
+          png = base64.b64decode(text)
+          assert png[:8] == b"\x89PNG\r\n\x1a\n"
+          assert struct.unpack(">II", png[16:24]) == (256, 256)
+          assert len(text) <= 250000, len(text)
+          print(f"256x256, {len(text) // 1024} KiB of base64")
+          PY
       - name: Menu-bar app logic (engine start, Accessibility restart)
         run: |
           swiftc -parse-as-library engine/desktop/EngineState.swift engine/desktop/tests/EngineStateTests.swift -o "$RUNNER_TEMP/engine-state-tests"
