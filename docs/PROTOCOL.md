@@ -135,8 +135,8 @@ commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never ro
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
 command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
-does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, pointer or key
-input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
+does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, dragged level,
+pointer or key input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
 
 ## Envelope
