@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-16T17:24:32Z",
-  "engine": { "latest": "0.1.11", "urgent": true },
+  "updatedAt": "2026-12-16T18:16:06Z",
+  "engine": { "latest": "0.1.12" },
   "buttons": {
     "com.duodeck.phone.music": {
       "symbol": { "next": "skip-forward", "previous": "skip-back", "playing": "pause", "paused": "play" },
