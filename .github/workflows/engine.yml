@@ -76,6 +76,10 @@ jobs:
         run: |
           swiftc -parse-as-library engine/desktop/EngineState.swift engine/desktop/tests/EngineStateTests.swift -o "$RUNNER_TEMP/engine-state-tests"
           "$RUNNER_TEMP/engine-state-tests"
+      - name: Menu-bar app logic (when updates are found and installed)
+        run: |
+          swiftc -parse-as-library engine/desktop/UpdateState.swift engine/desktop/tests/UpdateStateTests.swift -o "$RUNNER_TEMP/update-state-tests"
+          "$RUNNER_TEMP/update-state-tests"
       - name: Package ad-hoc signed, without notarization
         run: ./engine/desktop/package.sh --version 0.0.0 --build 1 --sign adhoc
       - name: Check the bundle

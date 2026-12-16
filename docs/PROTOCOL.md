@@ -135,7 +135,8 @@ commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never ro
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
 command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
-does not see it until it restarts. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
+does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, pointer or key
+input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
 
 ## Envelope
@@ -275,7 +276,7 @@ the Mac app's version; a development build reports Cargo's version). `hello` ret
 
 **`update.check`** (request, paired phones only, after `hello`): `{}` →
 `{ "current": "0.1.3", "latest": "0.1.5" | null, "checking": true, "updating": true }`. It asks the Mac's
-menu-bar app to run an update check now instead of waiting for the daily one; the app picks the request up
+menu-bar app to run an update check now instead of waiting for the next scheduled one; the app picks the request up
 on its next status poll (about 2 s). `current` is the Mac app's version (the engine's when no app has
 reported), `latest` the signed catalogue's `engine.latest` (`null` without one). `checking`: the app is
 running and took the request (`false` for an engine run without the app: nothing happens). `updating`:

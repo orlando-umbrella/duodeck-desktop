@@ -67,4 +67,5 @@ engine's loopback control socket and never leaves this window.
 The window and the menu say "Starting…" until the engine answers. The engine opens its control endpoint first and
 loads identity, plugins and Bonjour afterwards, so a slow start is never mistaken for a dead engine. The decisions
 (when to register the login item again, when to restart for Accessibility) are in `EngineState.swift`, tested in CI by
-`tests/EngineStateTests.swift`.
+`tests/EngineStateTests.swift`. When updates are looked for and installed is decided in `UpdateState.swift`
+(`tests/UpdateStateTests.swift`); docs/DESKTOP-DISTRIBUTION.md, "Updates", describes the rules.
