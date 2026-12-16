@@ -1,3 +1,4 @@
+mod activity;
 mod apps;
 mod computer;
 mod cpace;
@@ -410,6 +411,7 @@ async fn phone_socket(
                 if identity.is_some() && input::looks_like_input(&text) && !revoked.has_changed().unwrap_or(true) {
                     match input::parse_frame(&text) {
                         Some(Ok(event)) => {
+                            activity::input(&session, &event);
                             if matches!(input::submit(event), input::Submitted::AccessibilityRequired)
                                 && last_input_error.is_none_or(|at: tokio::time::Instant| at.elapsed() > std::time::Duration::from_secs(3)) {
                                 last_input_error = Some(tokio::time::Instant::now());
@@ -443,7 +445,9 @@ async fn phone_socket(
                         continue;
                     }
                     let (inst, shared, tx, msg, identified, in_flight) = (inst.clone(), shared.clone(), tx.clone(), msg.clone(), identity.is_some(), in_flight.clone());
+                    let working = activity::plugin_work(kind);
                     tokio::spawn(async move {
+                        let _working = working;
                         inst.handle_request(&shared, &tx, identified, &msg).await;
                         in_flight.fetch_sub(1, Ordering::SeqCst);
                     });
@@ -506,6 +510,7 @@ async fn phone_socket(
     if identity.is_some() {
         input::release_modifiers();
     }
+    activity::disconnected(&session);
     let mut h = shared.lock().await;
     h.security.disconnect(&session);
     if let Some((device, _)) = identity {
@@ -529,6 +534,7 @@ async fn phone_message(
     {
         bail!("authenticated hello required");
     }
+    activity::event(session, kind, &msg["data"]);
     match kind {
         "pair.claim" => {
             if identity.is_some() {

@@ -95,7 +95,7 @@ async fn command(
                 .and_then(|r| r.releases().0)
                 .map(|e| json!(e));
             Ok(Json(
-                json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":crate::host::ENGINE_VERSION,"accessibility":accessibility,"accessibilityRestart":!accessibility && crate::trust::restart_needed(),"input":crate::input::stats(),"release":release,"checkNow":check_now}),
+                json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":crate::host::ENGINE_VERSION,"accessibility":accessibility,"accessibilityRestart":!accessibility && crate::trust::restart_needed(),"input":crate::input::stats(),"release":release,"checkNow":check_now,"activity":crate::activity::report()}),
             ))
         }
         "pair.resume" => {
@@ -241,6 +241,7 @@ mod tests {
         assert!(body["uri"].as_str().unwrap().contains("mac.test"));
         let (_, body) = post(&control, &secret, json!({"type":"status"})).await;
         assert_eq!(body["starting"], Value::Null);
+        assert!(body["activity"]["idleSeconds"].is_u64());
     }
 
     #[tokio::test]

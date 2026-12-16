@@ -44,11 +44,26 @@ The old arrangement tied the engine to the UI app: quit the app and the phone lo
 
 ## Updates: Sparkle 2
 
-How it works: the app embeds the project's EdDSA **public** key (`SUPublicEDKey`) and a feed URL (`SUFeedURL`). Once a day (and from the menu item **Check for Updates…**) Sparkle downloads `appcast.xml`, verifies each item's EdDSA signature against the key, downloads the zip (or a small delta from the installed version), replaces the app atomically and relaunches. macOS then runs the new engine because the app restarts the agent.
+How it works: the app embeds the project's EdDSA **public** key (`SUPublicEDKey`) and a feed URL (`SUFeedURL`). Every hour, as soon as a new GitHub release appears (below), and from the menu item **Check for Updates…**, Sparkle downloads `appcast.xml`, verifies each item's EdDSA signature against the key, downloads the zip (or a small delta from the installed version), replaces the app atomically and relaunches. macOS then runs the new engine because the app restarts the agent.
 
-Updates download and install in the background by default (`SUAutomaticallyUpdate` and `SUEnableAutomaticChecks` in `Info.plist`): Sparkle installs a downloaded update when the app quits, with no prompt. **Update automatically** in the settings window turns that off (Sparkle then asks before installing); the choice is kept in Sparkle's user defaults across updates. On first launch the toggle carries a one-line recommendation to leave it on; when it is off it explains why it matters ("New buttons and fixes arrive through updates. Keep this on to get them automatically."). The app reports the choice to the engine, and the phone shows a one-time tip when it is off.
+**Publishing a GitHub release is the signal.** Every 15 minutes (with a little jitter), after launch and after the Mac wakes up, the app sends one `HEAD` request to `https://github.com/orlando-umbrella/duodeck-desktop/releases/latest/download/appcast.xml` and does not follow the redirect. GitHub answers `302` with the newest tag in `Location` (`…/releases/download/v0.1.10/appcast.xml`). A tag newer than the running version starts a Sparkle check, once per tag. The tag is only a hint: anything but `vX.Y.Z` at exactly that address is ignored, and Sparkle still reads the feed and verifies the download, so a false tag can cause a check and nothing else. Errors double the wait, up to four hours. The request carries no cookies and nothing about the Mac, and is sent only while **Update automatically** is on. Sparkle's hourly schedule (`SUScheduledCheckInterval`, its minimum) is the fallback. So upload every asset before publishing the release, `appcast.xml` included, and tag it `vX.Y.Z`.
 
-**Pushing an update.** The signed catalogue (below) may carry `"engine": { "latest": "0.1.5", "minimum": "0.1.4", "urgent": false }`. The engine relays it to the app on every status poll (about every 2 s); when `latest` is newer than the app's `CFBundleShortVersionString`, the app runs a Sparkle check at once instead of waiting for the daily one: with auto-update on it downloads and installs silently on quit. `urgent: true`, or an app older than `minimum`, installs as soon as the download finishes (the app relaunches itself), and with auto-update off Sparkle shows the update even if the user skipped it before. Below `minimum` the phone also says "Update DuoDeck on your Mac". `"app": { "minimumBuild": 1010 }` makes phones older than that build suggest an App Store / TestFlight update (the phone cannot update itself). Both blocks are read only from the Ed25519-signed catalogue, so nobody else can push an update; Sparkle still verifies every download against `SUPublicEDKey`. To push: publish the release (appcast), then add or bump the block and sign the catalogue as below.
+**Installing by itself.** Updates download in the background by default (`SUAutomaticallyUpdate` and `SUEnableAutomaticChecks` in `Info.plist`). A menu-bar app hardly ever quits, so the app does not leave a downloaded update for then: it holds it and installs it at the first quiet moment.
+
+| | Waits for |
+|---|---|
+| Always | no key, pointer button or modifier held on a phone; no plugin install in progress; no pairing code showing |
+| Normally | also 5 minutes without a press, dial, pointer or key input from a phone, and no DuoDeck window, dialog or menu open |
+| After 24 hours of waiting | 60 seconds without input |
+| Urgent, **Install now**, or **Update now** on the phone | 10 seconds without input |
+
+Use of the Mac's own keyboard and mouse does not count: the app has no window open and the restart does not take the focus. The engine reports the phones' activity on every status poll (`engine/src/activity.rs`); the decision is `installBlocker` in `engine/desktop/UpdateState.swift`, tested in CI. The app then relaunches into the menu bar without opening its window, restarts the engine, and the phones reconnect. The settings window says "Update ready, installs when idle" (with **Install now**) while an update waits, and "Updated to 0.1.11 today" for a week afterwards. If DuoDeck quits first, Sparkle installs the update then.
+
+An update that does not verify, unpack or install leaves the running version in place, and that build is not tried again by itself for 24 hours; a newer build is. If replacing the app fails after it quit, the old one is opened again after two minutes.
+
+**Update automatically** in the settings window turns all of this off: Sparkle then checks once a day and asks before installing. The choice is kept in Sparkle's user defaults across updates. On first launch the toggle carries a one-line recommendation to leave it on; when it is off it explains why it matters ("New buttons and fixes arrive through updates. Keep this on to get them automatically."). The app reports the choice to the engine, and the phone shows a one-time tip when it is off.
+
+**Minimum and urgent releases.** A normal release needs nothing but the GitHub release. The signed catalogue (below) may also carry `"engine": { "latest": "0.1.5", "minimum": "0.1.4", "urgent": false }`; use it only to set `minimum` or `urgent`, after the release is out. The engine refreshes the catalogue every 6 hours and relays the block to the app. `urgent: true`, or an app older than `minimum`, installs at the first 10-second gap in the input, and with auto-update off Sparkle shows the update even if the user skipped it before. Below `minimum` the phone also says "Update DuoDeck on your Mac". `"app": { "minimumBuild": 1010 }` makes phones older than that build suggest an App Store / TestFlight update (the phone cannot update itself). Both blocks are read only from the Ed25519-signed catalogue, so nobody else can push an update; Sparkle still verifies every download against `SUPublicEDKey`.
 
 New buttons do not need an app update at all: they ship as first-party plugins through the signed catalogue (below).
 
@@ -91,7 +106,8 @@ engine/desktop/package.sh --version 1.0.0 --build 12 --sign developer-id --notar
 engine/desktop/appcast.sh <folder> https://github.com/orlando-umbrella/duodeck-desktop/releases/download/v1.0.0/ <sparkle-key-file>
 #    -> appcast.xml + .delta files next to the zips
 
-# 4. Publish (by hand or CI): upload dmg, zip, deltas and appcast.xml to a GitHub release.
+# 4. Publish (by hand or CI): upload dmg, zip, deltas and appcast.xml to a draft GitHub release tagged v1.0.0, then
+#    publish it. Macs notice within about 15 minutes; there is no other step.
 ```
 
 - `--build` must increase on every release (Sparkle compares `CFBundleVersion`).

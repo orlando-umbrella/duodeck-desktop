@@ -275,7 +275,7 @@ the Mac app's version; a development build reports Cargo's version). `hello` ret
 
 **`update.check`** (request, paired phones only, after `hello`): `{}` →
 `{ "current": "0.1.3", "latest": "0.1.5" | null, "checking": true, "updating": true }`. It asks the Mac's
-menu-bar app to run an update check now instead of waiting for the daily one; the app picks the request up
+menu-bar app to run an update check now instead of waiting for the next scheduled one; the app picks the request up
 on its next status poll (about 2 s). `current` is the Mac app's version (the engine's when no app has
 reported), `latest` the signed catalogue's `engine.latest` (`null` without one). `checking`: the app is
 running and took the request (`false` for an engine run without the app: nothing happens). `updating`:

@@ -470,6 +470,9 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// A held modifier is let go after this long without any input: a phone that vanished must not leave Command down.
 const HOLD_LIMIT: Duration = Duration::from_secs(60);
 
+pub fn modifiers_held() -> bool {
+    HELD.load(Ordering::Relaxed) != 0
+}
 /// Lets go of every held modifier (the phone that held them disconnected).
 pub fn release_modifiers() {
     if HELD.load(Ordering::Relaxed) != 0 {

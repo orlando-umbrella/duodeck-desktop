@@ -88,7 +88,7 @@ engines=(); nodes=(); mains=()
 for arch in "${ARCHS[@]}"; do
   engines+=("$ENGINE_DIR/target/pkg/$(rust_triple $arch)/$MODE/duodeck-engine"); nodes+=("$(node_for $arch)")
   mkdir -p "$STAGE/$arch"
-  swiftc -parse-as-library "${SWIFT_FLAGS[@]}" -target "$arch-apple-macos14.0" -module-cache-path "$STAGE/swift-cache" desktop/DuoDeck.swift desktop/EngineState.swift \
+  swiftc -parse-as-library "${SWIFT_FLAGS[@]}" -target "$arch-apple-macos14.0" -module-cache-path "$STAGE/swift-cache" desktop/DuoDeck.swift desktop/EngineState.swift desktop/UpdateState.swift \
     -o "$STAGE/$arch/DuoDeck" -F "$SPARKLE" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -framework AppKit -framework SwiftUI -framework CoreImage -framework ServiceManagement
   mains+=("$STAGE/$arch/DuoDeck")

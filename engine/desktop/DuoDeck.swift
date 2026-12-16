@@ -12,7 +12,9 @@ final class SettingsModel: ObservableObject {
     struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
     /// The signed catalogue's update push (`engine` block), relayed by the engine.
     struct Release: Decodable, Equatable { let latest: String; let minimum: String?; let urgent: Bool? }
-    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release?; let checkNow: Bool?; let starting: Bool?; let accessibilityRestart: Bool? }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release?; let checkNow: Bool?; let starting: Bool?; let accessibilityRestart: Bool?; let activity: Activity? }
+    /// What the phones are doing (engine/src/activity.rs).
+    struct Activity: Decodable { let idleSeconds: Double; let held: Bool; let pluginInstall: Bool }
     @Published var phones: [Phone] = []
     @Published var requests: [Request] = []
     /// Too many wrong codes were tried from the network: code pairing waits for the person here.
@@ -44,6 +46,35 @@ final class SettingsModel: ObservableObject {
     /// "Update automatically" (Sparkle's automatic download and install). The app delegate wires it to the updater.
     @Published var autoUpdate = true
     var applyAutoUpdate: (Bool) -> Void = { _ in }
+    /// A downloaded update is waiting; `installing` once the person asked for it.
+    @Published var updateReady = false
+    @Published var installing = false
+    var onInstallNow: (() -> Void)?
+    static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    /// When this release replaced an older one, however it was installed.
+    let updatedAt: Date? = {
+        let defaults = UserDefaults.standard
+        let last = defaults.string(forKey: "lastVersion")
+        let version = SettingsModel.appVersion
+        guard last != version else { return defaults.object(forKey: "updatedAt") as? Date }
+        // Releases before this one did not keep their number, only that they had been set up.
+        let updated = last.map { isOlder($0, than: version) } ?? defaults.bool(forKey: "setupDone")
+        defaults.set(version, forKey: "lastVersion")
+        defaults.set(updated ? Date() : nil, forKey: "updatedAt")
+        return updated ? Date() : nil
+    }()
+    private var activity: Activity?
+    /// The last phone input, as far as the engine has told; an engine that is down has none.
+    private var lastInput = Date()
+    func installMoment(waitingSince: Date, urgent: Bool, windowOpen: Bool) -> InstallMoment {
+        // What an engine that stopped answering last said no longer counts.
+        let current = error == nil
+        return InstallMoment(idle: Date().timeIntervalSince(lastInput), held: current && activity?.held == true,
+                             pluginInstall: current && activity?.pluginInstall == true, pairing: current && !requests.isEmpty,
+                             windowOpen: windowOpen, waited: Date().timeIntervalSince(waitingSince), urgent: urgent)
+    }
+    /// Runs after every status poll.
+    var onPoll: (() -> Void)?
     /// First launch: recommend leaving automatic updates on (shown this session only).
     let firstLaunch: Bool = {
         let seen = UserDefaults.standard.bool(forKey: "autoUpdateRecommended")
@@ -90,6 +121,7 @@ final class SettingsModel: ObservableObject {
         Task {
             while !Task.isCancelled {
                 await refresh()
+                onPoll?()
                 // Poll fast while someone is waiting at the phone with a code.
                 try? await Task.sleep(for: .seconds(starting ? 0.5 : requests.isEmpty ? 2 : 0.7))
             }
@@ -241,13 +273,14 @@ final class SettingsModel: ObservableObject {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
         do {
             // Tell the engine this app's version and update choice: the phone sees both in engine.info.
-            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
             let c = try readControl()
-            let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status", "appVersion": appVersion, "autoUpdate": autoUpdate ? "true" : "false", "window": qrWanted() ? "true" : "false"], c))
+            let status = try JSONDecoder().decode(Status.self, from: await command(["type":"status", "appVersion": Self.appVersion, "autoUpdate": autoUpdate ? "true" : "false", "window": qrWanted() ? "true" : "false"], c))
             version = status.version
             if status.starting == true { starting = true; error = nil; return }
             // A new engine does not know the pairing code on screen.
             if c.secret != session { session = c.secret; expires = .distantPast }
+            activity = status.activity
+            if let activity { lastInput = Date().addingTimeInterval(-activity.idleSeconds) }
             if let release = status.release { onRelease?(release) }
             if status.checkNow == true { onCheckNow?() }
             if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
@@ -390,8 +423,16 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Toggle("Update automatically", isOn: Binding(get: { model.autoUpdate }, set: { model.setAutoUpdate($0) })).toggleStyle(.switch).controlSize(.small)
                         .accessibilityIdentifier("auto-update")
-                    if !model.autoUpdate {
+                    if model.updateReady {
+                        HStack(spacing: 6) {
+                            Text(model.installing ? "Installing…" : model.autoUpdate ? "Update ready, installs when idle" : "Update ready, installs when DuoDeck quits")
+                                .foregroundStyle(.secondary).accessibilityIdentifier("update-status")
+                            if !model.installing { Button("Install now") { model.onInstallNow?() }.buttonStyle(.link) }
+                        }.font(.caption)
+                    } else if !model.autoUpdate {
                         Text("New buttons and fixes arrive through updates. Keep this on to get them automatically.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if let note = updatedNote(version: SettingsModel.appVersion, at: model.updatedAt, now: Date()) {
+                        Text(note).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("update-status")
                     } else if model.firstLaunch {
                         Text("Recommended: new buttons and fixes install on their own.").font(.caption).foregroundStyle(.secondary)
                     }
@@ -416,30 +457,75 @@ struct SettingsView: View {
     }
 }
 
-/// `--install-updates-now` (demos/tests), or an urgent push from the signed catalogue: install a downloaded update
-/// immediately instead of on next quit.
+/// Holds a downloaded update until the app delegate installs it, and keeps a build that failed from being tried again at once.
+@MainActor
 final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
-    var urgent = false
+    struct Ready { let version: String; let build: String; let at: Date; let install: () -> Void }
+    /// Downloaded, verified and waiting; nil also once Sparkle has given it up.
+    private(set) var ready: Ready? { didSet { onReady?(ready?.version) } }
+    var onReady: ((String?) -> Void)?
+    /// The signed catalogue calls the newest release urgent.
+    var pushed = false
+    /// The person asked for the update, here or on the phone; or `--install-updates-now` (demos/tests).
+    var asked = UpdateDelegate.demo
+    private static let demo = CommandLine.arguments.contains("--install-updates-now")
+    private var downloaded: String?
+
+    private static let failedKey = "failedUpdate"
+    var failed: FailedUpdate? {
+        get {
+            guard let saved = UserDefaults.standard.dictionary(forKey: Self.failedKey),
+                  let build = saved["build"] as? String, let at = saved["at"] as? Date else { return nil }
+            return FailedUpdate(build: build, at: at)
+        }
+        set { UserDefaults.standard.set(newValue.map { ["build": $0.build, "at": $0.at] as [String: Any] }, forKey: Self.failedKey) }
+    }
+
+    func updater(_ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem, updateCheck: SPUUpdateCheck) throws {
+        guard updateCheck == .updatesInBackground, updater.automaticallyDownloadsUpdates, !asked,
+              failed?.blocks(item.versionString, now: Date()) == true else { return }
+        throw NSError(domain: "com.duodeck.desktop.update", code: 1, userInfo: [NSLocalizedDescriptionKey: "Build \(item.versionString) failed to install; trying again later."])
+    }
+    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) { downloaded = item.versionString }
+    /// Returning true holds Sparkle's update session open until `ready.install` runs. If DuoDeck quits first, Sparkle installs then.
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock: @escaping () -> Void) -> Bool {
-        guard urgent || CommandLine.arguments.contains("--install-updates-now") else { return false }
-        immediateInstallationBlock(); return true
+        guard updater.automaticallyDownloadsUpdates || asked else { return false }
+        ready = Ready(version: item.displayVersionString, build: item.versionString, at: Date(), install: immediateInstallationBlock)
+        return true
+    }
+    func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        // A download that was cut off is simply tried again with the next check; one that does not verify or unpack is not.
+        // 4007, 4008: the person cancelled, or macOS wants a password first.
+        guard let downloaded, ![4007, 4008].contains((error as NSError).code) else { return }
+        failed = FailedUpdate(build: downloaded, at: Date())
+    }
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        downloaded = nil; ready = nil; asked = Self.demo
     }
 }
 
-/// True when release number `a` is older than `b` (`0.1.9` < `0.1.10`); false if either is not numeric.
-func isOlder(_ a: String, than b: String) -> Bool {
-    let parse = { (v: String) -> [Int]? in
-        let parts = v.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
-        return parts.contains(where: { $0 == nil }) || parts.isEmpty ? nil : parts.map { $0! }
+/// Asks GitHub which release is the newest, without following its redirect. Says nothing about this Mac.
+final class LatestRelease: NSObject, URLSessionTaskDelegate {
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.httpAdditionalHeaders = ["User-Agent": "DuoDeck", "Accept-Language": "en"]
+        return URLSession(configuration: configuration)
+    }()
+    func number() async -> String? {
+        var request = URLRequest(url: latestAppcast)
+        request.httpMethod = "HEAD"
+        guard let (_, response) = try? await session.data(for: request, delegate: self), let http = response as? HTTPURLResponse else { return nil }
+        return releaseNumber(status: http.statusCode, location: http.value(forHTTPHeaderField: "Location"))
     }
-    guard var x = parse(a), var y = parse(b) else { return false }
-    let n = max(x.count, y.count)
-    x += Array(repeating: 0, count: n - x.count); y += Array(repeating: 0, count: n - y.count)
-    return x.lexicographicallyPrecedes(y)
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let model = SettingsModel()
     let updateDelegate = UpdateDelegate()
     lazy var updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: updateDelegate, userDriverDelegate: nil)
@@ -458,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let starting = menu.addItem(withTitle: "Starting…", action: nil, keyEquivalent: "")
         startingItem = model.$starting.sink { starting.isHidden = !$0 }
         let settings = menu.addItem(withTitle: "DuoDeck Settings…", action: #selector(show), keyEquivalent: ","); settings.target = self
-        let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: ""); check.target = updater
+        let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: ""); check.target = self
         menu.addItem(.separator())
         let uninstall = menu.addItem(withTitle: "Uninstall DuoDeck…", action: #selector(confirmUninstall), keyEquivalent: ""); uninstall.target = self
         let quit = menu.addItem(withTitle: "Quit DuoDeck", action: #selector(quit), keyEquivalent: "q"); quit.target = self
@@ -482,10 +568,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.updater.updater.automaticallyDownloadsUpdates = on
             if on { self.updater.updater.automaticallyChecksForUpdates = true }
+            self.setCheckInterval()
+        }
+        setCheckInterval()
+        updateDelegate.onReady = { [weak self] version in self?.model.updateReady = version != nil; self?.model.installing = false }
+        model.onInstallNow = { [weak self] in self?.model.installing = true; self?.updateDelegate.asked = true; self?.installIfQuiet() }
+        model.onPoll = { [weak self] in self?.askForRelease(); self?.installIfQuiet() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.releases.woke(now: Date()) }
         }
         model.onRelease = { [weak self] release in self?.handle(release) }
         model.onCheckNow = { [weak self] in self?.checkNow() }
-        window.center(); show(); model.start()
+        window.center()
+        if relaunchedQuietly() { quietUntil = Date().addingTimeInterval(10) } else { show() }
+        model.start()
         // Dev builds ship no update key; Sparkle refuses to start without one.
         if !((Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? "").isEmpty { updater.startUpdater() }
         if CommandLine.arguments.contains("--install-updates-now") { updater.updater.automaticallyDownloadsUpdates = true }
@@ -507,25 +603,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
     }
-    /// The signed catalogue says a newer release exists: check now instead of waiting for the daily check.
-    /// Auto-update on: it downloads and installs silently. Urgent: install as soon as it is downloaded (the
-    /// app relaunches), and with auto-update off Sparkle shows the update even if the user skipped it before.
+    // MARK: Updates
+
+    /// With automatic updates on, hourly (Sparkle's minimum) backs up the question to GitHub below. Off, every check that
+    /// finds something shows a dialog: once a day.
+    private func setCheckInterval() {
+        let interval: TimeInterval = updater.updater.automaticallyDownloadsUpdates ? 3600 : 86400
+        if updater.updater.updateCheckInterval != interval { updater.updater.updateCheckInterval = interval }
+    }
+    private var releases = ReleaseWatch(now: Date())
+    private let latest = LatestRelease()
+    /// Publishing a GitHub release is the signal: when its number is newer than this app, Sparkle checks (and verifies) at once.
+    private func askForRelease() {
+        guard model.autoUpdate, updater.updater.canCheckForUpdates, Date() >= releases.next else { return }
+        releases.asking(now: Date(), jitter: .random(in: 0...1))
+        Task {
+            let number = await latest.number()
+            // A check that started meanwhile finds the release too.
+            guard releases.answered(number, running: SettingsModel.appVersion), model.autoUpdate, updater.updater.canCheckForUpdates else { return }
+            updater.updater.checkForUpdatesInBackground()
+        }
+    }
+    /// When the install block last ran: macOS may refuse to quit (an open sheet), so it is tried again later.
+    private var installStarted = Date.distantPast
+    /// Installs a waiting update at the first quiet moment (`installBlocker`). The app quits, is replaced and opens again.
+    private func installIfQuiet() {
+        // Sparkle's own dialog has the same switch.
+        let automatic = updater.updater.automaticallyDownloadsUpdates
+        if model.autoUpdate != automatic { model.setAutoUpdate(automatic) }
+        guard let ready = updateDelegate.ready, automatic || updateDelegate.asked, Date().timeIntervalSince(installStarted) > 600 else { return }
+        let windowOpen = NSApp.modalWindow != nil || RunLoop.main.currentMode == .eventTracking
+            || NSApp.windows.contains { $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized) }
+        let moment = model.installMoment(waitingSince: ready.at, urgent: updateDelegate.asked || updateDelegate.pushed, windowOpen: windowOpen)
+        guard installBlocker(moment) == nil else { return }
+        installStarted = Date()
+        // Counts as failed until the new build runs (`relaunchedQuietly`).
+        updateDelegate.failed = FailedUpdate(build: ready.build, at: Date())
+        UserDefaults.standard.set(!(NSApp.isActive && window.isVisible), forKey: "relaunchQuietly")
+        reopenIfNotReplaced()
+        ready.install()
+    }
+    private var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" }
+    /// Sparkle opens the app again only after replacing it. If that fails, this opens the old one, two minutes after it quit.
+    private func reopenIfNotReplaced() {
+        let wait = Process(); wait.executableURL = URL(fileURLWithPath: "/bin/sh")
+        wait.arguments = ["-c", #"""
+            n=0; while /bin/kill -0 "$1" 2>/dev/null; do n=$((n+1)); [ $n -lt 60 ] || exit 0; /bin/sleep 1; done
+            /bin/sleep 120
+            [ "$(/usr/bin/plutil -extract CFBundleVersion raw "$2/Contents/Info.plist")" != "$3" ] || exec /usr/bin/open -g "$2"
+            """#, "sh", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath, build]
+        try? wait.run()
+    }
+    /// True when this launch follows an update DuoDeck installed by itself: stay in the menu bar.
+    private func relaunchedQuietly() -> Bool {
+        let quiet = UserDefaults.standard.bool(forKey: "relaunchQuietly")
+        UserDefaults.standard.removeObject(forKey: "relaunchQuietly")
+        guard let tried = updateDelegate.failed else { return false }
+        if !isOlder(build, than: tried.build) { updateDelegate.failed = nil }
+        return quiet && Date().timeIntervalSince(tried.at) < 600
+    }
+    /// Sparkle opens the new app as a person would, which can take the focus: give it straight back.
+    private var quietUntil = Date.distantPast
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if Date() < quietUntil && !window.isVisible { NSApp.hide(nil) }
+    }
+    /// The signed catalogue names an urgent release or the oldest supported one. Auto-update on: it installs at the first
+    /// short gap in the input. Off: Sparkle shows the update even if the person skipped it before.
     private var pushed: String?
     func handle(_ release: SettingsModel.Release) {
-        let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        guard isOlder(mine, than: release.latest), pushed != release.latest, updater.updater.canCheckForUpdates else { return }
+        let mine = SettingsModel.appVersion
+        let newer = isOlder(mine, than: release.latest)
+        let urgent = newer && (release.urgent == true || release.minimum.map { isOlder(mine, than: $0) } == true)
+        updateDelegate.pushed = urgent
+        guard newer, pushed != release.latest, updater.updater.canCheckForUpdates else { return }
         pushed = release.latest
-        let urgent = release.urgent == true || release.minimum.map { isOlder(mine, than: $0) } == true
-        updateDelegate.urgent = urgent
         if urgent && !updater.updater.automaticallyDownloadsUpdates { updater.checkForUpdates(nil) }
         else { updater.updater.checkForUpdatesInBackground() }
     }
-    /// "Update now" from the phone: check at once. With automatic updates on, a found update installs as soon as it
-    /// is downloaded (the app relaunches); with them off, Sparkle shows the update here for the person to accept.
+    /// "Update now" from the phone: check at once. With automatic updates on, a found (or already waiting) update installs at
+    /// the first short gap in the input; with them off, Sparkle shows the update here for the person to accept.
     func checkNow() {
-        guard updater.updater.canCheckForUpdates else { return }
-        updateDelegate.urgent = updater.updater.automaticallyDownloadsUpdates
-        updater.updater.checkForUpdatesInBackground()
+        if updater.updater.automaticallyDownloadsUpdates { updateDelegate.asked = true }
+        if updater.updater.canCheckForUpdates { updater.updater.checkForUpdatesInBackground() }
+    }
+    /// While an update waits Sparkle cannot check again; the window says so and offers to install it.
+    @objc func checkForUpdates() { if updateDelegate.ready != nil { show() } else { updater.checkForUpdates(nil) } }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action != #selector(checkForUpdates) || updateDelegate.ready != nil || updater.updater.canCheckForUpdates
     }
     /// Accessibility is on in System Settings and restarting the engine alone did not help.
     func askRestart() {
@@ -558,7 +722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default: break
         }
     }
-    @objc func show() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc func show() { quietUntil = .distantPast; NSApp.unhideWithoutActivation(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     func applicationWillTerminate(_ notification: Notification) { model.stop() }
 }
 @main
