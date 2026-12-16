@@ -624,7 +624,7 @@ impl Host {
         })).collect();
         let builtin = crate::computer::info();
         plugins.push(builtin.clone());
-        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"pluginUpload":{"maxBytes":crate::install::sideload::MAX_UPLOAD_BYTES},"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"pluginUpload":{"maxBytes":crate::install::sideload::MAX_UPLOAD_BYTES},"appIcon":cfg!(target_os="macos").then(|| json!({"maxSize":crate::apps::ICON_MAX_SIZE})),"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
     }
     /// The menu-bar app's status poll: remembers what it reports and hands it a pending update check.
     /// Returns true when the app should check for updates now.

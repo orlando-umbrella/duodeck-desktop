@@ -7,6 +7,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,6 +29,19 @@ struct Cache {
 static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
 static SCANNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DISK: OnceLock<PathBuf> = OnceLock::new();
+
+/// The largest icon `app.icon` renders, advertised in `engine.info`.
+pub const ICON_MAX_SIZE: u64 = 256;
+const ICON_MIN_SIZE: u64 = 16;
+/// The most base64 one `app.icon` reply carries.
+const ICON_MAX_BASE64: usize = 250_000;
+/// Rendered icons kept in memory; the cache is emptied when full.
+const ICON_CACHE: usize = 64;
+/// (bundle id, size) -> the bundle's modification time when it was drawn, and the icon.
+type Icons = HashMap<(String, u64), (Option<SystemTime>, String)>;
+static ICONS: OnceLock<Mutex<Icons>> = OnceLock::new();
+/// One render at a time, however many the phone asks for.
+static RENDERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn cache() -> &'static Mutex<Option<Cache>> {
     CACHE.get_or_init(|| Mutex::new(None))
@@ -74,6 +88,78 @@ pub async fn list(refresh: bool) -> Result<Value> {
         _ => rescan().await,
     }
 }
+/// Why `app.icon` has no answer, with the protocol's error code.
+#[derive(Debug)]
+pub struct IconError {
+    pub code: &'static str,
+    pub message: String,
+}
+fn icon_error(code: &'static str, message: impl Into<String>) -> IconError {
+    IconError {
+        code,
+        message: message.into(),
+    }
+}
+/// The bundle id and size an `app.icon` request asks for; the size is brought into range.
+fn icon_params(params: &Value) -> Result<(&str, u64), IconError> {
+    let bundle_id = params["bundleId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| icon_error("invalid_request", "bundleId required"))?;
+    let size = match &params["size"] {
+        Value::Null => ICON_MAX_SIZE,
+        v => v
+            .as_u64()
+            .ok_or_else(|| icon_error("invalid_request", "size must be a whole number"))?,
+    };
+    Ok((bundle_id, size.clamp(ICON_MIN_SIZE, ICON_MAX_SIZE)))
+}
+/// Where the installed app `bundle_id` is, from the scanned list: the phone never names a path.
+fn app_path<'a>(apps: &'a Value, bundle_id: &str) -> Option<&'a str> {
+    apps.as_array()?
+        .iter()
+        .find(|app| app["bundleId"] == bundle_id)?["path"]
+        .as_str()
+}
+/// The `app.icon` result: one installed app's icon, drawn from its icns at the size asked for.
+pub async fn icon(params: &Value) -> Result<Value, IconError> {
+    let (bundle_id, size) = icon_params(params)?;
+    let unavailable = |e: anyhow::Error| icon_error("apps_unavailable", format!("{e:#}"));
+    let apps = list(false).await.map_err(unavailable)?;
+    let path = app_path(&apps["apps"], bundle_id)
+        .ok_or_else(|| icon_error("unknown_app", "that app is not installed"))?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let key = (bundle_id.to_owned(), size);
+    let icons = ICONS.get_or_init(Mutex::default);
+    let _guard = RENDERING.lock().await;
+    let kept = icons
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|(at, _)| *at == modified)
+        .map(|(_, png)| png.clone());
+    let png = match kept {
+        Some(png) => png,
+        None => {
+            let args = ["icon".to_owned(), size.to_string(), path.to_owned()];
+            let output = osascript(&args).await.map_err(unavailable)?;
+            let png = String::from_utf8_lossy(output.trim_ascii()).into_owned();
+            if png.is_empty() || png.len() > ICON_MAX_BASE64 {
+                return Err(icon_error(
+                    "icon_unavailable",
+                    "no usable icon for that app",
+                ));
+            }
+            let mut icons = icons.lock().unwrap();
+            if icons.len() >= ICON_CACHE {
+                icons.clear();
+            }
+            icons.insert(key, (modified, png.clone()));
+            png
+        }
+    };
+    Ok(json!({"bundleId":bundle_id,"size":size,"iconPngBase64":png}))
+}
 async fn rescan() -> Result<Value> {
     // Concurrent callers share one scan: the second waits, then reads the fresh cache.
     let started = Instant::now();
@@ -101,10 +187,17 @@ async fn rescan() -> Result<Value> {
     Ok(json!({"apps":apps,"scannedAt":scanned_at}))
 }
 async fn scan() -> Result<Value> {
+    // osascript prints the returned JSON string followed by a newline.
+    let output = osascript(&roots()).await?;
+    let apps: Value = serde_json::from_slice(output.trim_ascii())?;
+    Ok(apps)
+}
+/// Runs the JXA script with `args` and returns what it printed.
+async fn osascript(args: &[String]) -> Result<Vec<u8>> {
     let mut command = Command::new("/usr/bin/osascript");
     command
         .args(["-l", "JavaScript", "-e", SCRIPT])
-        .args(roots())
+        .args(args)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null());
     let output = tokio::time::timeout(SCAN_TIMEOUT, command.output())
@@ -116,9 +209,7 @@ async fn scan() -> Result<Value> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    // osascript prints the returned JSON string followed by a newline.
-    let apps: Value = serde_json::from_slice(output.stdout.trim_ascii())?;
-    Ok(apps)
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -127,6 +218,38 @@ mod tests {
     #[test]
     fn script_defines_run() {
         assert!(SCRIPT.contains("function run(argv)"));
+    }
+    #[test]
+    fn icon_requests_are_validated_and_capped() {
+        let ask = |params: Value| {
+            icon_params(&params)
+                .map(|(id, size)| (id.to_owned(), size))
+                .map_err(|e| e.code)
+        };
+        assert_eq!(
+            ask(json!({"bundleId":"dev.bb.desktop","size":1024})),
+            Ok(("dev.bb.desktop".to_owned(), 256))
+        );
+        assert_eq!(ask(json!({"bundleId":"a.b"})), Ok(("a.b".to_owned(), 256)));
+        assert_eq!(
+            ask(json!({"bundleId":"a.b","size":1})),
+            Ok(("a.b".to_owned(), 16))
+        );
+        assert_eq!(ask(json!({"size":256})), Err("invalid_request"));
+        assert_eq!(
+            ask(json!({"bundleId":"a.b","size":"big"})),
+            Err("invalid_request")
+        );
+    }
+    #[test]
+    fn icons_are_only_read_from_installed_apps() {
+        let apps = json!([{"bundleId":"com.apple.calculator","path":"/System/Applications/Calculator.app"}]);
+        assert_eq!(
+            app_path(&apps, "com.apple.calculator"),
+            Some("/System/Applications/Calculator.app")
+        );
+        assert_eq!(app_path(&apps, "com.example.missing"), None);
+        assert_eq!(app_path(&apps, "/System/Applications/Calculator.app"), None);
     }
     #[tokio::test]
     async fn cached_list_is_served_without_a_scan() {

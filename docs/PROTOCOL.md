@@ -381,6 +381,15 @@ slot (or disconnecting) stops sampling at the next wake-up. A retained slot keep
 |---|---|---|
 | `engine.apps` | request | `{ "refresh": false }` → `{ "apps": [ { "name": "Calculator", "bundleId": "com.apple.calculator", "path": "/System/Applications/Calculator.app", "iconPngBase64": "iVBOR…" } ], "scannedAt": 1797140000 }` |
 
+| `app.icon` | request | `{ "bundleId": "com.apple.calculator", "size": 256 }` → `{ "bundleId": "com.apple.calculator", "size": 256, "iconPngBase64": "iVBOR…" }` |
+
+`app.icon` returns one installed app's icon, for a key that draws it larger than the list's 64 px. It needs `hello`, like
+every request but pairing. An engine that has it says so in `engine.info`: `"appIcon": { "maxSize": 256 }` (`null` where
+there is none); clients must not send `app.icon` without it. `size` is brought into 16...256 and defaults to 256.
+`bundleId` must be an app in the `engine.apps` list (the engine takes the path from that list, never from the request).
+The reply's base64 is at most 250000 characters. Rendered icons are cached in memory, 64 at most, until the app changes;
+one is rendered at a time. Errors: `invalid_request`, `unknown_app`, `icon_unavailable`, `apps_unavailable`.
+
 macOS only (other systems return an empty list). Apps come from `/Applications`, `~/Applications` and
 `/System/Applications`, one folder level down (so `Utilities` is included); background-only helpers
 (`LSUIElement`, `LSBackgroundOnly`) are left out; sorted by name. `iconPngBase64` is the plain base64 of a

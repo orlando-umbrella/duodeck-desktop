@@ -462,6 +462,19 @@ async fn phone_socket(
                     });
                     continue;
                 }
+                if kind == "app.icon" {
+                    // Rendering runs a process: off this loop, as for engine.apps.
+                    let Some(id) = msg.get("id").cloned() else { continue };
+                    let params = msg["params"].clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(match apps::icon(&params).await {
+                            Ok(result) => json!({"id":id,"ok":true,"result":result}),
+                            Err(e) => json!({"id":id,"ok":false,"error":{"code":e.code,"message":e.message}}),
+                        });
+                    });
+                    continue;
+                }
                 let result = if msg["type"] == "inspector.open" {
                     let mut host = shared.lock().await;
                     (|| -> Result<()> {
