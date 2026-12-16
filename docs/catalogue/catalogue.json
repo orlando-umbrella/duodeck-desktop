@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-15T19:54:00Z",
+  "updatedAt": "2026-12-16T16:09:06Z",
+  "engine": { "latest": "0.1.11", "urgent": true },
   "plugins": [
     {
       "id": "de.felitendo.obs-tools",
