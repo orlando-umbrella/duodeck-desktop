@@ -485,6 +485,7 @@ finishes. At most 4 plugin requests per connection run at once; the fifth gets
 | Type | Direction | Payload |
 |---|---|---|
 | `plugin.catalogue` | request | `{}` → `{ "schemaVersion": 1, "updatedAt": "…", "plugins": [ … ] }` matching `catalogue/schema.json`. Each plugin may carry `icon`: its own icon as a PNG data URI. The catalogue file stores no images, only `iconUrl` (a PNG in the plugin's repository pinned to a commit, `catalogue/tools/resolve-icon-urls.mjs`); the engine fills `icon` in per request, from the installed bundle when the plugin is installed, else from its on-disk cache, else by downloading `iconUrl` once (5 s, at most 256 KiB, PNG only). A plugin whose icon cannot be fetched has no `icon`. The app shows it in marketplace rows and detail and on the action picker's rows |
+| `catalogue.refresh` | request | `{}` → `{ "updatedAt": "…", "changed": false }`. Looks for a newer catalogue now; `updatedAt` is the one in use afterwards. For a phone that knows a plugin the engine does not (`plugin.install` said `not_found`). The engine looks at most once every 30 seconds, whoever asks: sooner answers with the catalogue in use. `catalogue_unavailable` when the look failed; the catalogue in use stays. Only an engine with `"catalogueRefresh": true` in `engine.info` has it |
 | `plugin.list` | request | `{}` → `{ "plugins": [ { "id": "…", "name": "…", "version": "…", "connected": true, "builtin": false, "sideloaded": false, "sha256": null, "actions": [ … ] } ] }`. `sideloaded`: the bundle came from a phone, not the catalogue, and `sha256` is its archive's hash; `engine.info` carries `sideloaded` too |
 | `plugin.install` | request | `{ "id": "com.ntanis.essentials-for-spotify" }` → `{ "id": "…", "version": "…", "installed": true }` |
 | `plugin.update` | request | `{ "id": "com.ntanis.essentials-for-spotify" }` → `{ "id": "…", "previousVersion": "…", "version": "…", "updated": true }` (or `{ "id": "…", "version": "…", "updated": false }` when already current) |
@@ -513,7 +514,8 @@ Security and lifecycle rules:
 - **Where the catalogue comes from.** With a signing key pinned in the engine
   (`PUBLIC_KEY` in `engine/src/install/remote.rs`), the engine fetches
   `https://orlando-umbrella.github.io/duodeck-desktop/catalogue/catalogue.json` and
-  `catalogue.json.sig` (base64 Ed25519 signature of the exact JSON bytes) at start and every 6 hours,
+  `catalogue.json.sig` (base64 Ed25519 signature of the exact JSON bytes) at start, every 15 minutes (a
+  conditional request with the `ETag` of the last file that verified) and on `catalogue.refresh`,
   verifies the signature, and keeps the last good pair in `<dataDir>/Catalogue/` (re-verified on
   every start). It uses the newest of the built-in copy, the cache and the fetched copy by
   (`schemaVersion`, `updatedAt`); `updatedAt` must be `YYYY-MM-DDTHH:MM:SSZ`. An unsigned, badly signed,
@@ -526,6 +528,42 @@ Security and lifecycle rules:
   `catalogue_unavailable`, `download_failed`, `checksum_mismatch`,
   `install_failed`, `busy`, and for plugin files `too_large`, `invalid_plugin`, `protected_plugin`. A failed `plugin.update` restores and relaunches the
   previous version.
+
+### Button looks
+
+The catalogue may carry `buttons`: what a phone calls a button and how it draws it, by action id (a phone action, a built-in
+computer action or a plugin's action). The phone reads it straight from the signed file, with the same signature check and
+rollback rule as the engine, so a name, a symbol or an off switch changes without any release. The engine reads nothing in it
+and passes it on in `plugin.catalogue`; a phone must not use that copy, because only the signed file is checked.
+
+```json
+"buttons": {
+  "com.example.lamp.toggle": {
+    "name": "Lamp",
+    "symbol": { "default": "lightbulb", "on": "lightbulb-filament" },
+    "search": "light bulb desk",
+    "summary": "Turns a lamp on or off",
+    "new": { "text": "Now with brightness", "date": "2026-12-20" }
+  },
+  "com.example.gate.open": { "off": "Opens twice on some gates. A fix is on its way." }
+}
+```
+
+| Field | Meaning | Limit |
+|---|---|---|
+| `name` | what the button is called in lists, and on a key with no label of its own | 1–40 characters |
+| `symbol` | a Phosphor name, or one per state. States: the action's own `command` or `mode` setting (`next`, `up`), `on` / `off` for a key that reports it, `playing` / `paused` for a music key, and `default` | `a-z 0-9 -`, 40 |
+| `size` | the symbol's size over a picture: `small`, `medium`, `large` | |
+| `search` | more words that find it | 200 |
+| `summary` | one line under its name in lists | 80 |
+| `new` | `{ "text", "date" }`: shown instead of the summary for 30 days from `date` (`YYYY-MM-DD`) | 60 |
+| `off` | the button is broken or unsafe; the text says why. The key stays, dimmed; a press anywhere runs nothing and shows the reason | 1–120 |
+| `supersedes` | ids of plugins this button replaces: they are not offered. Once any entry has it, the lists together replace the phone's built-in one | 20 |
+
+What the person chose for a key (its label, icon and colour) always wins. A field a phone does not know is ignored, a symbol it
+cannot draw falls back to the built-in one, and an entry that breaks a rule above is skipped alone. There is no field for what a
+press runs, its settings or its confirmation, and an entry for an id the phone does not know does nothing: the block cannot add
+or change an action.
 
 ### Plugin files from the phone
 
@@ -600,11 +638,36 @@ unique per action; at most 32 settings. `options` only on `enum`, `min`/`max`/`s
 
 An unknown `type` or `Live`, or any rule above broken, makes the manifest invalid: the bundle is
 skipped at discovery and refused at install (`install_failed`). `setFeedback` on a **key** is accepted
-only for actions that declare `level`, `onoff` or `text`; the reading becomes the slot's `slot.render`
+only for actions that declare `Live`; the reading becomes the slot's `slot.render`
 `value`: `{ "kind": "declared", "live": "level", "value": 40.0 }`, `{ "kind": "declared", "live":
-"onoff", "on": true }` or `{ "kind": "declared", "live": "text", "text": "21°" }`. A repeated identical
+"onoff", "on": true }` or `{ "kind": "declared", "live": "text", "text": "21°" }`, plus the face fields below. A repeated identical
 reading sends nothing, and a kept slot keeps its value across `slots.show`, like the live tiles.
 (`setFeedback` on a dial is unchanged.)
+
+### Richer faces
+
+Next to its own reading, `setFeedback` on a key may carry these fields. They are one flat set for `level`, `onoff` and `text`;
+the engine checks them and hands them on in `value`, and the phone places them.
+
+| Field | Value |
+|---|---|
+| `detail` | a second line, at most 32 characters |
+| `number` | the big figure, as text of at most 8 characters (`"62"`, `"1:30"`) |
+| `unit` | after the number, at most 6 characters; needs `number` |
+| `bar` or `ring` | a share, 0–100. One of the two, and it replaces the plain drawing of a `level` |
+| `glyph` | a glyph name; send the one for the state the key is in |
+| `cap` | the keycap's colour: `cream`, `charcoal` or `accent` |
+
+```json
+{ "event": "setFeedback", "context": "…",
+  "payload": { "value": 62, "ring": 62, "number": "62", "unit": "%", "detail": "L 91 · R 89", "cap": "cream" } }
+```
+
+`null`, empty text and a missing field mean "not set"; each `setFeedback` replaces the whole face. Over a limit, both `bar` and
+`ring`, or an unknown `cap` refuses the feedback. An `image` action takes only `glyph`: drawn over the picture, `""` removes it.
+
+Always send the plain reading too. An engine from before these fields drops them, and a phone that does not know them draws the
+plain face. For the same reason they are fields and not a new `Live` kind, which older engines would refuse to install.
 
 In `engine.info` and `plugin.list`, an action that declares any of this carries `duodeck`, the same
 data in camelCase JSON (only the fields that are set):

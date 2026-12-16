@@ -40,7 +40,9 @@ pub enum SettingType {
 }
 
 /// How the phone draws the key's live face. `level`, `onoff` and `text` come from the plugin's
-/// `setFeedback` on the key; `image` is the plugin's own `setImage` (drawn full bleed).
+/// `setFeedback` on the key; `image` is the plugin's own `setImage` (drawn full bleed). The same feedback
+/// may carry the optional face fields of [`face_extras`]. A new kind would make older engines reject the
+/// bundle, so richer faces are fields, never kinds.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Live {
@@ -86,6 +88,9 @@ pub struct Setting {
 const MAX_SETTINGS: usize = 32;
 const MAX_OPTIONS: usize = 200;
 const MAX_TEXT: usize = 80;
+const MAX_DETAIL: usize = 32;
+const MAX_NUMBER: usize = 8;
+const MAX_UNIT: usize = 6;
 
 fn is_name(s: &str, max: usize, extra: &[char]) -> bool {
     !s.is_empty()
@@ -305,10 +310,10 @@ impl Live {
         }
     }
 
-    /// Turns a key's `setFeedback` payload into its `slot.render` `value`. `image` faces use
-    /// `setImage` instead, so they take no feedback.
+    /// Turns a key's `setFeedback` payload into its `slot.render` `value`: the kind's own reading plus
+    /// the face fields. An `image` face draws `setImage`, so its feedback is only a `glyph` over it.
     pub fn feedback_value(self, payload: &Value) -> Result<Value> {
-        Ok(match self {
+        let mut value = match self {
             Live::Level => {
                 let value = payload["value"]
                     .as_f64()
@@ -329,9 +334,75 @@ impl Live {
                     .context("text feedback needs text of at most 64 characters")?;
                 json!({"kind": "declared", "live": "text", "text": text})
             }
-            Live::Image => bail!("image faces use setImage, not setFeedback"),
-        })
+            Live::Image => {
+                let glyph = payload["glyph"].as_str().context(
+                    "image faces use setImage; their feedback is only a glyph over the image",
+                )?;
+                let mut value = json!({"kind": "declared", "live": "image"});
+                if !glyph.is_empty() {
+                    if !is_glyph(glyph) {
+                        bail!("glyph must be a glyph name such as lightning");
+                    }
+                    value["glyph"] = json!(glyph);
+                }
+                return Ok(value);
+            }
+        };
+        face_extras(payload, value.as_object_mut().unwrap())?;
+        Ok(value)
     }
+}
+
+/// The optional fields of a declared face, one flat shape for every kind (docs/PROTOCOL.md, "Richer
+/// faces"). `null` and empty text mean "not set"; any other field is ignored; a field that breaks its
+/// limit refuses the whole feedback, so a plugin author sees the mistake.
+fn face_extras(payload: &Value, out: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let text = |name: &str, max: usize| -> Result<Option<&str>> {
+        match &payload[name] {
+            Value::Null => Ok(None),
+            Value::String(s) if s.chars().count() <= max => {
+                Ok(Some(s.as_str()).filter(|s| !s.is_empty()))
+            }
+            _ => bail!("{name} must be text of at most {max} characters"),
+        }
+    };
+    for (name, max) in [
+        ("detail", MAX_DETAIL),
+        ("number", MAX_NUMBER),
+        ("unit", MAX_UNIT),
+    ] {
+        if let Some(value) = text(name, max)? {
+            out.insert(name.into(), json!(value));
+        }
+    }
+    if out.contains_key("unit") && !out.contains_key("number") {
+        bail!("unit needs a number");
+    }
+    if !payload["bar"].is_null() && !payload["ring"].is_null() {
+        bail!("a face has a bar or a ring, not both");
+    }
+    for name in ["bar", "ring"] {
+        if !payload[name].is_null() {
+            let value = payload[name]
+                .as_f64()
+                .filter(|v| (0.0..=100.0).contains(v))
+                .with_context(|| format!("{name} must be 0-100"))?;
+            out.insert(name.into(), json!(value));
+        }
+    }
+    if let Some(glyph) = text("glyph", 40)? {
+        if !is_glyph(glyph) {
+            bail!("glyph must be a glyph name such as lightning");
+        }
+        out.insert("glyph".into(), json!(glyph));
+    }
+    if let Some(cap) = text("cap", 8)? {
+        if !matches!(cap, "cream" | "charcoal" | "accent") {
+            bail!("cap must be cream, charcoal or accent");
+        }
+        out.insert("cap".into(), json!(cap));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -439,5 +510,62 @@ mod tests {
                 .is_err()
         );
         assert!(Live::Image.feedback_value(&json!({})).is_err());
+    }
+
+    #[test]
+    fn face_fields_ride_the_reading_within_their_limits() {
+        assert_eq!(
+            Live::Level
+                .feedback_value(&json!({
+                    "value": 62, "ring": 62, "number": "62", "unit": "%", "detail": "L 91 · R 89",
+                    "glyph": "battery-charging", "cap": "accent", "somethingNew": {"x": 1}
+                }))
+                .unwrap(),
+            json!({"kind":"declared","live":"level","value":62.0,"ring":62.0,"number":"62","unit":"%",
+                   "detail":"L 91 · R 89","glyph":"battery-charging","cap":"accent"})
+        );
+        // Unset fields leave the plain reading older phones know.
+        assert_eq!(
+            Live::Text
+                .feedback_value(&json!({"text": "21°", "detail": "", "bar": null}))
+                .unwrap(),
+            json!({"kind":"declared","live":"text","text":"21°"})
+        );
+        for bad in [
+            json!({"bar": 10, "ring": 10}),
+            json!({"bar": 101}),
+            json!({"ring": "half"}),
+            json!({"detail": "x".repeat(33)}),
+            json!({"number": 12}),
+            json!({"number": "123456789"}),
+            json!({"number": "1", "unit": "minutes"}),
+            json!({"unit": "%"}),
+            json!({"glyph": "Not A Glyph"}),
+            json!({"cap": "red"}),
+            json!({"detail": ["two", "lines"]}),
+        ] {
+            let mut payload = bad.clone();
+            payload["on"] = json!(true);
+            assert!(Live::Onoff.feedback_value(&payload).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_image_face_takes_only_a_glyph_over_it() {
+        assert_eq!(
+            Live::Image
+                .feedback_value(&json!({"glyph": "pause", "ring": 5, "cap": "accent"}))
+                .unwrap(),
+            json!({"kind":"declared","live":"image","glyph":"pause"})
+        );
+        assert_eq!(
+            Live::Image.feedback_value(&json!({"glyph": ""})).unwrap(),
+            json!({"kind":"declared","live":"image"})
+        );
+        assert!(
+            Live::Image
+                .feedback_value(&json!({"glyph": "A B"}))
+                .is_err()
+        );
     }
 }

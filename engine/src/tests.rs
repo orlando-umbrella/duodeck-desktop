@@ -1765,6 +1765,13 @@ fn declared_settings_reach_the_phone_and_keys_take_declared_live_feedback() {
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|e| e["type"] == "slot.render" && e["data"]["value"]["value"] == 40.0)
     );
+    // The optional face fields ride along.
+    while rx.try_recv().is_ok() {}
+    let richer = json!({"value": 40, "ring": 40, "number": "40", "unit": "%", "cap": "accent"});
+    host.plugin_command("com.test", feedback(richer)).unwrap();
+    let render = rx.try_recv().unwrap();
+    assert_eq!(render["data"]["value"]["ring"], 40.0);
+    assert_eq!(render["data"]["value"]["cap"], "accent");
 }
 
 #[test]
@@ -1834,6 +1841,7 @@ fn engine_info_reports_auto_update_and_the_signed_update_push() {
         info["slotLevel"],
         json!({"actions":["com.duodeck.computer.volume","com.duodeck.computer.brightness"]})
     );
+    assert_eq!(info["catalogueRefresh"], true);
     assert_eq!(info["update"]["available"], false);
     assert_eq!(info["update"]["desktopBelowMinimum"], false);
     assert!(info["update"]["appMinimumBuild"].is_null());

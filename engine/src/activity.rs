@@ -94,7 +94,10 @@ pub fn report() -> Value {
 /// Held while a plugin request that changes something runs.
 pub struct PluginWork(());
 pub fn plugin_work(kind: &str) -> Option<PluginWork> {
-    if matches!(kind, "plugin.catalogue" | "plugin.list") {
+    if matches!(
+        kind,
+        "plugin.catalogue" | "plugin.list" | "catalogue.refresh"
+    ) {
         return None;
     }
     let mut activity = ACTIVITY.lock().unwrap();

@@ -2,6 +2,19 @@
   "schemaVersion": 1,
   "updatedAt": "2026-12-16T17:24:32Z",
   "engine": { "latest": "0.1.11", "urgent": true },
+  "buttons": {
+    "com.duodeck.phone.music": {
+      "symbol": { "next": "skip-forward", "previous": "skip-back", "playing": "pause", "paused": "play" },
+      "size": "medium"
+    },
+    "com.duodeck.phone.counter": {
+      "search": "count tally",
+      "supersedes": ["com.duodeck.counter", "me.amankhanna.oacounter"]
+    },
+    "com.duodeck.computer.cpu": {
+      "supersedes": ["com.elgato.cpu", "me.amankhanna.oasystem"]
+    }
+  },
   "plugins": [
     {
       "id": "de.felitendo.obs-tools",

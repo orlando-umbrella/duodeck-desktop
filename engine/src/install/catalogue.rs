@@ -37,6 +37,10 @@ pub struct Catalogue {
     /// The oldest phone app build that still works well with this catalogue's engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRelease>,
+    /// Names, symbols and off switches the phone applies to buttons (docs/PROTOCOL.md, "Button looks").
+    /// The engine reads nothing in it and only passes it on, whatever it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<serde_json::Value>,
 }
 
 /// `engine`: the newest desktop release, the oldest one still supported, and whether to install now.

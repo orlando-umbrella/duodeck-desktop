@@ -63,7 +63,7 @@ An update that does not verify, unpack or install leaves the running version in 
 
 **Update automatically** in the settings window turns all of this off: Sparkle then checks once a day and asks before installing. The choice is kept in Sparkle's user defaults across updates. On first launch the toggle carries a one-line recommendation to leave it on; when it is off it explains why it matters ("New buttons and fixes arrive through updates. Keep this on to get them automatically."). The app reports the choice to the engine, and the phone shows a one-time tip when it is off.
 
-**Minimum and urgent releases.** A normal release needs nothing but the GitHub release. The signed catalogue (below) may also carry `"engine": { "latest": "0.1.5", "minimum": "0.1.4", "urgent": false }`; use it only to set `minimum` or `urgent`, after the release is out. The engine refreshes the catalogue every 6 hours and relays the block to the app. `urgent: true`, or an app older than `minimum`, installs at the first 10-second gap in the input, and with auto-update off Sparkle shows the update even if the user skipped it before. Below `minimum` the phone also says "Update DuoDeck on your Mac". `"app": { "minimumBuild": 1010 }` makes phones older than that build suggest an App Store / TestFlight update (the phone cannot update itself). Both blocks are read only from the Ed25519-signed catalogue, so nobody else can push an update; Sparkle still verifies every download against `SUPublicEDKey`.
+**Minimum and urgent releases.** A normal release needs nothing but the GitHub release. The signed catalogue (below) may also carry `"engine": { "latest": "0.1.5", "minimum": "0.1.4", "urgent": false }`; use it only to set `minimum` or `urgent`, after the release is out. The engine refreshes the catalogue every 15 minutes and relays the block to the app. `urgent: true`, or an app older than `minimum`, installs at the first 10-second gap in the input, and with auto-update off Sparkle shows the update even if the user skipped it before. Below `minimum` the phone also says "Update DuoDeck on your Mac". `"app": { "minimumBuild": 1010 }` makes phones older than that build suggest an App Store / TestFlight update (the phone cannot update itself). Both blocks are read only from the Ed25519-signed catalogue, so nobody else can push an update; Sparkle still verifies every download against `SUPublicEDKey`.
 
 New buttons do not need an app update at all: they ship as first-party plugins through the signed catalogue (below).
 
@@ -132,7 +132,7 @@ tools/sign-catalogue --generate
 tools/sign-catalogue
 #   -> docs/catalogue/catalogue.json + catalogue.json.sig (refuses an updatedAt that is not newer than the published one,
 #      and a key that is not the one pinned in the engine)
-#   3. commit catalogue/ and docs/catalogue/ in one PR and merge: Pages serves it; engines pick it up within 6 hours
+#   3. commit catalogue/ and docs/catalogue/ in one PR and merge: Pages serves it; engines and phones pick it up within 15 minutes
 ```
 
 - The tool never prints the private key; `--public-key` prints the public half. Back up the keychain item (a password manager), never commit it: a lost key needs an engine release to pin a new one, and engines keep using their last good catalogue meanwhile.
