@@ -637,6 +637,12 @@ async fn phone_message(
             let slot_id = msg["data"]["slotId"].as_str().context("slotId required")?;
             host.slot_event(device, session, slot_id, kind == "slot.down")?;
         }
+        "slot.level" => {
+            let (device, _) = identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("slot.level is a request")?;
+            host.slot_level(device, session, &msg["params"])?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":{}}));
+        }
         kind @ ("key.down" | "key.up") => {
             let (device, _) = identity.as_ref().context("send hello first")?;
             let position = msg["data"]["position"]

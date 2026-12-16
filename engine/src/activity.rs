@@ -11,7 +11,7 @@ use std::{
 const HOLD_LIMIT: Duration = Duration::from_secs(600);
 
 struct Activity {
-    /// The last press, dial turn, pointer or key input from a phone; the engine's start before the first one.
+    /// The last press, dial turn, dragged level, pointer or key input from a phone; the engine's start before the first one.
     last: Instant,
     /// Buttons that are down, by phone session and name.
     down: HashMap<(String, String), Instant>,
@@ -37,7 +37,7 @@ impl Activity {
     }
     fn event(&mut self, session: &str, kind: &str, data: &Value, now: Instant) {
         match kind {
-            "dial.rotate" | "strip.touch" => self.last = now,
+            "dial.rotate" | "strip.touch" | "slot.level" => self.last = now,
             "slot.down" | "slot.up" | "key.down" | "key.up" | "dial.down" | "dial.up" => {
                 let (control, edge) = kind.split_once('.').unwrap_or((kind, ""));
                 let name = format!("{control} {} {}", data["slotId"], data["position"]);
@@ -126,6 +126,8 @@ mod tests {
             activity.report(false, at(60)),
             json!({"idleSeconds":10,"held":false,"pluginInstall":false})
         );
+        activity.event("a", "slot.level", &Value::Null, at(62));
+        assert_eq!(activity.report(false, at(65))["idleSeconds"], 3);
     }
 
     #[test]

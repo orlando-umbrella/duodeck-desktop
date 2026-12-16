@@ -1830,6 +1830,10 @@ fn engine_info_reports_auto_update_and_the_signed_update_push() {
     // No signed catalogue and no app report: everything unknown, nothing pushed.
     let info = host.engine_info();
     assert!(info["autoUpdate"].is_null());
+    assert_eq!(
+        info["slotLevel"],
+        json!({"actions":["com.duodeck.computer.volume","com.duodeck.computer.brightness"]})
+    );
     assert_eq!(info["update"]["available"], false);
     assert_eq!(info["update"]["desktopBelowMinimum"], false);
     assert!(info["update"]["appMinimumBuild"].is_null());

@@ -135,8 +135,8 @@ commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never ro
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
 command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
-does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, pointer or key
-input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
+does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, dragged level,
+pointer or key input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
 
 ## Envelope
@@ -182,6 +182,7 @@ relay, `deck.register` is rejected; change geometry through `slots.show` instead
 |---|---|---|
 | `slots.show` | request | `{ "slots": [ { "slotId": "button-uuid", "position": 0, "controller": "Keypad", "action": "com.duodeck.counter.increment", "settings": { "count": 5 }, "state": 0, "rev": 2 } ], "geometry": { "rows": 3, "columns": 5, "dials": 0, "strip": false } }` → `{ "slots": 1 }` |
 | `slot.down` / `slot.up` | phone → engine event | `{ "slotId": "button-uuid" }` in `data`. Executes a built-in on down, or forwards `keyDown` / `keyUp` to its plugin. Position-based `key.down/up` also remain accepted. |
+| `slot.level` | request | `{ "slotId": "button-uuid", "level": 0.62 }` → `{}`. Sets the level of a visible `volume` or `brightness` **key** outright, 0–1 (a number outside is clamped; anything else is refused, and so is a slot with no level to set). Setting the volume unmutes. Accepted means queued, not written: a newer level replaces one still waiting for the Mac and the last one is always written, so a fast drag cannot pile up. The slot's live `value` ([below](#live-tile-values)) reports where the Mac ended up. An engine that has it says which actions take it in `engine.info`: `"slotLevel": { "actions": [ "com.duodeck.computer.volume", "com.duodeck.computer.brightness" ] }`; without it the phone keeps those keys as plain presses. |
 | `slot.settings` | event | `{ "slotId": "button-uuid", "settings": { "count": 6 } }`. Exact replacement settings from plugin `setSettings`, never a merge. The phone must save them. `rev` counts the engine's settings writes for the slot; the phone echoes the last one it saw in `slots.show`, and the engine ignores the settings of an echo older than its own revision, so two quick plugin writes cannot roll back. |
 | `slot.render` | event | `{ "slotId": "button-uuid", "image": "data:…" | null, "title": "6" | null, "state": 0, "titleStyle": { … } }`. Full current visual, including the selected state; sent after the `slots.show` response and on plugin changes. Null clears a visual. |
 | `alert` | event (slot relay) | `{ "slotId": "button-uuid", "kind": "ok" | "error", "message": "optional diagnostic" }`. Plugin alerts and built-in completion/failure. Alerts on the profile surface keep `position`. |
@@ -316,8 +317,8 @@ emits a slot-keyed `alert`. They accept these settings:
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
-| `volume` | `{ "mode": "mute" }` (the default), or `{ "mode": "up" }` / `{ "mode": "down" }` | Sits on both controllers: also a key. `mute` toggles mute of the default output device; `up` and `down` step its volume by 5 % each press, and turning up from muted unmutes. Unknown mode values are refused. While shown, the key's face carries a live `volume` value (`muted`, `percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
-| `brightness` | `{ "mode": "up" }` (the default), or `{ "mode": "down" }` | Also on both controllers: as a key it steps the **built-in** display's brightness by 6.25 % per press, like the macOS brightness keys. Unknown mode values are refused. While shown, the key's face carries a live `brightness` value (`percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
+| `volume` | none | Sits on both controllers: also a key. Key down toggles mute of the default output device; `slot.level` sets its volume. Keys saved before `slot.level` may carry `{ "mode": "mute" }` (the same), `"up"` or `"down"` (each press steps the volume by 5 %, and turning up from muted unmutes); these keep working, and unknown mode values are refused. While shown, the key's face carries a live `volume` value (`muted`, `percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
+| `brightness` | none | Also on both controllers: `slot.level` sets the **built-in** display's brightness. Key down steps it by 6.25 %, like the macOS brightness keys, for phones and keys from before `slot.level`: up, or down with `{ "mode": "down" }`; unknown mode values are refused. A phone that draws the key as a slider or knob sends no key down. While shown, the key's face carries a live `brightness` value (`percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
@@ -340,7 +341,7 @@ it. Built-ins are not exposed through the legacy profile surface.
 #### Live tile values
 
 `cpu`, `memory`, `disk`, `battery`, `network`, `now-playing` and `appearance` are keypad-only, macOS-only, need no Accessibility permission and take no
-settings; `volume` and `brightness` keys are the same live kind but take the `mode` setting (see the table above).
+settings; `volume` and `brightness` keys are the same live kind.
 Their slots get a `value` object in `slot.render` (`image` and `title` stay `null`; a slot
 without a live value has no `value` key):
 
@@ -353,8 +354,8 @@ without a live value has no `value` key):
 | `network` | `{ "kind": "network", "downBps": 1200.0, "upBps": 40.0 }`: bytes per second received and sent over the physical interfaces (`en*`) since the previous sample. |
 | `now-playing` | `{ "kind": "nowPlaying", "player": "Music" \| "Spotify", "title": "…", "artist": "…", "album": "…", "position": 83.4, "duration": 238.0, "playing": true, "art": "data:image/jpeg;base64,…" \| null }`. Nothing open, nothing playing, or Automation permission refused: `{ "kind": "nowPlaying", "playing": false, "title": null }`. |
 | `appearance` | `{ "kind": "appearance", "mode": "light" \| "dark" }`: the Mac's current appearance, read from `defaults read -g AppleInterfaceStyle` — `Dark` means dark, a missing key means light. |
-| `volume` (key) | `{ "kind": "volume", "muted": false, "percent": 62 }`: the default output device's mute state and level percentage (0–100). `percent` is `null` when it could not be read (a device without a volume control, or the system refused). Sampled every 400 ms while a volume key is shown, and at once after each press; a press toggles mute or steps the level by 5 %. |
-| `brightness` (key) | `{ "kind": "brightness", "percent": 62 }`: the built-in display's level percentage (0–100). `percent` is `null` when it could not be read (no built-in display, or the display refused). Sampled every 1.5 s while a brightness key is shown, and at once after each press; a press steps the level by 6.25 %. |
+| `volume` (key) | `{ "kind": "volume", "muted": false, "percent": 62 }`: the default output device's mute state and level percentage (0–100). `percent` is `null` when it could not be read (a device without a volume control, or the system refused). Sampled every 400 ms while a volume key is shown, and at once after each press or `slot.level`. `percent` keeps the level while muted. |
+| `brightness` (key) | `{ "kind": "brightness", "percent": 62 }`: the built-in display's level percentage (0–100). `percent` is `null` when it could not be read (no built-in display, or the display refused). Sampled every 1.5 s while a brightness key is shown, and at once after each press or `slot.level`. |
 
 `position` and `duration` are seconds. The phone interpolates `position` while `playing`.
 `art` is JPEG or PNG, at most 256 KiB, else `null`; it is read once per track and repeated in each render.
@@ -615,10 +616,9 @@ data in camelCase JSON (only the fields that are set):
 ```
 
 The built-in computer actions declare theirs the same way (settings for `open-link`, `open-app`,
-`shortcut`, `paste`, `hotkey` (key list and `multiple` modifiers), `media`, `volume` and `screen`,
+`shortcut`, `paste`, `hotkey` (key list and `multiple` modifiers), `media` and `screen`,
 plus a glyph for every built-in). Live tiles keep their own `value` kinds ([above](#live-tile-values)),
-so no built-in declares `Live`. The `volume` mode applies to the volume **key**; on a dial it has no
-settings.
+so no built-in declares `Live`.
 
 ## Dials and touch strip (engine built)
 
@@ -697,8 +697,7 @@ The phone renders these layouts; engine support does not imply phone UI support.
 Three built-ins under `com.duodeck.computer.` declare `controllers: ["Encoder"]`
 and are placed with `slots.show` like any dial action. They run in the engine, not in a plugin process.
 `volume` and `brightness` additionally declare `Keypad` (all other built-ins are keys only): as keys they
-take the `mode` setting described in the built-ins table above, and their key faces show the live `volume` /
-`brightness` values. Scrub takes no settings at all.
+take `slot.level`, and their key faces show the live `volume` / `brightness` values. None takes settings.
 
 | Suffix | Rotate (per detent) | Push (`dial.down`) | `dial.render` value |
 |---|---|---|---|
