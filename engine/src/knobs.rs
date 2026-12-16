@@ -1,7 +1,8 @@
 //! First-party dial actions on this Mac: system volume, screen brightness, media scrub.
 //!
-//! The volume and brightness actions also run as **keys** (their `mode` setting: volume mute, up and
-//! down; brightness up and down), so this module is also the key face sampler for those keys.
+//! The volume and brightness actions also run as **keys**: `slot.level` sets their level outright and a
+//! press mutes (or steps, for a key saved with an older `mode`), so this module is also the key face
+//! sampler for those keys.
 //!
 //! Their live values are sampled **only while a phone shows the slot** (`slots.show` is the visible set):
 //! with no such slot the sampler task sleeps on a `Notify` and does no work at all. A rotate, push or
@@ -17,9 +18,13 @@
 //! `DisplayServices` (a private framework, stable since macOS 10.12) at run time with `dlopen`, so a Mac
 //! without it reports "unavailable" instead of failing to start.
 use crate::host::Host;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 use tokio::sync::Notify;
 
 /// Wakes the sampler: a slot became visible.
@@ -73,6 +78,12 @@ pub fn brightness_mode(settings: &Value) -> Result<BrightnessMode> {
         _ => bail!("mode must be up or down"),
     }
 }
+
+/// The key actions whose level a phone can set with `slot.level` (`slotLevel` in `engine.info`).
+pub const LEVEL_ACTIONS: [&str; 2] = [
+    "com.duodeck.computer.volume",
+    "com.duodeck.computer.brightness",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -202,6 +213,8 @@ pub trait AudioSink: Send + Sync + 'static {
     fn volume(&self) -> Result<VolumeState>;
     /// Moves the level by a signed fraction of full scale; turning up from muted unmutes.
     fn step_volume(&self, delta: f64) -> Result<()>;
+    /// Sets the level (0..1) and unmutes, whatever the level.
+    fn set_volume(&self, level: f64) -> Result<()>;
     /// Flips mute.
     fn toggle_mute(&self) -> Result<()>;
 }
@@ -213,6 +226,9 @@ impl AudioSink for CoreAudioSink {
     }
     fn step_volume(&self, delta: f64) -> Result<()> {
         mac::step_volume(delta)
+    }
+    fn set_volume(&self, level: f64) -> Result<()> {
+        mac::set_volume(level)
     }
     fn toggle_mute(&self) -> Result<()> {
         mac::toggle_mute()
@@ -230,6 +246,8 @@ pub trait BrightnessBackend: Send + Sync + 'static {
     fn brightness(&self) -> Result<Reading>;
     /// Moves the level by a signed fraction of full scale.
     fn step_brightness(&self, delta: f64) -> Result<()>;
+    /// Sets the level (0..1).
+    fn set_brightness(&self, level: f64) -> Result<()>;
 }
 /// The production backend: the built-in display through DisplayServices, exactly as before.
 pub struct MacBrightness;
@@ -239,6 +257,9 @@ impl BrightnessBackend for MacBrightness {
     }
     fn step_brightness(&self, delta: f64) -> Result<()> {
         mac::step_brightness(delta)
+    }
+    fn set_brightness(&self, level: f64) -> Result<()> {
+        mac::set_brightness(level)
     }
 }
 /// The backend the engine's own callers use; its tests pass a fake instead.
@@ -310,6 +331,56 @@ pub async fn press_brightness(
     POKE.notify_one();
     pressed
 }
+
+/// Levels on their way to the Mac. A drag sends them faster than the system may take them, so each kind
+/// has one writer and one waiting level: a newer level replaces the one still waiting, and the last one
+/// sent is always written.
+#[derive(Default)]
+pub struct LevelWrites(Mutex<HashMap<Kind, Option<f64>>>);
+impl LevelWrites {
+    pub fn set(
+        self: &Arc<Self>,
+        kind: Kind,
+        level: f64,
+        sink: Arc<dyn AudioSink>,
+        display: Arc<dyn BrightnessBackend>,
+    ) {
+        // An entry means a writer is running: it takes the new level when it is done with the last one.
+        if self.lock().insert(kind, Some(level)).is_some() {
+            return;
+        }
+        let writes = self.clone();
+        tokio::spawn(async move {
+            while let Some(level) = writes.next(kind) {
+                let (sink, display) = (sink.clone(), display.clone());
+                let written = blocking(move || match kind {
+                    Kind::Volume => sink.set_volume(level),
+                    Kind::Brightness => display.set_brightness(level),
+                    Kind::Scrub => bail!("this action has no level to set"),
+                })
+                .await;
+                if let Err(e) = written {
+                    eprintln!("Level {kind:?}: {e:#}");
+                }
+                POKE.notify_one();
+            }
+        });
+    }
+    /// The level to write now; with none waiting the writer is done.
+    fn next(&self, kind: Kind) -> Option<f64> {
+        let mut waiting = self.lock();
+        let level = waiting.get_mut(&kind).and_then(Option::take);
+        if level.is_none() {
+            waiting.remove(&kind);
+        }
+        level
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Kind, Option<f64>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+static LEVELS: LazyLock<Arc<LevelWrites>> = LazyLock::new(Default::default);
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(f)).await {
         Ok(joined) => joined?,
@@ -445,7 +516,7 @@ impl Host {
                 if slot.controller == "Keypad"
                     && slot.plugin == crate::computer::PLUGIN_ID
                     && let Some(kind) = Kind::of(&slot.action)
-                    && matches!(kind, Kind::Volume | Kind::Brightness)
+                    && LEVEL_ACTIONS.contains(&slot.action.as_str())
                 {
                     found.push((device.clone(), *position, kind));
                 }
@@ -588,6 +659,35 @@ pub async fn run(
 }
 
 impl Host {
+    /// `slot.level` from a phone: sets the level of a volume or brightness key it is showing.
+    pub fn slot_level(&self, device: &str, session: &str, params: &Value) -> Result<()> {
+        let (kind, level) = self.level_target(device, session, params)?;
+        LEVELS.set(kind, level, core_audio(), mac_brightness());
+        Ok(())
+    }
+    /// What a `slot.level` request sets, and to what (clamped to 0..1).
+    fn level_target(&self, device: &str, session: &str, params: &Value) -> Result<(Kind, f64)> {
+        let slot_id = params["slotId"].as_str().context("slotId required")?;
+        let level = params["level"]
+            .as_f64()
+            .filter(|level| level.is_finite())
+            .context("level must be a number from 0 to 1")?;
+        let slot = self
+            .decks
+            .get(device)
+            .filter(|d| d.session == session && d.relay)
+            .context("slots.show required")?
+            .slots
+            .values()
+            .find(|s| s.context == slot_id)
+            .context("unknown slotId")?;
+        let kind = Kind::of(&slot.action)
+            .filter(|_| {
+                slot.controller == "Keypad" && LEVEL_ACTIONS.contains(&slot.action.as_str())
+            })
+            .context("this slot has no level to set")?;
+        Ok((kind, level.clamp(0.0, 1.0)))
+    }
     /// A dial event for a first-party slot: acts on the Mac, then asks for a fresh reading.
     pub fn knob_event(&self, kind: Kind, event: &str, data: &Value) -> Result<()> {
         let sink = core_audio();
@@ -630,7 +730,7 @@ pub fn has_builtin_display() -> bool {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{Reading, VolumeState};
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, bail};
     use std::{ffi::c_void, sync::Mutex};
 
     /// Read-modify-write of the level must not interleave when detents arrive faster than the system answers.
@@ -763,6 +863,16 @@ mod mac {
             (level + delta).clamp(0.0, 1.0) as f32,
         )
     }
+    pub fn set_volume(level: f64) -> Result<()> {
+        let _guard = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+        let device = output_device()?;
+        set(device, VIRTUAL_MAIN_VOLUME, OUTPUT, level as f32)?;
+        // After the level, so the old one is never heard.
+        if muted(device) {
+            set(device, MUTE, OUTPUT, 0u32)?;
+        }
+        Ok(())
+    }
     pub fn toggle_mute() -> Result<()> {
         let device = output_device()?;
         let now: u32 = get(device, MUTE, OUTPUT)?;
@@ -841,11 +951,16 @@ mod mac {
     }
     pub fn step_brightness(delta: f64) -> Result<()> {
         let _guard = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(display) = builtin_display() else {
-            bail!("no built-in display");
-        };
+        let display = builtin_display().context("no built-in display")?;
+        write_brightness(display, read_brightness(display)? + delta)
+    }
+    pub fn set_brightness(level: f64) -> Result<()> {
+        let _guard = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+        write_brightness(builtin_display().context("no built-in display")?, level)
+    }
+    fn write_brightness(display: u32, level: f64) -> Result<()> {
         let (_, set) = display_services()?;
-        let level = (read_brightness(display)? + delta).clamp(0.0, 1.0);
+        let level = level.clamp(0.0, 1.0);
         if unsafe { set(display, level as f32) } != 0 {
             bail!("the display refused the new brightness");
         }
@@ -863,6 +978,9 @@ mod mac {
     pub fn step_volume(_: f64) -> Result<()> {
         bail!("macOS required")
     }
+    pub fn set_volume(_: f64) -> Result<()> {
+        bail!("macOS required")
+    }
     pub fn toggle_mute() -> Result<()> {
         bail!("macOS required")
     }
@@ -870,6 +988,9 @@ mod mac {
         bail!("macOS required")
     }
     pub fn step_brightness(_: f64) -> Result<()> {
+        bail!("macOS required")
+    }
+    pub fn set_brightness(_: f64) -> Result<()> {
         bail!("macOS required")
     }
     pub fn builtin_display() -> Option<u32> {
@@ -1098,6 +1219,10 @@ mod tests {
             state.0 = (state.0 + delta).clamp(0.0, 1.0);
             Ok(())
         }
+        fn set_volume(&self, level: f64) -> Result<()> {
+            *self.0.lock().unwrap() = (level, false);
+            Ok(())
+        }
         fn toggle_mute(&self) -> Result<()> {
             self.0.lock().unwrap().1 ^= true;
             Ok(())
@@ -1278,6 +1403,10 @@ mod tests {
             *level = (*level + delta).clamp(0.0, 1.0);
             Ok(())
         }
+        fn set_brightness(&self, level: f64) -> Result<()> {
+            *self.0.lock().unwrap() = level;
+            Ok(())
+        }
     }
 
     /// The dial path is exactly as before behind the seam: a detent still steps 5 %, and a read is
@@ -1367,5 +1496,181 @@ mod tests {
         assert_eq!(display.level(), 1.0);
         faces.until_percent(&mut rx, "up", 100).await;
         sampler.abort();
+    }
+
+    // ---- slot.level ------------------------------------------------------------------------------------------
+
+    #[test]
+    fn slot_level_takes_a_number_for_a_visible_volume_or_brightness_key_and_clamps_it() {
+        let (_dir, mut host) = crate::tests::fixture();
+        let target = |host: &Host, session: &str, params: Value| {
+            host.level_target("phone", session, &params)
+                .map_err(|e| e.to_string())
+        };
+        let at = |slot: &str, level: Value| json!({"slotId":slot,"level":level});
+        assert_eq!(
+            target(&host, "s", at("v", json!(0.5))),
+            Err("slots.show required".into())
+        );
+        // The old modes are the press's business: their keys have a level like any other.
+        let _rx = show_knob_keys(&mut host, "volume", &[("v", None), ("up", Some("up"))]);
+        for (sent, set) in [(0.62, 0.62), (0.0, 0.0), (1.7, 1.0), (-3.0, 0.0)] {
+            assert_eq!(
+                target(&host, "s", at("v", json!(sent))),
+                Ok((Kind::Volume, set))
+            );
+        }
+        assert_eq!(
+            target(&host, "s", at("up", json!(1))),
+            Ok((Kind::Volume, 1.0))
+        );
+        for bad in [
+            json!(null),
+            json!("0.5"),
+            json!(true),
+            json!([0.5]),
+            json!({}),
+        ] {
+            assert_eq!(
+                target(&host, "s", at("v", bad)),
+                Err("level must be a number from 0 to 1".into())
+            );
+        }
+        assert_eq!(
+            target(&host, "s", json!({"level":0.5})),
+            Err("slotId required".into())
+        );
+        assert_eq!(
+            target(&host, "s", at("gone", json!(0.5))),
+            Err("unknown slotId".into())
+        );
+        // Another session of the same phone does not own these slots.
+        assert!(target(&host, "other", at("v", json!(0.5))).is_err());
+        let _rx = show_knob_keys(&mut host, "brightness", &[("b", None)]);
+        assert_eq!(
+            target(&host, "s", at("b", json!(0.3))),
+            Ok((Kind::Brightness, 0.3))
+        );
+        assert_eq!(
+            target(&host, "s", at("v", json!(0.5))),
+            Err("unknown slotId".into())
+        );
+        let _rx = show_knob_keys(&mut host, "cpu", &[("cpu", None)]);
+        assert_eq!(
+            target(&host, "s", at("cpu", json!(0.5))),
+            Err("this slot has no level to set".into())
+        );
+    }
+
+    #[test]
+    fn slot_level_is_for_keys_and_a_dial_keeps_its_own_events() {
+        let (_dir, mut host) = crate::tests::fixture();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.show_slots(
+            "phone",
+            "s",
+            "Phone",
+            tx,
+            &json!({"geometry":{"rows":1,"columns":1,"dials":1,"strip":false},"slots":[
+                {"slotId":"dial","position":0,"controller":"Encoder",
+                 "action":"com.duodeck.computer.volume","settings":{},"state":0}]}),
+            json!(1),
+        )
+        .unwrap();
+        assert!(
+            host.level_target("phone", "s", &json!({"slotId":"dial","level":0.5}))
+                .is_err()
+        );
+    }
+
+    /// Setting the level unmutes; a press then mutes and keeps the level, which the face still reports.
+    #[tokio::test]
+    async fn a_set_level_unmutes_and_the_face_follows() {
+        let (_dir, host) = crate::tests::fixture();
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, true));
+        let display: Arc<FakeBrightness> = Arc::new(FakeBrightness::new(0.5));
+        let shared = Arc::new(tokio::sync::Mutex::new(host));
+        let sampler = tokio::spawn(run(shared.clone(), sink.clone(), display.clone()));
+        let mut rx = {
+            let mut host = shared.lock().await;
+            show_knob_keys(&mut host, "volume", &[("v", None)])
+        };
+        let mut faces = Faces::default();
+        assert_eq!(
+            faces.face(&mut rx, "v").await,
+            json!({"kind":"volume","muted":true,"percent":50})
+        );
+        let writes = Arc::new(LevelWrites::default());
+        writes.set(Kind::Volume, 0.8, sink.clone(), display.clone());
+        assert_eq!(
+            faces.face(&mut rx, "v").await,
+            json!({"kind":"volume","muted":false,"percent":80})
+        );
+        press_volume(VolumeMode::Mute, sink.clone()).await.unwrap();
+        assert_eq!(
+            faces.face(&mut rx, "v").await,
+            json!({"kind":"volume","muted":true,"percent":80})
+        );
+        sampler.abort();
+    }
+
+    /// A display that takes its time: the first write waits until the test lets it go.
+    struct SlowDisplay {
+        written: Mutex<Vec<f64>>,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl BrightnessBackend for SlowDisplay {
+        fn brightness(&self) -> Result<Reading> {
+            Ok(Reading::none("–"))
+        }
+        fn step_brightness(&self, _: f64) -> Result<()> {
+            Ok(())
+        }
+        fn set_brightness(&self, level: f64) -> Result<()> {
+            let mut written = self.written.lock().unwrap();
+            written.push(level);
+            if written.len() == 1 {
+                drop(written);
+                let _ = self.gate.lock().unwrap().recv();
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fast_drag_never_queues_and_its_last_level_is_written() {
+        let (open, gate) = std::sync::mpsc::channel();
+        let display = Arc::new(SlowDisplay {
+            written: Mutex::default(),
+            gate: Mutex::new(gate),
+        });
+        let sink: Arc<FakeSink> = Arc::new(FakeSink::new(0.5, false));
+        let writes = Arc::new(LevelWrites::default());
+        let until = async |what: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !what() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("never happened");
+        };
+        writes.set(Kind::Brightness, 0.01, sink.clone(), display.clone());
+        until(&|| display.written.lock().unwrap().len() == 1).await;
+        for i in 2..=90 {
+            writes.set(
+                Kind::Brightness,
+                i as f64 / 100.0,
+                sink.clone(),
+                display.clone(),
+            );
+        }
+        open.send(()).unwrap();
+        until(&|| writes.lock().is_empty()).await;
+        assert_eq!(*display.written.lock().unwrap(), [0.01, 0.9]);
+        // With the writer gone, the next drag starts a new one.
+        writes.set(Kind::Brightness, 0.2, sink.clone(), display.clone());
+        until(&|| writes.lock().is_empty()).await;
+        assert_eq!(*display.written.lock().unwrap(), [0.01, 0.9, 0.2]);
     }
 }

@@ -171,14 +171,8 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
                 json!({"Settings":[{"key":"command","type":"enum","label":"Command","default":"playPause","options":[
                 {"value":"playPause","label":"Play/Pause"},{"value":"next","label":"Next"},{"value":"previous","label":"Previous"}]}],"Icon":"play-pause"}),
             ),
-            (
-                "volume",
-                json!({"Settings":[mode(&[("mute","Mute"),("up","Volume up"),("down","Volume down")],"mute")],"Icon":"speaker-high"}),
-            ),
-            (
-                "brightness",
-                json!({"Settings":[mode(&[("up","Brightness up"),("down","Brightness down")],"up")],"Icon":"sun"}),
-            ),
+            ("volume", json!({"Icon":"speaker-high"})),
+            ("brightness", json!({"Icon":"sun"})),
             ("scrub", json!({"Icon":"fast-forward"})),
             ("cpu", json!({"Icon":"cpu"})),
             ("memory", json!({"Icon":"chart-pie"})),
@@ -897,26 +891,10 @@ mod screen_tests {
                 .unwrap()
                 .clone()
         };
-        let volume = action("volume");
-        assert_eq!(volume["duodeck"]["settings"][0]["key"], "mode");
-        assert_eq!(volume["duodeck"]["settings"][0]["default"], "mute");
-        let modes: Vec<_> = volume["duodeck"]["settings"][0]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["value"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(modes, ["mute", "up", "down"]);
-        let brightness = action("brightness");
-        assert_eq!(brightness["duodeck"]["settings"][0]["key"], "mode");
-        assert_eq!(brightness["duodeck"]["settings"][0]["default"], "up");
-        let modes: Vec<_> = brightness["duodeck"]["settings"][0]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["value"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(modes, ["up", "down"]);
+        // Volume and brightness have nothing to set up: the key is the control (`slot.level`).
+        for id in ["volume", "brightness", "cpu"] {
+            assert_eq!(action(id)["duodeck"]["settings"], json!([]), "{id}");
+        }
         let hotkey = action("hotkey");
         assert_eq!(hotkey["duodeck"]["settings"][1]["multiple"], true);
         assert_eq!(
@@ -925,12 +903,6 @@ mod screen_tests {
                 .unwrap()
                 .len(),
             HOTKEY_KEYS.len()
-        );
-        assert!(
-            action("cpu")["duodeck"]["settings"]
-                .as_array()
-                .unwrap()
-                .is_empty()
         );
         assert!(action("cpu")["duodeck"].get("live").is_none());
     }
