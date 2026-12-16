@@ -116,6 +116,7 @@ impl Installer {
         matches!(
             msg_type,
             "plugin.catalogue"
+                | "catalogue.refresh"
                 | "plugin.list"
                 | "plugin.install"
                 | "plugin.remove"
@@ -147,6 +148,7 @@ impl Installer {
         }
         let res = match msg_type {
             "plugin.catalogue" => self.handle_catalogue(shared).await,
+            "catalogue.refresh" => self.handle_refresh().await,
             "plugin.list" => self.handle_list(shared).await,
             "plugin.install" => self.handle_install(shared, tx, &msg["params"]).await,
             "plugin.remove" => self.handle_remove(shared, tx, &msg["params"]).await,
@@ -177,6 +179,23 @@ impl Installer {
         self.fill_icons(&mut cat, shared).await;
         serde_json::to_value(cat)
             .map_err(|e| ApiError::new("internal_error", format!("serialize catalogue: {e}")))
+    }
+
+    /// `catalogue.refresh`: a paired phone knows a newer plugin than this engine, so look now.
+    async fn handle_refresh(&self) -> std::result::Result<Value, ApiError> {
+        let unavailable =
+            |e: anyhow::Error| ApiError::new("catalogue_unavailable", format!("{e:#}"));
+        let changed = match &self.catalogue_source {
+            CatalogueSource::Signed(signed) => signed
+                .refresh_on_request(&self.client)
+                .await
+                .map_err(unavailable)?,
+            _ => false, // the developer overrides are read afresh by every request
+        };
+        let current = Catalogue::load(&self.catalogue_source, &self.client)
+            .await
+            .map_err(unavailable)?;
+        Ok(json!({ "updatedAt": current.updated_at, "changed": changed }))
     }
 
     /// Gives every catalogue entry its `icon`: the installed bundle's own icon, else the on-disk cache,

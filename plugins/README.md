@@ -16,7 +16,7 @@ Start from [`template/`](template/): plain Node 24 with no dependencies.
 3. A reviewer works through the checklist below against the exact files in the PR.
 4. After merge, a maintainer uploads the archive to a release, adds the catalogue entry (`download.url`, `sha256`,
    `sizeBytes`), bumps `updatedAt` and signs the catalogue (docs/DESKTOP-DISTRIBUTION.md, "Plugin catalogue releases").
-   Engines pick it up within 6 hours.
+   Engines pick it up within 15 minutes.
 
 ## Review checklist
 
@@ -32,5 +32,5 @@ From docs/REQUEST-POLICY.md. Every box must hold for the pinned version; an upda
       and is never a one-tap toggle.
 - [ ] Nobody's data leaves the computer unless they asked for it.
 - [ ] The `DuoDeck` block matches what the code reads (setting keys and value types) and its `Live` kind matches what it
-      sends (`setFeedback` for `level`, `onoff`, `text`; `setImage` for `image`).
+      sends (`setFeedback` for `level`, `onoff`, `text`; `setImage` for `image`), and the plain reading is sent next to any richer face field.
 - [ ] Licence: Apache-2.0 like this repository; nothing copied from GPL projects.

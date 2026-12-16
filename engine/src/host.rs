@@ -481,7 +481,7 @@ impl Host {
 }
 
 impl Host {
-    /// `setFeedback` on a key: allowed for actions that declare a `level`, `onoff` or `text` live face
+    /// `setFeedback` on a key: allowed for actions that declare a live face
     /// (`declared.rs`); the reading becomes the slot's `slot.render` `value`.
     fn key_feedback(
         &mut self,
@@ -624,7 +624,7 @@ impl Host {
         })).collect();
         let builtin = crate::computer::info();
         plugins.push(builtin.clone());
-        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"pluginUpload":{"maxBytes":crate::install::sideload::MAX_UPLOAD_BYTES},"appIcon":cfg!(target_os="macos").then(|| json!({"maxSize":crate::apps::ICON_MAX_SIZE})),"slotLevel":{"actions":crate::knobs::LEVEL_ACTIONS},"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
+        json!({"os":std::env::consts::OS,"computerName":self.computer_name,"plugins":plugins,"builtins":builtin["actions"],"permissions":{"accessibility":crate::computer::accessibility()},"engineVersion":ENGINE_VERSION,"pluginUpload":{"maxBytes":crate::install::sideload::MAX_UPLOAD_BYTES},"appIcon":cfg!(target_os="macos").then(|| json!({"maxSize":crate::apps::ICON_MAX_SIZE})),"slotLevel":{"actions":crate::knobs::LEVEL_ACTIONS},"catalogueRefresh":true,"autoUpdate":self.desktop.auto_update,"update":self.update_info()})
     }
     /// The menu-bar app's status poll: remembers what it reports and hands it a pending update check.
     /// Returns true when the app should check for updates now.

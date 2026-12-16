@@ -35,6 +35,40 @@
         "minimumBuild": { "type": "integer", "minimum": 1 }
       }
     },
+    "buttons": {
+      "type": "object",
+      "description": "How phones show buttons, by action id (docs/PROTOCOL.md, Button looks). Looks and off switches only; engines pass it on unread.",
+      "maxProperties": 500,
+      "propertyNames": { "pattern": "^[A-Za-z0-9._-]{1,200}$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "symbol": {
+            "description": "A Phosphor name, or one per state with an optional default.",
+            "oneOf": [
+              { "$ref": "#/$defs/symbol" },
+              { "type": "object", "minProperties": 1, "additionalProperties": { "$ref": "#/$defs/symbol" } }
+            ]
+          },
+          "size": { "enum": ["small", "medium", "large"] },
+          "search": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "summary": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "new": {
+            "type": "object",
+            "required": ["text", "date"],
+            "additionalProperties": false,
+            "properties": {
+              "text": { "type": "string", "minLength": 1, "maxLength": 60 },
+              "date": { "type": "string", "format": "date" }
+            }
+          },
+          "off": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "supersedes": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,200}$" } }
+        }
+      }
+    },
     "plugins": {
       "type": "array",
       "items": {
@@ -167,5 +201,8 @@
         }
       }
     }
+  },
+  "$defs": {
+    "symbol": { "type": "string", "pattern": "^[a-z0-9-]{1,40}$" }
   }
 }

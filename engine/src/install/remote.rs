@@ -2,7 +2,8 @@
 //!
 //! The engine fetches `catalogue.json` and `catalogue.json.sig` (the base64 Ed25519 signature of the
 //! exact bytes of `catalogue.json`) from GitHub Pages, checks the signature against [`PUBLIC_KEY`], and
-//! keeps the last good pair on disk. It refreshes at start and every 6 hours. A catalogue that is
+//! keeps the last good pair on disk. It refreshes at start, every 15 minutes (a conditional request: the
+//! server answers "not modified" when nothing changed) and when a paired phone asks. A catalogue that is
 //! unsigned, badly signed, unparseable, or older than the one in use (lower `schemaVersion`, or the same
 //! `schemaVersion` with an earlier `updatedAt`) is ignored; the engine keeps what it had, and with
 //! nothing better it uses the copy built into the engine. Plugin downloads keep their own SHA-256 and
@@ -15,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The catalogue signing public key (base64, 32 bytes), pinned in the engine. Empty means remote
@@ -24,7 +25,9 @@ use std::{
 pub const PUBLIC_KEY: &str = "6Eztg8nrUqfZd3Q3PjXnsL0NLtQJZWZKtgSjTfft0rU=";
 pub const CATALOGUE_URL: &str =
     "https://orlando-umbrella.github.io/duodeck-desktop/catalogue/catalogue.json";
-pub const REFRESH_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+pub const REFRESH_EVERY: Duration = Duration::from_secs(15 * 60);
+/// `catalogue.refresh` looks at most this often, whoever asks.
+const REQUEST_EVERY: Duration = Duration::from_secs(30);
 const MAX_CATALOGUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -99,6 +102,9 @@ pub struct SignedCatalogue {
     url: String,
     cache_dir: PathBuf,
     current: RwLock<Catalogue>,
+    /// The `ETag` of the last file that verified. One at a time: the lock is held while fetching.
+    etag: tokio::sync::Mutex<Option<String>>,
+    requested: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl SignedCatalogue {
@@ -110,6 +116,8 @@ impl SignedCatalogue {
             url,
             cache_dir,
             current: RwLock::new(embedded),
+            etag: Default::default(),
+            requested: Default::default(),
         };
         match this.read_cache() {
             Ok(Some(cached)) => {
@@ -173,16 +181,42 @@ impl SignedCatalogue {
     }
 
     pub async fn refresh(&self, client: &reqwest::Client) -> Result<bool> {
+        let mut etag = self.etag.lock().await;
+        let known = etag.clone();
         let work = async {
-            let json = fetch_capped(client, &self.url, MAX_CATALOGUE_BYTES).await?;
-            let sig =
-                fetch_capped(client, &format!("{}.sig", self.url), MAX_SIGNATURE_BYTES).await?;
-            Ok::<_, anyhow::Error>((json, sig))
+            let Some((json, tag)) =
+                fetch_capped(client, &self.url, MAX_CATALOGUE_BYTES, known.as_deref()).await?
+            else {
+                return Ok(None);
+            };
+            let sig_url = format!("{}.sig", self.url);
+            let (sig, _) = fetch_capped(client, &sig_url, MAX_SIGNATURE_BYTES, None)
+                .await?
+                .context("no signature")?;
+            Ok::<_, anyhow::Error>(Some((json, sig, tag)))
         };
-        let (json, sig) = tokio::time::timeout(FETCH_TIMEOUT, work)
+        let Some((json, sig, tag)) = tokio::time::timeout(FETCH_TIMEOUT, work)
             .await
-            .context("catalogue fetch timed out")??;
-        self.accept(&json, &sig)
+            .context("catalogue fetch timed out")??
+        else {
+            return Ok(false);
+        };
+        // Remembered only for a pair that verified: right after a release the new file can arrive with
+        // the old signature, and the next look must fetch both again.
+        let changed = self.accept(&json, &sig)?;
+        *etag = tag;
+        Ok(changed)
+    }
+
+    /// [`Self::refresh`] for a phone, at most once every [`REQUEST_EVERY`]; sooner changes nothing and is
+    /// not an error. A second phone asking meanwhile waits for the first one's answer.
+    pub async fn refresh_on_request(&self, client: &reqwest::Client) -> Result<bool> {
+        let mut requested = self.requested.lock().await;
+        if requested.is_some_and(|at| at.elapsed() < REQUEST_EVERY) {
+            return Ok(false);
+        }
+        *requested = Some(Instant::now());
+        self.refresh(client).await
     }
 
     /// Refreshes now and every [`REFRESH_EVERY`] for the life of the engine. Failures are logged and
@@ -204,14 +238,32 @@ impl SignedCatalogue {
     }
 }
 
-async fn fetch_capped(client: &reqwest::Client, url: &str, cap: usize) -> Result<Vec<u8>> {
-    let mut response = client
-        .get(url)
+/// The body and its `ETag`, or `None` when the server says the file still is the one with `etag`.
+async fn fetch_capped(
+    client: &reqwest::Client,
+    url: &str,
+    cap: usize,
+    etag: Option<&str>,
+) -> Result<Option<(Vec<u8>, Option<String>)>> {
+    use reqwest::header::{ETAG, IF_NONE_MATCH};
+    let mut request = client.get(url);
+    if let Some(etag) = etag {
+        request = request.header(IF_NONE_MATCH, etag);
+    }
+    let mut response = request
         .send()
         .await
         .with_context(|| format!("fetch {url}"))?
         .error_for_status()
         .with_context(|| format!("HTTP error for {url}"))?;
+    if etag.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
+    let tag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.context("read body")? {
         bytes.extend_from_slice(&chunk);
@@ -219,7 +271,7 @@ async fn fetch_capped(client: &reqwest::Client, url: &str, cap: usize) -> Result
             bail!("{url} is larger than {cap} bytes");
         }
     }
-    Ok(bytes)
+    Ok(Some((bytes, tag)))
 }
 
 fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -408,6 +460,91 @@ mod tests {
             ("0.1.5", Some("0.1.4"), true)
         );
         assert_eq!(app.unwrap().minimum_build, 1010);
+    }
+
+    /// Nothing in `buttons` can make an engine refuse the catalogue: it is for phones, and is passed on as is.
+    #[test]
+    fn a_buttons_block_is_passed_on_unread() {
+        for buttons in [
+            json!({"com.example.lamp": {"name": "Lamp", "symbol": {"default": "lightbulb"}}}),
+            json!({"com.example.lamp": ["not", "an", "entry"], "": 7}),
+            json!("not even an object"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&catalogue_json("2100-01-01T00:00:00Z", 1)).unwrap();
+            value["buttons"] = buttons.clone();
+            let json = serde_json::to_vec(&value).unwrap();
+            let (_, sig) = test_sign(&SEED, &json);
+            let s = store(dir.path());
+            assert!(s.accept(&json, STANDARD.encode(sig).as_bytes()).unwrap());
+            assert_eq!(
+                serde_json::to_value(s.current()).unwrap()["buttons"],
+                buttons
+            );
+        }
+    }
+
+    /// A refresh asks with the ETag of the last verified file, a mismatched pair is fetched again, and a
+    /// phone's request looks at most once every 30 seconds.
+    #[tokio::test]
+    async fn refreshes_are_conditional_and_phone_requests_are_limited() {
+        use axum::{Router, http::HeaderMap, response::IntoResponse, routing::get};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let (json, sig, key) = signed("2100-01-01T00:00:00Z");
+        let (asked, sent, stale_sig) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (a, s, stale) = (asked.clone(), sent.clone(), stale_sig.clone());
+        let app = Router::new()
+            .route(
+                "/c.json",
+                get(move |headers: HeaderMap| {
+                    a.fetch_add(1, SeqCst);
+                    let same = headers.get("if-none-match").is_some_and(|v| v == "\"one\"");
+                    let (json, s) = (json.clone(), s.clone());
+                    async move {
+                        if same {
+                            return axum::http::StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        s.fetch_add(1, SeqCst);
+                        ([("etag", "\"one\"")], json).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/c.json.sig",
+                get(move || {
+                    let body = if stale.load(SeqCst) {
+                        Vec::new()
+                    } else {
+                        sig.clone()
+                    };
+                    async move { body }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/c.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let s = SignedCatalogue::new(key, url, dir.path().into());
+        let client = reqwest::Client::new();
+        // The new file came with a signature that is not its own: refused, and not remembered.
+        assert!(s.refresh(&client).await.is_err());
+        stale_sig.store(false, SeqCst);
+        assert!(s.refresh(&client).await.unwrap());
+        assert!(!s.refresh(&client).await.unwrap());
+        assert_eq!((asked.load(SeqCst), sent.load(SeqCst)), (3, 2));
+        assert_eq!(s.current().updated_at, "2100-01-01T00:00:00Z");
+
+        assert!(!s.refresh_on_request(&client).await.unwrap());
+        assert!(!s.refresh_on_request(&client).await.unwrap());
+        assert_eq!(asked.load(SeqCst), 4, "the second request did not look");
+        server.abort();
     }
 
     #[test]

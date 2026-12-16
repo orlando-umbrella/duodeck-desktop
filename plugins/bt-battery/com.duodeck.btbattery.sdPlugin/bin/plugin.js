@@ -8,9 +8,9 @@
 // Batteries are read with fixed argv and never a shell string:
 //   ioreg -r -k BatteryPercent -l               HID devices: keyboard, mouse, trackpad, controllers
 //   system_profiler SPBluetoothDataType -json    AirPods left/right/case over Bluetooth
-// The face's ring and level are the Live `level` value: setFeedback { value: 0-100 }. A `level`
-// face carries only the value, so the charging state rides the title: the device name plus a
-// charging mark. Polling runs every 60 s only while a key is visible (starts on willAppear, stops
+// The face is a ring with the percent in it, the AirPods parts on the second line and an accent cap
+// when the battery is low (setFeedback's optional face fields). `value` alone is what an older engine
+// or phone draws, and the charging mark rides the title, which every version shows. Polling runs every 60 s only while a key is visible (starts on willAppear, stops
 // on willDisappear and on plugin exit).
 'use strict';
 
@@ -146,6 +146,19 @@ function levelOf(device) {
   return parts.length ? Math.min(...parts) : null;
 }
 
+// What the key shows. `value` is the declared `level`; the rest are the optional face fields.
+function faceOf(device) {
+  const level = levelOf(device);
+  if (level === null) return null;
+  const face = { value: level, ring: level, number: String(level), unit: '%' };
+  const parts = [['L', device.left], ['R', device.right], ['Case', device.casePercent]]
+    .filter(([, percent]) => typeof percent === 'number')
+    .map(([part, percent]) => `${part} ${percent}`);
+  if (parts.length) face.detail = parts.join(' · ');
+  if (level <= LOW && !device.charging) face.cap = 'accent';
+  return face;
+}
+
 // The `device` text setting holds the device name; empty = the first device found. An exact match
 // first, then a case-insensitive one, so a saved name still matches after macOS renames a device.
 function pickDevice(devices, wanted) {
@@ -165,6 +178,7 @@ const IOREG_ARGS = ['/usr/sbin/ioreg', '-r', '-k', 'BatteryPercent', '-l'];
 const PROFILER_ARGS = ['/usr/sbin/system_profiler', 'SPBluetoothDataType', '-json'];
 const POLL_MS = 60000;
 const CHARGING_MARK = ' ⚡';
+const LOW = 20;
 
 // Runs one command with a fixed argv and no shell (execFile never spawns one). A failed or timed
 // out command reads as empty output, never a crash: the next poll simply tries again.
@@ -203,8 +217,8 @@ function makeCore({ runner = realRunner, timers = { setInterval, clearInterval }
       });
       return;
     }
-    const level = levelOf(device);
-    if (level !== null) send({ event: 'setFeedback', context, payload: { value: level } });
+    const face = faceOf(device);
+    if (face) send({ event: 'setFeedback', context, payload: face });
     send({
       event: 'setTitle',
       context,
@@ -300,6 +314,7 @@ module.exports = {
   parseSystemProfiler,
   mergeDevices,
   levelOf,
+  faceOf,
   pickDevice,
   makeCore,
 };

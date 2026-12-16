@@ -91,6 +91,17 @@ test('levelOf: a device percent, or the lowest reported AirPods part', () => {
   assert.equal(plugin.levelOf(null), null);
 });
 
+test('faceOf: a ring with the percent, the AirPods parts, and an accent cap only when low', () => {
+  assert.equal(plugin.faceOf(null), null);
+  const low = { name: 'Mouse', percent: 20, left: null, right: null, casePercent: null, charging: false };
+  assert.deepEqual(plugin.faceOf(low), { value: 20, ring: 20, number: '20', unit: '%', cap: 'accent' });
+  assert.equal(plugin.faceOf({ ...low, charging: true }).cap, undefined);
+  // The engine refuses a second line over 32 characters (docs/PROTOCOL.md, "Richer faces").
+  const full = plugin.faceOf({ ...low, percent: null, left: 100, right: 100, casePercent: 100 });
+  assert.equal(full.detail, 'L 100 · R 100 · Case 100');
+  assert.ok([...full.detail].length <= 32);
+});
+
 // --- The commands: fixed argv, no shell --------------------------------------------------------------------------------------------------------------
 
 test('reads batteries with the two fixed argv and never a shell', async () => {
@@ -119,7 +130,7 @@ test('the face sends the level with setFeedback and the charging state with setT
   core.handle({ event: 'willAppear', context: 'c1', payload: { settings: {} } });
   await flush();
   assert.deepEqual(sent, [
-    { event: 'setFeedback', context: 'c1', payload: { value: 62 } },
+    { event: 'setFeedback', context: 'c1', payload: { value: 62, ring: 62, number: '62', unit: '%' } },
     { event: 'setTitle', context: 'c1', payload: { title: 'Magic Keyboard ⚡' } }, // charging: Yes in the fixture
   ]);
   core.stop();
@@ -130,7 +141,7 @@ test('the device setting picks the device; empty = the first device found', asyn
   core.handle({ event: 'willAppear', context: 'c1', payload: { settings: { device: 'AirPods Pro' } } });
   await flush();
   assert.deepEqual(sent, [
-    { event: 'setFeedback', context: 'c1', payload: { value: 88 } },
+    { event: 'setFeedback', context: 'c1', payload: { value: 88, ring: 88, number: '88', unit: '%', detail: 'L 91 · R 89 · Case 88' } },
     { event: 'setTitle', context: 'c1', payload: { title: 'AirPods Pro' } },
   ]);
 
@@ -140,14 +151,14 @@ test('the device setting picks the device; empty = the first device found', asyn
   await flush();
   assert.equal(runner.calls.length, calls);
   assert.deepEqual(sent.slice(-2), [
-    { event: 'setFeedback', context: 'c1', payload: { value: 77 } },
+    { event: 'setFeedback', context: 'c1', payload: { value: 77, ring: 77, number: '77', unit: '%' } },
     { event: 'setTitle', context: 'c1', payload: { title: 'Magic Mouse' } },
   ]);
 
   core.handle({ event: 'didReceiveSettings', context: 'c1', payload: { settings: { device: 'magic trackpad' } } });
   await flush();
   assert.deepEqual(sent.slice(-2), [
-    { event: 'setFeedback', context: 'c1', payload: { value: 41 } },
+    { event: 'setFeedback', context: 'c1', payload: { value: 41, ring: 41, number: '41', unit: '%' } },
     { event: 'setTitle', context: 'c1', payload: { title: 'Magic Trackpad' } },
   ]);
   core.stop();
@@ -176,9 +187,9 @@ test('one shared read feeds every visible key', async () => {
   await flush();
   assert.equal(runner.calls.length, 2); // one ioreg and one system_profiler call, for both keys
   assert.deepEqual(sent, [
-    { event: 'setFeedback', context: 'c1', payload: { value: 77 } },
+    { event: 'setFeedback', context: 'c1', payload: { value: 77, ring: 77, number: '77', unit: '%' } },
     { event: 'setTitle', context: 'c1', payload: { title: 'Magic Mouse' } },
-    { event: 'setFeedback', context: 'c2', payload: { value: 41 } },
+    { event: 'setFeedback', context: 'c2', payload: { value: 41, ring: 41, number: '41', unit: '%' } },
     { event: 'setTitle', context: 'c2', payload: { title: 'Magic Trackpad' } },
   ]);
   core.stop();

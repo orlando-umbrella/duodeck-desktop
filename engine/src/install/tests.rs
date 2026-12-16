@@ -285,6 +285,57 @@ async fn catalogue_icons_are_fetched_once_cached_and_validated() {
     );
 }
 
+/// A phone skips a `buttons` entry that breaks a rule, so a slip would go unnoticed: catch it here
+/// (docs/PROTOCOL.md, "Button looks").
+#[test]
+fn embedded_button_looks_follow_the_rules() {
+    let cat = Catalogue::parse(catalogue::DEFAULT_CATALOGUE_JSON).unwrap();
+    let Some(buttons) = cat.buttons else { return };
+    let text = |v: &Value, max: usize| {
+        v.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= max)
+    };
+    let id = |s: &str| {
+        (1..=200).contains(&s.len())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let glyph = |v: &Value| {
+        text(v, 40)
+            && v.as_str()
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    for (action, entry) in buttons.as_object().expect("buttons is an object") {
+        assert!(id(action), "{action}");
+        for (field, value) in entry.as_object().expect("an entry is an object") {
+            let ok = match field.as_str() {
+                "name" => text(value, 40),
+                "search" => text(value, 200),
+                "summary" => text(value, 80),
+                "off" => text(value, 120),
+                "size" => ["small", "medium", "large"].iter().any(|s| value == s),
+                "symbol" => match value {
+                    Value::Object(states) => !states.is_empty() && states.values().all(glyph),
+                    one => glyph(one),
+                },
+                "new" => {
+                    text(&value["text"], 60)
+                        && value["date"].as_str().is_some_and(|d| {
+                            d.len() == 10 && d.chars().all(|c| c.is_ascii_digit() || c == '-')
+                        })
+                }
+                "supersedes" => value.as_array().is_some_and(|list| {
+                    list.len() <= 20 && list.iter().all(|v| v.as_str().is_some_and(id))
+                }),
+                _ => false,
+            };
+            assert!(ok, "{action}: {field}");
+        }
+    }
+}
+
 #[test]
 fn embedded_catalogue_is_valid() {
     let cat = Catalogue::parse(catalogue::DEFAULT_CATALOGUE_JSON).unwrap();
@@ -473,6 +524,13 @@ async fn install_update_remove_round_trip_from_local_fixture() {
     )
     .await;
     assert_eq!(res["ok"], true);
+
+    // A refresh on request: this fixture's file source has nothing newer, and says which list it uses.
+    let (res, _) = send_req(&mut ws, 30, "catalogue.refresh", json!({})).await;
+    assert_eq!(
+        res["result"],
+        json!({"updatedAt": "2026-12-13T00:00:00Z", "changed": false})
+    );
 
     // plugin.catalogue
     let (res, _) = send_req(&mut ws, 3, "plugin.catalogue", json!({})).await;
