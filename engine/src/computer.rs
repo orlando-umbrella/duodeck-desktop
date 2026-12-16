@@ -17,7 +17,7 @@ const ACTIONS: [(&str, &str); 17] = [
     ("cpu", "CPU"),
     ("memory", "Memory"),
     ("disk", "Disk"),
-    ("battery", "Battery"),
+    ("battery", "Mac battery"),
     ("network", "Network"),
     ("now-playing", "Now playing"),
     ("appearance", "Appearance"),
