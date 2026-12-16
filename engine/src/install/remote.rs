@@ -365,7 +365,9 @@ mod tests {
     fn update_push_blocks_ride_the_signed_catalogue_and_are_validated() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
-        assert_eq!(s.releases(), (None, None));
+        // The bundled catalogue may carry a push of its own (catalogue/catalogue.json).
+        let bundled = Catalogue::parse(DEFAULT_CATALOGUE_JSON).unwrap();
+        assert_eq!(s.releases(), (bundled.engine, bundled.app));
         let with = |engine: serde_json::Value, app: serde_json::Value| {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&catalogue_json("2100-01-01T00:00:00Z", 1)).unwrap();
