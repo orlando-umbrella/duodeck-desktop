@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-17T18:32:33Z",
+  "updatedAt": "2026-12-17T18:40:13Z",
   "engine": { "latest": "0.1.12" },
   "buttons": {
     "com.duodeck.phone.music": {
@@ -462,6 +462,7 @@
       "os": [
         "macos"
       ],
+      "iconUrl": "https://raw.githubusercontent.com/orlando-umbrella/duodeck-desktop/946544e19133cb0088b277fd2716089c39a061ad/catalogue/icons/com.duodeck.keepawake.png",
       "download": {
         "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.15/com.duodeck.keepawake.streamDeckPlugin",
         "sha256": "1f3c68a15b5233e6d8c6a5439f2e1c39ab5f01cb2fc80ae2369759aad319ee0c",
@@ -491,6 +492,7 @@
       "os": [
         "macos"
       ],
+      "iconUrl": "https://raw.githubusercontent.com/orlando-umbrella/duodeck-desktop/946544e19133cb0088b277fd2716089c39a061ad/catalogue/icons/com.duodeck.btbattery.png",
       "download": {
         "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.16/com.duodeck.btbattery.streamDeckPlugin",
         "sha256": "0a3498390f007f958cf24c961a80bdee07258c13dc8e237396285c43b5fe4a44",
@@ -520,6 +522,7 @@
       "os": [
         "macos"
       ],
+      "iconUrl": "https://raw.githubusercontent.com/orlando-umbrella/duodeck-desktop/946544e19133cb0088b277fd2716089c39a061ad/catalogue/icons/com.duodeck.websitecheck.png",
       "download": {
         "url": "https://github.com/orlando-umbrella/duodeck-desktop/releases/download/plugins-2026.12.16/com.duodeck.websitecheck.streamDeckPlugin",
         "sha256": "3815975579bb9b5816d6548a99c140f8e41c93613e0ea14101139af68eb44461",
