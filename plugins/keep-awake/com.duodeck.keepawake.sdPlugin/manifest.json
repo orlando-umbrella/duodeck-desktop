@@ -1,7 +1,7 @@
 {
   "UUID": "com.duodeck.keepawake",
   "Name": "Keep Mac awake",
-  "Version": "0.1.0.0",
+  "Version": "0.1.1.0",
   "Author": "DuoDeck",
   "Description": "A first-party DuoDeck plugin: one key that holds the Mac awake (caffeinate) while it is on.",
   "Category": "DuoDeck",
