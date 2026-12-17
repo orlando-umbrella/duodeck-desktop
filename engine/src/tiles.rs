@@ -157,7 +157,7 @@ pub fn parse_pmset(output: &str) -> Option<Battery> {
     Some((charge, on_mains))
 }
 
-/// Bytes in and out over the physical interfaces (`en*`) from `netstat -ib`. Only the `<Link#n>` row of an interface
+/// Bytes in and out over the physical interfaces (`en*`) from `netstat -ibn`. Only the `<Link#n>` row of an interface
 /// carries its totals (the address rows repeat the same interface); the columns are counted from the right because the
 /// address column can be empty.
 pub fn parse_netstat(output: &str) -> Option<NetBytes> {
@@ -657,7 +657,8 @@ impl Source for MacSource {
         Box::pin(async { parse_pmset(&capture("/usr/bin/pmset", &["-g", "batt"]).await?) })
     }
     fn net_bytes(&self) -> Fut<Option<NetBytes>> {
-        Box::pin(async { parse_netstat(&capture("/usr/sbin/netstat", &["-ib"]).await?) })
+        // `-n`: without it netstat looks every address up in DNS, which can take longer than `capture` waits.
+        Box::pin(async { parse_netstat(&capture("/usr/sbin/netstat", &["-ibn"]).await?) })
     }
     fn now_playing(&self) -> Fut<Option<Track>> {
         Box::pin(async {
