@@ -1,7 +1,7 @@
 {
   "UUID": "com.duodeck.btbattery",
   "Name": "Bluetooth battery",
-  "Version": "0.1.0.0",
+  "Version": "0.2.0.0",
   "Author": "DuoDeck",
   "Description": "Shows the battery % of a Bluetooth device connected to the Mac: AirPods (including left/right/case where reported), Magic Keyboard/Mouse/Trackpad and controllers.",
   "Category": "DuoDeck",
