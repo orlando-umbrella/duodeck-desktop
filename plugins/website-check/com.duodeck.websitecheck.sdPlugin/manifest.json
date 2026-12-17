@@ -1,0 +1,53 @@
+{
+  "UUID": "com.duodeck.websitecheck",
+  "Name": "Website check",
+  "Version": "0.1.0.0",
+  "Author": "DuoDeck",
+  "Description": "A first-party DuoDeck plugin: one key that shows whether a website answers and how fast; a press checks again now.",
+  "Category": "DuoDeck",
+  "Icon": "imgs/plugin",
+  "CodePath": "bin/plugin.js",
+  "Nodejs": { "Version": "24" },
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.4" },
+  "OS": [{ "Platform": "mac", "MinimumVersion": "14" }],
+  "Actions": [
+    {
+      "UUID": "com.duodeck.websitecheck.check",
+      "Name": "Check",
+      "Tooltip": "Shows whether the address answers and how fast; press to check now.",
+      "Icon": "imgs/action",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/action" }],
+      "DuoDeck": {
+        "Settings": [
+          {
+            "key": "url",
+            "type": "text",
+            "label": "Address",
+            "required": true
+          },
+          {
+            "key": "name",
+            "type": "text",
+            "label": "Name",
+            "default": ""
+          },
+          {
+            "key": "minutes",
+            "type": "enum",
+            "label": "Check every",
+            "default": "5",
+            "options": [
+              { "value": "1", "label": "1 min" },
+              { "value": "5", "label": "5 min" },
+              { "value": "15", "label": "15 min" }
+            ]
+          }
+        ],
+        "Icon": "globe",
+        "Live": "onoff"
+      }
+    }
+  ]
+}
