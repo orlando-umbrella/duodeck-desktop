@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-17T02:22:48Z",
+  "updatedAt": "2026-12-17T18:32:33Z",
   "engine": { "latest": "0.1.12" },
   "buttons": {
     "com.duodeck.phone.music": {
@@ -78,64 +78,6 @@
       }
     },
     {
-      "id": "de.perdoctus.streamdeck.homeassistant",
-      "name": "Home Assistant",
-      "author": "Christoph Giesche",
-      "description": "Control Home Assistant entities, call services and display live entity states.",
-      "category": "smart-home",
-      "license": "MIT",
-      "repository": "https://github.com/cgiesche/streamdeck-homeassistant",
-      "version": "3.9.0.67",
-      "runtime": "html",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/cgiesche/streamdeck-homeassistant/bbe48c3a54034006f28c45863b38a10d435c1396/public/images/plugin/plugin%402x.png",
-      "download": {
-        "url": "https://github.com/cgiesche/streamdeck-homeassistant/releases/download/3.9.0/de.perdoctus.streamdeck.homeassistant.streamDeckPlugin",
-        "sha256": "49cf0c55dfa38d985b632edd05eef63973a5204d31c09bb9089ab6d66be9b621",
-        "sizeBytes": 1502885
-      },
-      "actionsCount": 2,
-      "tested": {
-        "status": "unsupported_runtime",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": "Legacy HTML plugin (requires browser/CEF runtime; not yet supported by DuoDeck engine)."
-      }
-    },
-    {
-      "id": "com.elgato.philips-hue",
-      "name": "Philips Hue",
-      "author": "Elgato",
-      "description": "Toggle Philips Hue lights, set scenes, brightness and colour temperature.",
-      "category": "smart-home",
-      "license": "MIT",
-      "repository": "https://github.com/elgatosf/streamdeck-philipshue",
-      "version": "1.6.5",
-      "runtime": "html",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/elgatosf/streamdeck-philipshue-legacy/0dded9d3a5b674c3530dfab476dac5c1a29cb516/Sources/com.elgato.philips-hue.sdPlugin/plugin/images/icons/plugin%402x.png",
-      "download": {
-        "url": "https://github.com/elgatosf/streamdeck-philipshue-legacy/releases/download/1.6.5/com.elgato.philips-hue.streamDeckPlugin",
-        "sha256": "8dc95829bea1ca94eadfa80e211a6a003315bb5a60cd4d30b8965ad66dcd409d",
-        "sizeBytes": 241789
-      },
-      "actionsCount": 7,
-      "tested": {
-        "status": "unsupported_runtime",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": "Legacy HTML plugin (requires browser/CEF runtime; not yet supported by DuoDeck engine)."
-      }
-    },
-    {
       "id": "me.dwot.keylight",
       "name": "Key Light Direct",
       "author": "dwot",
@@ -198,35 +140,6 @@
       }
     },
     {
-      "id": "com.kobaltz.wled",
-      "name": "WLED",
-      "author": "Dave Kimura",
-      "description": "Control WLED LED strips, presets, brightness and effects over LAN.",
-      "category": "smart-home",
-      "license": "MIT",
-      "repository": "https://github.com/kobaltz/streamdeck-wled",
-      "version": "1.0.5",
-      "runtime": "html",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/kobaltz/streamdeck-wled/acd8da5b055de5f978b59ec364ecfff17785d71e/src/com.kobaltz.wled.sdPlugin/images/power-on%402x.png",
-      "download": {
-        "url": "https://github.com/kobaltz/streamdeck-wled/releases/download/v1.0.5/com.kobaltz.wled.streamDeckPlugin",
-        "sha256": "3af8df444a688586e6446481b19ec8d8870cf8ff9d164f60d9e5f0870ffe8585",
-        "sizeBytes": 963000
-      },
-      "actionsCount": 3,
-      "tested": {
-        "status": "unsupported_runtime",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": "Legacy HTML plugin (requires browser/CEF runtime; not yet supported by DuoDeck engine)."
-      }
-    },
-    {
       "id": "me.amankhanna.oadiscord",
       "name": "Discord",
       "author": "nekename",
@@ -258,34 +171,6 @@
       }
     },
     {
-      "id": "cz.danol.discordmixer",
-      "name": "Discord Volume Mixer",
-      "author": "Danol",
-      "description": "Per-user volume and mute controls for Discord voice channels on Windows.",
-      "category": "streaming",
-      "license": "GPL-3.0",
-      "repository": "https://github.com/CZDanol/StreamDeck-DiscordVolumeMixer2",
-      "version": "2.0.1.9",
-      "runtime": "native",
-      "os": [
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/CZDanol/StreamDeck-DiscordVolumeMixer2/8185e961f90a1dbd0f223bcac53ac86e56bf7ff0/dist/icons/icons8_discord_new_72px%402x.png",
-      "download": {
-        "url": "https://github.com/CZDanol/StreamDeck-DiscordVolumeMixer2/releases/download/v2.0.1.9/cz.danol.discordmixer.streamDeckPlugin",
-        "sha256": "bc629c5549ea83b74da2b647fd2fa7c5208ea613f4a8b988e7de7c2f2a118d11",
-        "sizeBytes": 28538806
-      },
-      "actionsCount": 9,
-      "tested": {
-        "status": "untested",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": ""
-      }
-    },
-    {
       "id": "me.amankhanna.oasystem",
       "name": "System Information",
       "author": "nekename",
@@ -314,35 +199,6 @@
         "testedAt": "2026-12-13",
         "engineVersion": "0.1.0",
         "notes": "Verified on macOS arm64: plugin.install (SHA-256 + unpack), SDK registerPlugin, slots.show (willAppear), slot.down/up, slot.render, and plugin.remove all passed."
-      }
-    },
-    {
-      "id": "com.elgato.cpu",
-      "name": "CPU",
-      "author": "Elgato",
-      "description": "Display real-time CPU usage as a live graph on a key.",
-      "category": "productivity",
-      "license": "MIT",
-      "repository": "https://github.com/elgatosf/streamdeck-cpu",
-      "version": "1.2",
-      "runtime": "native",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/elgatosf/streamdeck-cpu/6d543a355d420aeab6f9fd6dcf7ea6c923f25c34/Sources/com.elgato.cpu.sdPlugin/pluginIcon%402x.png",
-      "download": {
-        "url": "https://github.com/elgatosf/streamdeck-cpu/releases/download/1.2/com.elgato.cpu.streamDeckPlugin",
-        "sha256": "582c03fa2c5118e4a083c5b32d411cede07383668d8f4be4c9f131a13a417276",
-        "sizeBytes": 467547
-      },
-      "actionsCount": 1,
-      "tested": {
-        "status": "failed",
-        "os": [],
-        "testedAt": "2026-12-13",
-        "engineVersion": "0.1.0",
-        "notes": "Failed on macOS arm64: install_failed: launch installed plugin: Launch com.elgato.cpu: Bad CPU type in executable (os error 86)"
       }
     },
     {
@@ -405,33 +261,6 @@
         "testedAt": "2026-12-13",
         "engineVersion": "0.1.0",
         "notes": "Verified on macOS arm64: plugin.install (SHA-256 + unpack), SDK registerPlugin, slots.show (willAppear), slot.down/up, slot.render, and plugin.remove all passed."
-      }
-    },
-    {
-      "id": "net.parrec.deck.windows-essentials",
-      "name": "Windows Essentials",
-      "author": "Xavi Parrec",
-      "description": "Windows volume, media, application and power controls.",
-      "category": "productivity",
-      "license": "MIT",
-      "repository": "https://github.com/xaviparrec/windows-essentials-opendeck",
-      "version": "0.16.3",
-      "runtime": "nodejs",
-      "os": [
-        "windows"
-      ],
-      "download": {
-        "url": "https://github.com/xaviparrec/windows-essentials-opendeck/releases/download/v0.16.3/Windows-Essentials-0.16.3.streamDeckPlugin",
-        "sha256": "f715745163bde78cfbd737bf93d6ffda5047c6d06ead4d97f7c775e2c88002ea",
-        "sizeBytes": 38480264
-      },
-      "actionsCount": 9,
-      "tested": {
-        "status": "untested",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": ""
       }
     },
     {
@@ -528,64 +357,6 @@
       }
     },
     {
-      "id": "com.rgpaul.vlc",
-      "name": "VLC Remote",
-      "author": "Ralph-Gordon Paul",
-      "description": "Control VLC media player playback, volume and fullscreen.",
-      "category": "music",
-      "license": "MIT",
-      "repository": "https://github.com/RGPaul/streamdeck-vlc",
-      "version": "1.1.0",
-      "runtime": "native",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/RGPaul/streamdeck-vlc/f796b5e6bfa6c8e0ac7b49c31a02567f24d1c93c/com.rgpaul.vlc.sdPlugin/images/plugin%402x.png",
-      "download": {
-        "url": "https://github.com/RGPaul/streamdeck-vlc/releases/download/v1.1.0/com.rgpaul.vlc.streamDeckPlugin",
-        "sha256": "b26cdc505b10f41aae6db10b36a520e29e1fce4b35b8ada07daf80703b5337bc",
-        "sizeBytes": 1763382
-      },
-      "actionsCount": 8,
-      "tested": {
-        "status": "failed",
-        "os": [],
-        "testedAt": "2026-12-13",
-        "engineVersion": "0.1.0",
-        "notes": "Failed on macOS arm64: install_failed: expected exactly one plugin bundle in archive, found 0"
-      }
-    },
-    {
-      "id": "fun.shiro.ytmd",
-      "name": "YouTube Music Desktop",
-      "author": "XeroxDev",
-      "description": "Control YouTube Music Desktop App playback, likes and live track display.",
-      "category": "music",
-      "license": "MIT",
-      "repository": "https://github.com/XeroxDev/YTMD-StreamDeck",
-      "version": "2.3.0.0",
-      "runtime": "html",
-      "os": [
-        "macos",
-        "windows"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/XeroxDev/YTMD-StreamDeck/e357d9c3bde9f9efdb3df15501f0d687bf056189/icons/action-image%402x.png",
-      "download": {
-        "url": "https://github.com/XeroxDev/YTMD-StreamDeck/releases/download/v2.3.0/fun.shiro.ytmd.streamDeckPlugin",
-        "sha256": "84f6095a2919fd28b2b2add994dd0d51e5ed68a6493fb3fa62253aafdbc26e24",
-        "sizeBytes": 187371
-      },
-      "actionsCount": 12,
-      "tested": {
-        "status": "unsupported_runtime",
-        "os": [],
-        "testedAt": null,
-        "engineVersion": null,
-        "notes": "Legacy HTML plugin (requires browser/CEF runtime; not yet supported by DuoDeck engine)."
-      }
-    },
-    {
       "id": "xyz.enfalion.twitchviewer",
       "name": "Twitch Viewer Deck",
       "author": "Enfalion",
@@ -676,63 +447,6 @@
         "testedAt": "2026-12-13",
         "engineVersion": "0.1.0",
         "notes": "Verified on macOS arm64: plugin.install (SHA-256 + unpack), SDK registerPlugin, slots.show (willAppear), slot.down/up, slot.render, and plugin.remove all passed."
-      }
-    },
-    {
-      "id": "com.exension.stocks",
-      "name": "Stocks",
-      "author": "shayne",
-      "description": "Display live stock prices and daily change on a key.",
-      "category": "productivity",
-      "license": "MIT",
-      "repository": "https://github.com/shayne/stock-ticker-stream-deck-plugin",
-      "version": "1.2.1",
-      "runtime": "native",
-      "os": [
-        "windows",
-        "macos"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/shayne/stock-ticker-stream-deck-plugin/32676b7b2e18c34f74acdf1999faa58d73776b8d/com.exension.stocks.sdPlugin/pluginIcon%402x.png",
-      "download": {
-        "url": "https://github.com/shayne/stock-ticker-stream-deck-plugin/releases/download/v1.2.1/com.exension.stocks.streamDeckPlugin",
-        "sha256": "ed2cfa4fac3ccf721573a6fd053d8fef9858d83baf355dee0d993b42ee53673b",
-        "sizeBytes": 14762422
-      },
-      "actionsCount": 1,
-      "tested": {
-        "status": "failed",
-        "os": [],
-        "testedAt": "2026-12-13",
-        "engineVersion": "0.1.0",
-        "notes": "Failed on macOS arm64: launched but did not connect over SDK WebSocket within 8s"
-      }
-    },
-    {
-      "id": "com.sobolevn.bluetooth",
-      "name": "Bluetooth Switcher",
-      "author": "sobolevn",
-      "description": "Connect and disconnect Bluetooth devices on macOS.",
-      "category": "productivity",
-      "license": "MIT",
-      "repository": "https://github.com/sobolevn/bluetooth-streamdeck-plugin",
-      "version": "1.1.2",
-      "runtime": "native",
-      "os": [
-        "macos"
-      ],
-      "iconUrl": "https://raw.githubusercontent.com/sobolevn/bluetooth-streamdeck-plugin/69d914dafeb33522228a9c2860babace79a19d7d/com.sobolevn.bluetooth.sdPlugin/action/images/icon%402x.png",
-      "download": {
-        "url": "https://github.com/sobolevn/bluetooth-streamdeck-plugin/releases/download/1.1.2/com.sobolevn.bluetooth.streamDeckPlugin",
-        "sha256": "8bd8dc78bc88029a154b6fe902299b18a40146e2a368903623f23706178ecef3",
-        "sizeBytes": 7376788
-      },
-      "actionsCount": 1,
-      "tested": {
-        "status": "failed",
-        "os": [],
-        "testedAt": "2026-12-13",
-        "engineVersion": "0.1.0",
-        "notes": "Failed on macOS arm64: launched but did not connect over SDK WebSocket within 8s"
       }
     },
     {
