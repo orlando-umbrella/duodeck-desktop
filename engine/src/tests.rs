@@ -2004,3 +2004,93 @@ async fn screen_stream_protocol_advertises_capability_and_handles_lifecycle() {
     server.abort();
 }
 
+#[tokio::test]
+async fn revoking_a_phone_closes_its_socket_and_drops_its_screen_stream() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    let (_dir, mut host) = fixture();
+    host.security.insecure_fixture = false;
+    let code = host.security.pair();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn send_recv(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: Value,
+    ) -> Value {
+        ws.send(ClientMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let want_id = msg.get("id").cloned();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+            if want_id.is_none() || v.get("id") == want_id.as_ref() {
+                return v;
+            }
+        }
+    }
+
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    let claimed = send_recv(
+        &mut ws,
+        json!({"id": 1, "type": "pair.claim", "params": {"code": code, "deviceId": "dev-revoke", "deviceName": "Test Duo"}}),
+    )
+    .await;
+    assert_eq!(claimed["ok"], true);
+    let token = claimed["result"]["token"].as_str().unwrap().to_owned();
+
+    let hello = send_recv(
+        &mut ws,
+        json!({"id": 2, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-revoke", "deviceName": "Test Duo", "token": token}}),
+    )
+    .await;
+    assert_eq!(hello["ok"], true);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(dropped.clone()));
+    let started = send_recv(
+        &mut ws,
+        json!({"id": 3, "type": "screen.start", "params": {"version": 1}}),
+    )
+    .await;
+    screen::set_mock_start_hook(None);
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["result"]["streamGen"], 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    // Revoking the device closes the phone socket and drops the active ScreenSession.
+    desktop::revoke(&mut *shared.lock().await, "dev-revoke").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "ScreenSession was not dropped after device revocation"
+    );
+    // Socket should now report Close / EOF.
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(next, None | Some(Ok(ClientMessage::Close(_))) | Some(Err(_))),
+        "expected closed socket after revoke, got {next:?}"
+    );
+    server.abort();
+}
+

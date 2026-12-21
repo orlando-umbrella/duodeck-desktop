@@ -879,20 +879,20 @@ phones check `engine.info.screen.version` before sending `screen.start`.
 
 | Type | Direction | Payload |
 |---|---|---|
-| `screen.start` | phone → engine (request) | `{ "version": 1, "width": 1280, "height": 800, "fps": 30, "bitrateKbps": 4000, "codec": "h264" }` → `{ "streamId": "…", "codec": "h264", "width": 1280, "height": 800, "fps": 30 }`. Width and height are clamped to even integers within `320..1920` × `200..1200`, `fps` within `5..30`, `bitrateKbps` within `500..12000`. Starting a new stream on a session replaces any previous stream for that session. Cursor is included in the capture. |
+| `screen.start` | phone → engine (request) | `{ "version": 1, "width": 1280, "height": 800, "fps": 30, "bitrateKbps": 4000, "codec": "h264" }` → `{ "streamId": "…", "streamGen": 1, "codec": "h264", "width": 1280, "height": 800, "fps": 30 }`. Width and height are clamped to even integers within `320..1920` × `200..1200`, `fps` within `5..30`, `bitrateKbps` within `500..12000`. Starting a new stream on a session replaces any previous stream for that session. Cursor is included in the capture. Capped at 1 active stream per device and 2 globally (`busy`). |
 | `screen.stop` | phone → engine (request) | `{}` → `{ "stopped": true }`. Idempotent. Disconnecting or revoking the phone also stops the stream immediately. |
-| `screen.keyframe` | phone → engine (request) | `{}` → `{ "requested": true }`. Asks the encoder to emit an H.264 IDR keyframe on the next captured frame. |
+| `screen.keyframe` | phone → engine (request) | `{}` → `{ "requested": true }`. Asks the encoder to emit an H.264 IDR keyframe immediately (re-encoding the last captured frame if the display is static). |
 | `screen.state` | engine → phone (event) | `{ "state": "streaming" \| "locked" \| "permission_required" \| "stopped" \| "error", "message": "optional" }`. Sent when stream state changes asynchronously (for example when the Mac locks or Screen Recording permission is revoked). |
 
 Error codes for `screen.start`: `unsupported_os`, `unsupported_version`, `unsupported_codec`,
-`screen_recording_required`, `screen_locked`, `stream_failed`. The macOS lock and login screens cannot
+`screen_recording_required`, `screen_locked`, `busy`, `stream_failed`. The macOS lock and login screens cannot
 be captured by ScreenCaptureKit; when locked at start time the engine returns `screen_locked`, and if
 locked mid-stream it stops capture and emits `screen.state` with `"state": "locked"`.
 
 ### Binary video frames
 
 Video frames are sent as **WebSocket Binary messages** on the same TLS socket so frames avoid base64
-and JSON overhead. Each binary message has a fixed 16-byte big-endian header followed by the encoded
+and JSON overhead. Each binary message has a fixed 20-byte big-endian header followed by the encoded
 H.264 Annex-B access unit:
 
 | Offset | Size | Field | Meaning |
@@ -901,10 +901,12 @@ H.264 Annex-B access unit:
 | `1` | 1 | `kind` | `0x01` (video frame, protocol v1) |
 | `2` | 1 | `flags` | Bit `0` (`0x01`): keyframe (IDR); SPS and PPS NALUs are prepended in the payload |
 | `3` | 1 | `codec` | `0x01` (H.264 Annex-B with `00 00 00 01` start codes) |
-| `4` | 2 | `width` | Encoded frame width in pixels (`u16` big-endian) |
-| `6` | 2 | `height` | Encoded frame height in pixels (`u16` big-endian) |
-| `8` | 8 | `ptsUs` | Presentation timestamp in microseconds (`u64` big-endian) |
-| `16` | N | `payload` | H.264 Annex-B NAL units (`00 00 00 01` prefixed). Keyframes carry SPS, PPS, and IDR slices. |
+| `4` | 2 | `streamGen` | Stream generation (`u16` big-endian) matching `screen.start`'s `streamGen`; clients drop frames from older streams |
+| `6` | 2 | `seq` | Wrapping per-stream frame sequence number (`u16` big-endian); a gap signals a dropped frame so the client waits for and requests a keyframe |
+| `8` | 2 | `width` | Encoded frame width in pixels (`u16` big-endian) |
+| `10` | 2 | `height` | Encoded frame height in pixels (`u16` big-endian) |
+| `12` | 8 | `ptsUs` | Presentation timestamp in microseconds (`u64` big-endian) |
+| `20` | N | `payload` | H.264 Annex-B NAL units (`00 00 00 01` prefixed). Keyframes carry SPS, PPS, and IDR slices. |
 
 To keep latency low and never starve deck key or pointer events, video frames travel on a small
 bounded queue per phone session. If the network backs up, non-keyframes are dropped and the engine

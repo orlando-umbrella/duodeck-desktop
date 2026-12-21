@@ -2,6 +2,9 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/screen_macos.m");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=CC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -15,25 +18,36 @@ fn main() {
         Ok("x86_64") => "x86_64",
         other => panic!("unsupported macOS arch: {other:?}"),
     };
+    // The packaged desktop app targets macOS 14.0 (Info.plist LSMinimumSystemVersion = 14.0),
+    // but respect MACOSX_DEPLOYMENT_TARGET when set and weak-link ScreenCaptureKit.
+    let deployment_target =
+        env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "14.0".to_owned());
+    let cc = env::var("CC").unwrap_or_else(|_| "clang".to_owned());
 
-    let status = Command::new("clang")
-        .args([
-            "-c",
-            "-fobjc-arc",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Wno-unused-parameter",
-            "-mmacosx-version-min=14.0",
-            "-arch",
-            arch,
-            "src/screen_macos.m",
-            "-o",
-        ])
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-c",
+        "-fobjc-arc",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        &format!("-mmacosx-version-min={deployment_target}"),
+        "-arch",
+        arch,
+    ]);
+    if let Ok(sdk) = env::var("SDKROOT")
+        && !sdk.is_empty()
+    {
+        cmd.args(["-isysroot", &sdk]);
+    }
+    let status = cmd
+        .arg("src/screen_macos.m")
+        .arg("-o")
         .arg(&obj)
         .status()
-        .expect("failed to invoke clang");
-    assert!(status.success(), "clang failed to compile src/screen_macos.m");
+        .expect("failed to invoke C/ObjC compiler");
+    assert!(status.success(), "{cc} failed to compile src/screen_macos.m");
 
     let status = Command::new("ar")
         .args(["rcs"])
@@ -45,8 +59,9 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=duodeck_screen");
+    // Weak-link ScreenCaptureKit so loading on older macOS versions degrades cleanly.
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     for framework in [
-        "ScreenCaptureKit",
         "VideoToolbox",
         "CoreMedia",
         "CoreVideo",

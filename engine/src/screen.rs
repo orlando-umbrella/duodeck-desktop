@@ -1,11 +1,17 @@
 //! Live Mac screen capture (ScreenCaptureKit) and hardware H.264 encoding (VideoToolbox).
 //!
-//! Video frames are encoded as Annex-B H.264 access units and framed in a 16-byte big-endian
+//! Video frames are encoded as Annex-B H.264 access units and framed in a 20-byte big-endian
 //! binary WebSocket header (see `docs/PROTOCOL.md`, "Screen streaming (v1)").
 use crate::{host::Sender, security::CodedError};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::HashSet,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+    },
+};
 use tokio::sync::mpsc;
 
 fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -21,7 +27,7 @@ pub const VIDEO_MAGIC: u8 = 0x44; // 'D'
 pub const VIDEO_KIND_V1: u8 = 0x01;
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const CODEC_H264: u8 = 0x01;
-pub const HEADER_LEN: usize = 16;
+pub const HEADER_LEN: usize = 20;
 
 pub const MIN_WIDTH: u32 = 320;
 pub const MAX_WIDTH: u32 = 1920;
@@ -31,10 +37,42 @@ pub const MIN_FPS: u32 = 5;
 pub const MAX_FPS: u32 = 30;
 pub const MIN_BITRATE_KBPS: u32 = 500;
 pub const MAX_BITRATE_KBPS: u32 = 12_000;
+/// Cap concurrent screen streams (1 per device, at most 2 globally).
+pub const MAX_CONCURRENT_STREAMS: usize = 2;
 
-/// Capability object advertised in `engine.info` (`null` on non-macOS targets).
+static ACTIVE_STREAMS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct StreamGuard {
+    device_id: String,
+}
+
+impl StreamGuard {
+    fn acquire(device_id: &str) -> Result<Self> {
+        let mut active = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(device_id) {
+            return Err(coded("busy", "a screen stream is already active for this device"));
+        }
+        if active.len() >= MAX_CONCURRENT_STREAMS {
+            return Err(coded("busy", "too many screen streams active"));
+        }
+        active.insert(device_id.to_owned());
+        Ok(Self {
+            device_id: device_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.device_id);
+    }
+}
+
+/// Capability object advertised in `engine.info` (`null` where unsupported).
 pub fn capability() -> Value {
-    if cfg!(target_os = "macos") {
+    if is_supported() {
         json!({
             "version": PROTOCOL_VERSION,
             "codecs": ["h264"],
@@ -45,6 +83,16 @@ pub fn capability() -> Value {
     } else {
         Value::Null
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_supported() -> bool {
+    macos::is_supported()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_supported() -> bool {
+    false
 }
 
 /// Validated and clamped parameters for `screen.start`.
@@ -94,11 +142,13 @@ impl StreamConfig {
     }
 }
 
-/// One binary video frame sent over the phone WebSocket.
+/// One binary video frame sent over the phone WebSocket (20-byte BE header + Annex-B payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
     pub flags: u8,
     pub codec: u8,
+    pub stream_gen: u16,
+    pub seq: u16,
     pub width: u16,
     pub height: u16,
     pub pts_us: u64,
@@ -112,6 +162,8 @@ impl VideoFrame {
         out.push(VIDEO_KIND_V1);
         out.push(self.flags);
         out.push(self.codec);
+        out.extend_from_slice(&self.stream_gen.to_be_bytes());
+        out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.width.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
         out.extend_from_slice(&self.pts_us.to_be_bytes());
@@ -132,11 +184,13 @@ impl VideoFrame {
         Ok(Self {
             flags: bytes[2],
             codec: bytes[3],
-            width: u16::from_be_bytes([bytes[4], bytes[5]]),
-            height: u16::from_be_bytes([bytes[6], bytes[7]]),
+            stream_gen: u16::from_be_bytes([bytes[4], bytes[5]]),
+            seq: u16::from_be_bytes([bytes[6], bytes[7]]),
+            width: u16::from_be_bytes([bytes[8], bytes[9]]),
+            height: u16::from_be_bytes([bytes[10], bytes[11]]),
             pts_us: u64::from_be_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
+                bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
+                bytes[19],
             ]),
             payload: bytes[HEADER_LEN..].to_vec(),
         })
@@ -148,10 +202,11 @@ mod macos {
     use super::*;
     use std::{
         ffi::{CStr, c_char, c_void},
-        sync::{Once, atomic::AtomicBool},
+        sync::Once,
     };
 
     unsafe extern "C" {
+        fn duodeck_screen_is_supported() -> bool;
         fn duodeck_screen_permission_check() -> bool;
         fn duodeck_screen_permission_request() -> bool;
         fn duodeck_screen_is_locked() -> bool;
@@ -177,6 +232,10 @@ mod macos {
             fps: u32,
             bitrate_kbps: u32,
         ) -> i32;
+    }
+
+    pub fn is_supported() -> bool {
+        unsafe { duodeck_screen_is_supported() }
     }
 
     static SCREEN_RECORDING: AtomicBool = AtomicBool::new(false);
@@ -215,7 +274,11 @@ mod macos {
     struct CallbackCtx {
         video_tx: mpsc::Sender<Vec<u8>>,
         json_tx: Sender,
-        need_keyframe: Arc<AtomicBool>,
+        dead_tx: mpsc::UnboundedSender<u16>,
+        stream_gen: u16,
+        seq: AtomicU16,
+        need_keyframe: AtomicBool,
+        keyframe_requested: AtomicBool,
         handle_ref: std::sync::atomic::AtomicPtr<c_void>,
     }
 
@@ -232,14 +295,25 @@ mod macos {
             return;
         }
         let ctx = unsafe { &*(ctx as *const CallbackCtx) };
-        // If we dropped a previous frame due to backpressure, skip delta frames until an IDR arrives.
+        // After a backpressure drop, skip delta frames and request ONE IDR only once queue has room.
         if !is_keyframe && ctx.need_keyframe.load(Ordering::Acquire) {
+            if ctx.video_tx.capacity() >= 2
+                && !ctx.keyframe_requested.swap(true, Ordering::AcqRel)
+            {
+                let handle = ctx.handle_ref.load(Ordering::Acquire);
+                if !handle.is_null() {
+                    unsafe { duodeck_screen_request_keyframe(handle) };
+                }
+            }
             return;
         }
         let payload = unsafe { std::slice::from_raw_parts(data, len) };
+        let seq = ctx.seq.fetch_add(1, Ordering::Relaxed);
         let frame = VideoFrame {
             flags: if is_keyframe { FLAG_KEYFRAME } else { 0 },
             codec: CODEC_H264,
+            stream_gen: ctx.stream_gen,
+            seq,
             width,
             height,
             pts_us,
@@ -249,15 +323,13 @@ mod macos {
             Ok(()) => {
                 if is_keyframe {
                     ctx.need_keyframe.store(false, Ordering::Release);
+                    ctx.keyframe_requested.store(false, Ordering::Release);
                 }
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                // Network backed up: drop this frame and request a fresh IDR once space opens.
+                // Do not request an IDR while congested; wait until capacity() >= 2.
                 ctx.need_keyframe.store(true, Ordering::Release);
-                let handle = ctx.handle_ref.load(Ordering::Acquire);
-                if !handle.is_null() {
-                    unsafe { duodeck_screen_request_keyframe(handle) };
-                }
+                ctx.keyframe_requested.store(false, Ordering::Release);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -285,6 +357,9 @@ mod macos {
             data["message"] = json!(m);
         }
         let _ = ctx.json_tx.send(json!({ "type": "screen.state", "data": data }));
+        if state != 0 {
+            let _ = ctx.dead_tx.send(ctx.stream_gen);
+        }
     }
 
     pub struct NativeStream {
@@ -292,16 +367,27 @@ mod macos {
         ctx: *mut CallbackCtx,
     }
 
-    // SAFETY: NativeStream owns an Objective-C object whose stop/keyframe calls are thread-safe.
+    // SAFETY: NativeStream owns an Objective-C object whose stop/keyframe calls are serialized safely.
     unsafe impl Send for NativeStream {}
 
     impl NativeStream {
         pub fn start(
+            stream_gen: u16,
             cfg: &StreamConfig,
             video_tx: mpsc::Sender<Vec<u8>>,
             json_tx: Sender,
+            dead_tx: mpsc::UnboundedSender<u16>,
         ) -> Result<(Self, u16, u16)> {
-            if !permission() {
+            if !is_supported() {
+                return Err(coded(
+                    "unsupported_os",
+                    "ScreenCaptureKit is unavailable on this macOS version",
+                ));
+            }
+            // Check live permission directly (not the 1 s cached sampler) so retries see fresh grants.
+            let granted = unsafe { duodeck_screen_permission_check() };
+            SCREEN_RECORDING.store(granted, Ordering::Relaxed);
+            if !granted {
                 return Err(coded(
                     "screen_recording_required",
                     "Allow DuoDeck in System Settings > Privacy & Security > Screen & System Audio Recording",
@@ -317,7 +403,11 @@ mod macos {
             let ctx = Box::into_raw(Box::new(CallbackCtx {
                 video_tx,
                 json_tx,
-                need_keyframe: Arc::new(AtomicBool::new(false)),
+                dead_tx,
+                stream_gen,
+                seq: AtomicU16::new(0),
+                need_keyframe: AtomicBool::new(false),
+                keyframe_requested: AtomicBool::new(false),
                 handle_ref: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             }));
             let mut out_w: u16 = 0;
@@ -345,7 +435,7 @@ mod macos {
                     .into_owned();
                 let code = if is_locked() {
                     "screen_locked"
-                } else if !permission() {
+                } else if !unsafe { duodeck_screen_permission_check() } {
                     "screen_recording_required"
                 } else {
                     "stream_failed"
@@ -366,8 +456,8 @@ mod macos {
     impl Drop for NativeStream {
         fn drop(&mut self) {
             if !self.handle.is_null() {
-                // `duodeck_screen_stop` stops SCStream and invalidates VTCompressionSession synchronously,
-                // guaranteeing no further callbacks fire before we free `ctx`.
+                // `duodeck_screen_stop` closes `_cbLock` first and drains `_queue` synchronously,
+                // so no callback into `ctx` is running or can start before we free `ctx`.
                 unsafe { duodeck_screen_stop(self.handle) };
                 self.handle = std::ptr::null_mut();
             }
@@ -409,50 +499,101 @@ pub fn request_screen_recording() -> bool {
     false
 }
 
+enum Backend {
+    #[cfg(target_os = "macos")]
+    Mac(macos::NativeStream),
+    #[cfg(test)]
+    Mock(std::sync::Arc<AtomicBool>),
+}
+
+#[cfg(test)]
+static MOCK_START_HOOK: LazyLock<Mutex<Option<std::sync::Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) fn set_mock_start_hook(dropped: Option<std::sync::Arc<AtomicBool>>) {
+    *MOCK_START_HOOK.lock().unwrap() = dropped;
+}
+
 /// Active screen stream owned by one phone WebSocket session. Dropping it stops capture.
 pub struct ScreenSession {
     pub stream_id: String,
+    pub stream_gen: u16,
     pub width: u16,
     pub height: u16,
     pub fps: u32,
-    #[cfg(target_os = "macos")]
-    native: macos::NativeStream,
+    backend: Backend,
+    _guard: StreamGuard,
+}
+
+impl Drop for ScreenSession {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Backend::Mock(ref dropped) = self.backend {
+            dropped.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ScreenSession {
-    #[cfg(target_os = "macos")]
     pub fn start(
+        device_id: &str,
+        stream_gen: u16,
         cfg: &StreamConfig,
         video_tx: mpsc::Sender<Vec<u8>>,
         json_tx: Sender,
+        dead_tx: mpsc::UnboundedSender<u16>,
     ) -> Result<Self> {
-        let (native, width, height) = macos::NativeStream::start(cfg, video_tx, json_tx)?;
-        Ok(Self {
-            stream_id: uuid::Uuid::new_v4().to_string(),
-            width,
-            height,
-            fps: cfg.fps,
-            native,
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn start(
-        _cfg: &StreamConfig,
-        _video_tx: mpsc::Sender<Vec<u8>>,
-        _json_tx: Sender,
-    ) -> Result<Self> {
-        Err(coded("unsupported_os", "screen streaming is only available on macOS"))
+        let guard = StreamGuard::acquire(device_id)?;
+        #[cfg(test)]
+        if let Some(dropped) = MOCK_START_HOOK.lock().unwrap().clone() {
+            return Ok(Self {
+                stream_id: uuid::Uuid::new_v4().to_string(),
+                stream_gen,
+                width: cfg.width as u16,
+                height: cfg.height as u16,
+                fps: cfg.fps,
+                backend: Backend::Mock(dropped),
+                _guard: guard,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (native, width, height) =
+                macos::NativeStream::start(stream_gen, cfg, video_tx, json_tx, dead_tx)?;
+            Ok(Self {
+                stream_id: uuid::Uuid::new_v4().to_string(),
+                stream_gen,
+                width,
+                height,
+                fps: cfg.fps,
+                backend: Backend::Mac(native),
+                _guard: guard,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (video_tx, json_tx, dead_tx, guard);
+            Err(coded(
+                "unsupported_os",
+                "screen streaming is only available on macOS",
+            ))
+        }
     }
 
     pub fn request_keyframe(&self) {
-        #[cfg(target_os = "macos")]
-        self.native.request_keyframe();
+        match &self.backend {
+            #[cfg(target_os = "macos")]
+            Backend::Mac(native) => native.request_keyframe(),
+            #[cfg(test)]
+            Backend::Mock(_) => {}
+        }
     }
 
     pub fn start_result(&self) -> Value {
         json!({
             "streamId": self.stream_id,
+            "streamGen": self.stream_gen,
             "codec": "h264",
             "width": self.width,
             "height": self.height,
@@ -470,6 +611,8 @@ mod tests {
         let frame = VideoFrame {
             flags: FLAG_KEYFRAME,
             codec: CODEC_H264,
+            stream_gen: 7,
+            seq: 42,
             width: 1280,
             height: 800,
             pts_us: 123_456_789,
@@ -487,10 +630,12 @@ mod tests {
 
     #[test]
     fn video_frame_rejects_short_or_bad_header() {
-        assert!(VideoFrame::decode(&[0u8; 8]).is_err());
+        assert!(VideoFrame::decode(&[0u8; 16]).is_err());
         let mut bad_magic = VideoFrame {
             flags: 0,
             codec: CODEC_H264,
+            stream_gen: 1,
+            seq: 0,
             width: 640,
             height: 480,
             pts_us: 0,
@@ -512,12 +657,11 @@ mod tests {
             "codec": "h264"
         }))
         .unwrap();
-        assert_eq!(cfg.width, 1280); // rounded down to even
+        assert_eq!(cfg.width, 1280);
         assert_eq!(cfg.height, MIN_HEIGHT);
         assert_eq!(cfg.fps, MAX_FPS);
         assert_eq!(cfg.bitrate_kbps, MAX_BITRATE_KBPS);
 
-        // Unsupported version and codec return coded errors.
         let err = StreamConfig::parse(&json!({"version": 99})).unwrap_err();
         assert_eq!(
             err.downcast_ref::<CodedError>().map(|e| e.code),
@@ -528,6 +672,20 @@ mod tests {
             err.downcast_ref::<CodedError>().map(|e| e.code),
             Some("unsupported_codec")
         );
+    }
+
+    #[test]
+    fn stream_guard_enforces_per_device_and_global_caps() {
+        let g1 = StreamGuard::acquire("cap-dev-1").unwrap();
+        // Same device cannot open a second concurrent stream.
+        assert!(StreamGuard::acquire("cap-dev-1").is_err());
+        let g2 = StreamGuard::acquire("cap-dev-2").unwrap();
+        // Global cap of 2 blocks a third device.
+        assert!(StreamGuard::acquire("cap-dev-3").is_err());
+        drop(g1);
+        let g3 = StreamGuard::acquire("cap-dev-3").unwrap();
+        drop(g2);
+        drop(g3);
     }
 
     #[cfg(target_os = "macos")]
