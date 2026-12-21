@@ -569,12 +569,25 @@ impl MockStartBehavior {
 }
 
 #[cfg(test)]
-static MOCK_START_HOOK: LazyLock<Mutex<Option<MockStartBehavior>>> =
-    LazyLock::new(|| Mutex::new(None));
+static MOCK_START_HOOK: LazyLock<Mutex<HashMap<String, MockStartBehavior>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Serializes tests that exercise global screen stream state (`ACTIVE_STREAMS` / `MOCK_START_HOOK`).
+#[cfg(test)]
+pub(crate) static SCREEN_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[cfg(test)]
-pub(crate) fn set_mock_start_hook(behavior: Option<MockStartBehavior>) {
-    *MOCK_START_HOOK.lock().unwrap() = behavior;
+pub(crate) fn set_mock_start_hook(device_id: &str, behavior: Option<MockStartBehavior>) {
+    let mut map = MOCK_START_HOOK.lock().unwrap();
+    match behavior {
+        Some(b) => {
+            map.insert(device_id.to_owned(), b);
+        }
+        None => {
+            map.remove(device_id);
+        }
+    }
 }
 
 enum Backend {
@@ -630,7 +643,7 @@ impl ScreenSession {
         let guard = StreamGuard::acquire(device_id)?;
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(4);
         #[cfg(test)]
-        if let Some(mock) = MOCK_START_HOOK.lock().unwrap().clone() {
+        if let Some(mock) = MOCK_START_HOOK.lock().unwrap().get(device_id).cloned() {
             if let Some(d) = mock.start_delay {
                 std::thread::sleep(d);
             }
@@ -807,6 +820,7 @@ mod tests {
 
     #[test]
     fn stream_guard_enforces_per_device_and_global_caps() {
+        let _lock = SCREEN_TEST_LOCK.blocking_lock();
         let g1 = StreamGuard::acquire("cap-dev-1").unwrap();
         assert!(StreamGuard::acquire("cap-dev-1").is_err());
         let g2 = StreamGuard::acquire("cap-dev-2").unwrap();
