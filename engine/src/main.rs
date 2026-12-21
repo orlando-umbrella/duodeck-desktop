@@ -11,6 +11,7 @@ mod inspector;
 mod install;
 mod knobs;
 mod model;
+mod screen;
 mod security;
 mod tiles;
 mod trust;
@@ -125,6 +126,7 @@ async fn main() -> Result<()> {
     apps::init(&base);
     input::warm();
     computer::accessibility(); // start the background sampler before any phone connects
+    screen::screen_recording(); // start the Screen Recording permission sampler
     let (tls, fingerprint) = security::certificate(&base).await?;
     security.set_fingerprint(&fingerprint)?;
     let plugins = Plugin::discover(&plugin_dir)?;
@@ -357,6 +359,30 @@ async fn plugin_upgrade(
 const PHONE_MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_PLUGIN_REQUESTS_IN_FLIGHT: usize = 4;
 const PHONE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// Dead-peer write timeout for the dedicated phone WebSocket writer task (applies to all frames).
+const PHONE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+enum Outgoing {
+    Text(String),
+    Pong(axum::body::Bytes),
+    Close,
+}
+
+enum ScreenCmd {
+    Start {
+        sgen: u16,
+        id: Value,
+        cfg: screen::StreamConfig,
+        device: String,
+    },
+    Stop {
+        id: Option<Value>,
+    },
+    Keyframe,
+    PollRecovery(u16),
+    Dead(u16),
+}
+
 async fn phone_socket(
     shared: Shared,
     installer: Option<Arc<Installer>>,
@@ -367,6 +393,184 @@ async fn phone_socket(
 ) {
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Outgoing>();
+    let (swap_video_tx, mut swap_video_rx) =
+        mpsc::unbounded_channel::<Option<(u16, mpsc::Receiver<Vec<u8>>)>>();
+    let (screen_cmd_tx, mut screen_cmd_rx) = mpsc::unbounded_channel::<ScreenCmd>();
+    // Decoupled from `screen_cmd_tx` so dropping `screen_cmd_tx` ends `screen_worker` immediately
+    // even if `writer_task` is still alive (R3-2).
+    let (recovery_tx, mut recovery_rx) = mpsc::unbounded_channel::<u16>();
+    let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let latest_sgen = Arc::new(std::sync::atomic::AtomicU16::new(0));
+
+    // Dedicated WebSocket writer task (N2): prioritizes control/pong over video, enforces a uniform
+    // dead-peer timeout on all sends, and is aborted immediately on revocation so `source.next()` and
+    // `revoked` are never stalled by socket writes.
+    let mut writer_task = tokio::spawn(async move {
+        let mut active_video: Option<(u16, mpsc::Receiver<Vec<u8>>)> = None;
+        loop {
+            tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => match msg {
+                    Some(Outgoing::Text(text)) => {
+                        if !matches!(tokio::time::timeout(PHONE_WRITE_TIMEOUT, sink.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Some(Outgoing::Pong(p)) => {
+                        if !matches!(tokio::time::timeout(PHONE_WRITE_TIMEOUT, sink.send(Message::Pong(p))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Some(Outgoing::Close) => {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sink.send(Message::Close(None))).await;
+                        break;
+                    }
+                    None => break,
+                },
+                swap = swap_video_rx.recv() => match swap {
+                    Some(next) => active_video = next,
+                    None => break,
+                },
+                frame = async {
+                    match &mut active_video {
+                        Some((_, vrx)) => vrx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match frame {
+                    Some(video) => {
+                        let sgen = active_video.as_ref().map(|(g, _)| *g).unwrap_or(0);
+                        if !matches!(tokio::time::timeout(PHONE_WRITE_TIMEOUT, sink.send(Message::Binary(video.into()))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        let _ = recovery_tx.send(sgen);
+                    }
+                    None => {
+                        active_video = None;
+                    }
+                },
+            }
+        }
+        let _ = writer_done_tx.send(());
+    });
+
+    // Sequential per-session screen worker (N1, N3, N4, N7, N10, R3-2): serializes start/stop/teardown
+    // per session and per device_id across sockets, drops sessions exclusively in spawn_blocking,
+    // checks terminal state on start completion, and installs a fresh video channel per stream.
+    let worker_tx = tx.clone();
+    let worker_swap_tx = swap_video_tx.clone();
+    let worker_latest_sgen = latest_sgen.clone();
+    let screen_worker = tokio::spawn(async move {
+        let mut current: Option<screen::ScreenSession> = None;
+        let (dead_tx, mut dead_rx) = mpsc::unbounded_channel::<u16>();
+        async fn drop_serialized(old: screen::ScreenSession) {
+            let lock = screen::device_lock(&old.device_id);
+            let _guard = lock.lock().await;
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                cmd = screen_cmd_rx.recv() => match cmd {
+                    Some(c) => c,
+                    None => break,
+                },
+                Some(sgen) = dead_rx.recv() => ScreenCmd::Dead(sgen),
+                Some(sgen) = recovery_rx.recv() => ScreenCmd::PollRecovery(sgen),
+            };
+            match cmd {
+                ScreenCmd::Start {
+                    sgen,
+                    id,
+                    cfg,
+                    device,
+                } => {
+                    let _ = worker_swap_tx.send(None);
+                    if let Some(old) = current.take() {
+                        drop_serialized(old).await;
+                    }
+                    if worker_latest_sgen.load(Ordering::Acquire) != sgen {
+                        let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
+                        continue;
+                    }
+                    // Hold per-device lock across start so a quick reconnect waits for prior socket teardown (R3-2).
+                    let lock = screen::device_lock(&device);
+                    let _dev_guard = lock.lock().await;
+                    if worker_latest_sgen.load(Ordering::Acquire) != sgen {
+                        let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
+                        continue;
+                    }
+                    let jtx = worker_tx.clone();
+                    let dtx = dead_tx.clone();
+                    let started = tokio::task::spawn_blocking(move || {
+                        screen::ScreenSession::start(&device, sgen, &cfg, jtx, dtx)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+                    match started {
+                        Ok((stream, video_rx)) => {
+                            if worker_latest_sgen.load(Ordering::Acquire) != sgen {
+                                let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
+                                let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
+                            } else if let Some((code, msg)) = stream.terminal_error() {
+                                let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
+                                let _ = worker_tx.send(
+                                    json!({"id":id,"ok":false,"error":{"code":code,"message":msg}}),
+                                );
+                            } else {
+                                let _ = worker_tx.send(
+                                    json!({"id":id,"ok":true,"result":stream.start_result()}),
+                                );
+                                let _ = worker_swap_tx.send(Some((sgen, video_rx)));
+                                current = Some(stream);
+                            }
+                        }
+                        Err(e) => {
+                            let code = e
+                                .downcast_ref::<security::CodedError>()
+                                .map_or("stream_failed", |c| c.code);
+                            let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}}));
+                        }
+                    }
+                }
+                ScreenCmd::Stop { id } => {
+                    let _ = worker_swap_tx.send(None);
+                    if let Some(old) = current.take() {
+                        drop_serialized(old).await;
+                    }
+                    if let Some(id) = id {
+                        let _ =
+                            worker_tx.send(json!({"id":id,"ok":true,"result":{"stopped":true}}));
+                    }
+                }
+                ScreenCmd::Keyframe => {
+                    if let Some(stream) = &current {
+                        stream.request_keyframe();
+                    }
+                }
+                ScreenCmd::PollRecovery(sgen) => {
+                    if let Some(stream) = &current
+                        && stream.stream_gen == sgen
+                    {
+                        stream.poll_recovery();
+                    }
+                }
+                ScreenCmd::Dead(sgen) => {
+                    if current.as_ref().is_some_and(|s| s.stream_gen == sgen) {
+                        let _ = worker_swap_tx.send(None);
+                        if let Some(old) = current.take() {
+                            drop_serialized(old).await;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = worker_swap_tx.send(None);
+        if let Some(old) = current.take() {
+            drop_serialized(old).await;
+        }
+    });
+
     let session = uuid::Uuid::new_v4().to_string();
     let mut identity: Option<(String, String)> = None;
     let mut revoked = shared.lock().await.security.changed.subscribe();
@@ -387,8 +591,13 @@ async fn phone_socket(
             biased;
             _ = &mut deadline, if identity.is_none() => break,
             result = revoked.changed() => {
-                if result.is_err() || (identity.is_some() && !shared.lock().await.security.active(&session)) { let _ = sink.send(Message::Close(None)).await; break; }
+                if result.is_err() || (identity.is_some() && !shared.lock().await.security.active(&session)) {
+                    // Abort the writer immediately so a stalled TCP buffer never delays revocation (N2).
+                    writer_task.abort();
+                    break;
+                }
             },
+            _ = &mut writer_done_rx => break,
             _ = monitor.tick(), if watching => {
                 let info = shared.lock().await.engine_info();
                 if info != last_info {
@@ -402,10 +611,28 @@ async fn phone_socket(
                 }
             },
             _ = &mut idle => break,
-            item = rx.recv() => match item { Some(v) => { if v["type"] == host::CLOSE_SIGNAL { let _ = sink.send(Message::Close(None)).await; break; } else if sink.send(Message::Text(v.to_string().into())).await.is_err() { break; } }, None => break },
+            item = rx.recv() => match item {
+                Some(v) => {
+                    if v["type"] == host::CLOSE_SIGNAL {
+                        let _ = ctrl_tx.send(Outgoing::Close);
+                        break;
+                    } else if ctrl_tx.send(Outgoing::Text(v.to_string())).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
             frame = source.next() => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                let text = match frame { Some(Ok(Message::Text(text))) => text, Some(Ok(Message::Ping(p))) => { if sink.send(Message::Pong(p)).await.is_err() { break; } continue; }, Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => continue };
+                let text = match frame {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Ping(p))) => {
+                        if ctrl_tx.send(Outgoing::Pong(p)).is_err() { break; }
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => continue,
+                };
                 // Pointer/keyboard frames are the latency-critical path: no host lock, no `Value`.
                 // A revoked session wakes the biased `revoked` branch first, so this check is exact.
                 if identity.is_some() && input::looks_like_input(&text) && !revoked.has_changed().unwrap_or(true) {
@@ -429,7 +656,8 @@ async fn phone_socket(
                 let msg: Value = match serde_json::from_str(&text) { Ok(msg) => msg, Err(e) => { eprintln!("Invalid phone JSON: {e}"); continue; } };
                 let kind = msg["type"].as_str().unwrap_or("");
                 if !authorized && !matches!(kind, "hello" | "pair.claim" | "pair.request" | "pair.confirm" | "pair.finish" | "pair.cancel") {
-                    let _ = sink.send(Message::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":"authenticated hello required"}}).to_string().into())).await;
+                    let _ = ctrl_tx.send(Outgoing::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":"authenticated hello required"}}).to_string()));
+                    let _ = ctrl_tx.send(Outgoing::Close);
                     break;
                 }
                 if identity.is_some() && !authorized { break; }
@@ -479,6 +707,42 @@ async fn phone_socket(
                     });
                     continue;
                 }
+                if kind == "screen.start" {
+                    let Some(id) = msg.get("id").cloned() else { continue };
+                    let Some((device, _)) = identity.as_ref() else { continue };
+                    let prev_gen = latest_sgen.load(Ordering::Acquire);
+                    let sgen = prev_gen.wrapping_add(1).max(1);
+                    latest_sgen.store(sgen, Ordering::Release);
+                    match screen::StreamConfig::parse(&msg["params"]) {
+                        Ok(cfg) => {
+                            let _ = screen_cmd_tx.send(ScreenCmd::Start {
+                                sgen,
+                                id,
+                                cfg,
+                                device: device.clone(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = screen_cmd_tx.send(ScreenCmd::Stop { id: None });
+                            let code = e.downcast_ref::<security::CodedError>().map_or("invalid_request", |c| c.code);
+                            let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}}));
+                        }
+                    }
+                    continue;
+                }
+                if kind == "screen.stop" {
+                    let prev_gen = latest_sgen.load(Ordering::Acquire);
+                    latest_sgen.store(prev_gen.wrapping_add(1).max(1), Ordering::Release);
+                    let _ = screen_cmd_tx.send(ScreenCmd::Stop { id: msg.get("id").cloned() });
+                    continue;
+                }
+                if kind == "screen.keyframe" {
+                    let _ = screen_cmd_tx.send(ScreenCmd::Keyframe);
+                    if let Some(id) = msg.get("id") {
+                        let _ = tx.send(json!({"id":id,"ok":true,"result":{"requested":true}}));
+                    }
+                    continue;
+                }
                 let result = if msg["type"] == "inspector.open" {
                     let mut host = shared.lock().await;
                     (|| -> Result<()> {
@@ -496,7 +760,8 @@ async fn phone_socket(
                 }
                 if let Err(e) = result {
                     if kind == "hello" && identity.is_none() {
-                        let _ = sink.send(Message::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":e.to_string()}}).to_string().into())).await;
+                        let _ = ctrl_tx.send(Outgoing::Text(json!({"id":msg["id"],"ok":false,"error":{"code":"unauthorized","message":e.to_string()}}).to_string()));
+                        let _ = ctrl_tx.send(Outgoing::Close);
                         break;
                     }
                     let code = e.downcast_ref::<security::CodedError>().map_or("invalid_request", |c| c.code);
@@ -506,6 +771,19 @@ async fn phone_socket(
             }
         }
     }
+    // Stop any active screen capture in spawn_blocking via screen_worker, and close writer.
+    latest_sgen.fetch_add(1, Ordering::AcqRel);
+    drop(screen_cmd_tx);
+    drop(swap_video_tx);
+    drop(ctrl_tx);
+    // Let the writer drain a final error/close frame briefly, then abort if still running (R3-2).
+    if tokio::time::timeout(std::time::Duration::from_millis(200), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    drop(screen_worker); // detached on purpose: it drops any session in spawn_blocking
     // A phone that vanishes while it holds a modifier would leave it down on the computer.
     if identity.is_some() {
         input::release_modifiers();

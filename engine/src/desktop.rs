@@ -60,7 +60,7 @@ async fn command(
             }
             if c.ready.borrow().is_none() {
                 return Ok(Json(
-                    json!({"starting":true,"devices":[],"pending":[],"version":crate::host::ENGINE_VERSION,"accessibility":crate::computer::accessibility_sample()}),
+                    json!({"starting":true,"devices":[],"pending":[],"version":crate::host::ENGINE_VERSION,"accessibility":crate::computer::accessibility_sample(),"screenRecording":crate::screen::screen_recording_sample()}),
                 ));
             }
         }
@@ -71,6 +71,12 @@ async fn command(
                 .unwrap_or(false);
             return Ok(Json(json!({"accessibility":trusted})));
         }
+        "screen-recording-prompt" => {
+            let granted = tokio::task::spawn_blocking(crate::screen::request_screen_recording)
+                .await
+                .unwrap_or(false);
+            return Ok(Json(json!({"screenRecording":granted})));
+        }
         _ => {}
     }
     let c = tokio::time::timeout(READY_WAIT, c.ready.wait_for(Option::is_some))
@@ -80,6 +86,7 @@ async fn command(
         .and_then(|ready| ready.clone())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let accessibility = crate::computer::accessibility();
+    let screen_recording = crate::screen::screen_recording();
     let mut h = c.shared.lock().await;
     match kind {
         "status" => {
@@ -95,7 +102,7 @@ async fn command(
                 .and_then(|r| r.releases().0)
                 .map(|e| json!(e));
             Ok(Json(
-                json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":crate::host::ENGINE_VERSION,"accessibility":accessibility,"accessibilityRestart":!accessibility && crate::trust::restart_needed(),"input":crate::input::stats(),"release":release,"checkNow":check_now,"activity":crate::activity::report()}),
+                json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":crate::host::ENGINE_VERSION,"accessibility":accessibility,"accessibilityRestart":!accessibility && crate::trust::restart_needed(),"screenRecording":screen_recording,"input":crate::input::stats(),"release":release,"checkNow":check_now,"activity":crate::activity::report()}),
             ))
         }
         "pair.resume" => {

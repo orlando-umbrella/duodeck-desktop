@@ -12,7 +12,7 @@ final class SettingsModel: ObservableObject {
     struct Request: Decodable, Identifiable { let requestId: String; let deviceName: String; let code: String; let expiresIn: Int; var id: String { requestId } }
     /// The signed catalogue's update push (`engine` block), relayed by the engine.
     struct Release: Decodable, Equatable { let latest: String; let minimum: String?; let urgent: Bool? }
-    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let codePairingPaused: Bool?; let release: Release?; let checkNow: Bool?; let starting: Bool?; let accessibilityRestart: Bool?; let activity: Activity? }
+    struct Status: Decodable { let devices: [Phone]; let pending: [Request]; let version: String; let accessibility: Bool; let screenRecording: Bool?; let codePairingPaused: Bool?; let release: Release?; let checkNow: Bool?; let starting: Bool?; let accessibilityRestart: Bool?; let activity: Activity? }
     /// What the phones are doing (engine/src/activity.rs).
     struct Activity: Decodable { let idleSeconds: Double; let held: Bool; let pluginInstall: Bool }
     @Published var phones: [Phone] = []
@@ -27,6 +27,7 @@ final class SettingsModel: ObservableObject {
     @Published var link: String?
     @Published var copied = false
     @Published var accessibility = false
+    @Published var screenRecording = false
     @Published var version = ""
     @Published var error: String?
     /// The engine does not answer yet (it was just started or restarted).
@@ -284,7 +285,7 @@ final class SettingsModel: ObservableObject {
             if let release = status.release { onRelease?(release) }
             if status.checkNow == true { onCheckNow?() }
             if phones.map(\.id) != status.devices.map(\.id) { expires = .distantPast }
-            phones = status.devices; accessibility = status.accessibility
+            phones = status.devices; accessibility = status.accessibility; screenRecording = status.screenRecording ?? false
             starting = false; startBy = Date().addingTimeInterval(20)
             if accessibility && accessibilityStuck { accessibilityStuck = false }
             askAccessibilityOnce()
@@ -359,11 +360,21 @@ final class SettingsModel: ObservableObject {
             if !accessibility { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!) }
         }
     }
+    func allowScreenRecording() {
+        Task {
+            _ = try? await command(["type": "screen-recording-prompt"])
+            await refresh()
+            if !screenRecording { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
+        }
+    }
     /// Removes the login items, the app and (optionally) pairing + settings. Layouts live on the phone, so nothing is lost there.
     func uninstall(removeData: Bool) async {
         stop()
         try? await agent.unregister(); try? await SMAppService.mainApp.unregister()
-        for id in ["com.duodeck.engine", "com.duodeck.desktop"] { await resetAccessibility(id) }
+        for id in ["com.duodeck.engine", "com.duodeck.desktop"] {
+            await resetAccessibility(id)
+            await run("/usr/bin/tccutil", ["reset", "ScreenCapture", id])
+        }
         if removeData { try? FileManager.default.removeItem(at: base) }
         UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.duodeck.desktop")
         try? FileManager.default.trashItem(at: Bundle.main.bundleURL, resultingItemURL: nil)
@@ -445,6 +456,15 @@ struct SettingsView: View {
                     }
                     Spacer()
                     if !model.accessibility { Button("Fix permissions") { model.allowAccessibility() } }
+                }.opacity(model.starting ? 0 : 1).disabled(model.starting)
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Screen Recording")
+                        Text(model.screenRecording ? "Allowed" : "Needed to show this Mac's screen on your phone in Laptop mode")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if !model.screenRecording { Button("Allow…") { model.allowScreenRecording() } }
                 }.opacity(model.starting ? 0 : 1).disabled(model.starting)
             }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.orange) }
