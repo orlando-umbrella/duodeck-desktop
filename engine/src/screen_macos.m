@@ -275,6 +275,7 @@ API_AVAILABLE(macos(12.3))
     double _lastCursorX;
     double _lastCursorY;
     bool _lastCursorVisible;
+    uint32_t _cursorTicksSinceEmit;
 
     uint16_t _width;
     uint16_t _height;
@@ -335,7 +336,11 @@ static void poll_cursor_on_queue(DuoDeckScreenCapture *cap) {
     if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
     if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
 
+    // Also resend about twice a second while still, so a phone that missed an event (one sent before the
+    // screen.start reply reached it, or dropped) still learns where a resting cursor is.
+    cap->_cursorTicksSinceEmit++;
     if (!cap->_hasLastCursor ||
+        cap->_cursorTicksSinceEmit >= 30 ||
         visible != cap->_lastCursorVisible ||
         fabs(nx - cap->_lastCursorX) > 1e-4 ||
         fabs(ny - cap->_lastCursorY) > 1e-4) {
@@ -343,6 +348,7 @@ static void poll_cursor_on_queue(DuoDeckScreenCapture *cap) {
         cap->_lastCursorX = nx;
         cap->_lastCursorY = ny;
         cap->_lastCursorVisible = visible;
+        cap->_cursorTicksSinceEmit = 0;
         emit_cursor(cap, nx, ny, visible);
     }
 }
@@ -625,6 +631,7 @@ void *duodeck_screen_start(
             cap->_lastCursorX = 0.0;
             cap->_lastCursorY = 0.0;
             cap->_lastCursorVisible = false;
+            cap->_cursorTicksSinceEmit = 0;
             cap->_width = encW;
             cap->_height = encH;
             cap->_fps = (int32_t)fps;
