@@ -397,14 +397,16 @@ async fn phone_socket(
     let (swap_video_tx, mut swap_video_rx) =
         mpsc::unbounded_channel::<Option<(u16, mpsc::Receiver<Vec<u8>>)>>();
     let (screen_cmd_tx, mut screen_cmd_rx) = mpsc::unbounded_channel::<ScreenCmd>();
+    // Decoupled from `screen_cmd_tx` so dropping `screen_cmd_tx` ends `screen_worker` immediately
+    // even if `writer_task` is still alive (R3-2).
+    let (recovery_tx, mut recovery_rx) = mpsc::unbounded_channel::<u16>();
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<()>();
     let latest_sgen = Arc::new(std::sync::atomic::AtomicU16::new(0));
 
     // Dedicated WebSocket writer task (N2): prioritizes control/pong over video, enforces a uniform
     // dead-peer timeout on all sends, and is aborted immediately on revocation so `source.next()` and
     // `revoked` are never stalled by socket writes.
-    let writer_recovery_tx = screen_cmd_tx.clone();
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut active_video: Option<(u16, mpsc::Receiver<Vec<u8>>)> = None;
         loop {
             tokio::select! {
@@ -441,7 +443,7 @@ async fn phone_socket(
                         if !matches!(tokio::time::timeout(PHONE_WRITE_TIMEOUT, sink.send(Message::Binary(video.into()))).await, Ok(Ok(()))) {
                             break;
                         }
-                        let _ = writer_recovery_tx.send(ScreenCmd::PollRecovery(sgen));
+                        let _ = recovery_tx.send(sgen);
                     }
                     None => {
                         active_video = None;
@@ -452,8 +454,8 @@ async fn phone_socket(
         let _ = writer_done_tx.send(());
     });
 
-    // Sequential per-session screen worker (N1, N3, N4, N7, N10): serializes start/stop/teardown so
-    // rapid restarts never collide on StreamGuard, drops sessions exclusively in spawn_blocking,
+    // Sequential per-session screen worker (N1, N3, N4, N7, N10, R3-2): serializes start/stop/teardown
+    // per session and per device_id across sockets, drops sessions exclusively in spawn_blocking,
     // checks terminal state on start completion, and installs a fresh video channel per stream.
     let worker_tx = tx.clone();
     let worker_swap_tx = swap_video_tx.clone();
@@ -461,21 +463,34 @@ async fn phone_socket(
     let screen_worker = tokio::spawn(async move {
         let mut current: Option<screen::ScreenSession> = None;
         let (dead_tx, mut dead_rx) = mpsc::unbounded_channel::<u16>();
+        async fn drop_serialized(old: screen::ScreenSession) {
+            let lock = screen::device_lock(&old.device_id);
+            let _guard = lock.lock().await;
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
         loop {
             let cmd = tokio::select! {
+                biased;
                 cmd = screen_cmd_rx.recv() => match cmd {
                     Some(c) => c,
                     None => break,
                 },
                 Some(sgen) = dead_rx.recv() => ScreenCmd::Dead(sgen),
+                Some(sgen) = recovery_rx.recv() => ScreenCmd::PollRecovery(sgen),
             };
             match cmd {
                 ScreenCmd::Start { sgen, id, cfg, device } => {
-                    // Always stop/drop any prior stream in spawn_blocking BEFORE acquiring StreamGuard.
                     let _ = worker_swap_tx.send(None);
                     if let Some(old) = current.take() {
-                        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                        drop_serialized(old).await;
                     }
+                    if worker_latest_sgen.load(Ordering::Acquire) != sgen {
+                        let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
+                        continue;
+                    }
+                    // Hold per-device lock across start so a quick reconnect waits for prior socket teardown (R3-2).
+                    let lock = screen::device_lock(&device);
+                    let _dev_guard = lock.lock().await;
                     if worker_latest_sgen.load(Ordering::Acquire) != sgen {
                         let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
                         continue;
@@ -510,7 +525,7 @@ async fn phone_socket(
                 ScreenCmd::Stop { id } => {
                     let _ = worker_swap_tx.send(None);
                     if let Some(old) = current.take() {
-                        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                        drop_serialized(old).await;
                     }
                     if let Some(id) = id {
                         let _ = worker_tx.send(json!({"id":id,"ok":true,"result":{"stopped":true}}));
@@ -532,7 +547,7 @@ async fn phone_socket(
                     if current.as_ref().is_some_and(|s| s.stream_gen == sgen) {
                         let _ = worker_swap_tx.send(None);
                         if let Some(old) = current.take() {
-                            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                            drop_serialized(old).await;
                         }
                     }
                 }
@@ -540,7 +555,7 @@ async fn phone_socket(
         }
         let _ = worker_swap_tx.send(None);
         if let Some(old) = current.take() {
-            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            drop_serialized(old).await;
         }
     });
 
@@ -749,8 +764,13 @@ async fn phone_socket(
     drop(screen_cmd_tx);
     drop(swap_video_tx);
     drop(ctrl_tx);
-    // Let the writer drain a final error/close frame briefly, then abort if still running.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), writer_task).await;
+    // Let the writer drain a final error/close frame briefly, then abort if still running (R3-2).
+    if tokio::time::timeout(std::time::Duration::from_millis(200), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     let _ = screen_worker;
     // A phone that vanishes while it holds a modifier would leave it down on the computer.
     if identity.is_some() {

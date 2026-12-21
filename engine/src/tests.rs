@@ -2283,3 +2283,82 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
     server.abort();
 }
 
+#[tokio::test]
+async fn cross_socket_reconnect_waits_for_prior_teardown_without_busy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn send_recv(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: Value,
+    ) -> Value {
+        ws.send(ClientMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let want_id = msg.get("id").cloned();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let ClientMessage::Text(t) = frame {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if want_id.is_none() || v.get("id") == want_id.as_ref() {
+                    return v;
+                }
+            }
+        }
+    }
+
+    // Socket 1 starts a stream whose teardown takes 150 ms.
+    let d1 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d1.clone(),
+        start_delay: None,
+        drop_delay: Some(std::time::Duration::from_millis(150)),
+        terminal_state: -1,
+        initial_idr: false,
+    }));
+    let mut ws1 = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    assert_eq!(
+        send_recv(&mut ws1, json!({"id": 1, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-reconn", "deviceName": "Test Duo", "token": "ignored"}})).await["ok"],
+        true
+    );
+    assert_eq!(
+        send_recv(&mut ws1, json!({"id": 2, "type": "screen.start", "params": {"version": 1}})).await["ok"],
+        true
+    );
+
+    // Drop socket 1 and immediately reconnect socket 2 for the same deviceId.
+    let d2 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior::simple(d2.clone())));
+    drop(ws1);
+
+    let mut ws2 = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    assert_eq!(
+        send_recv(&mut ws2, json!({"id": 1, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-reconn", "deviceName": "Test Duo", "token": "ignored"}})).await["ok"],
+        true
+    );
+    let r2 = send_recv(&mut ws2, json!({"id": 2, "type": "screen.start", "params": {"version": 1}})).await;
+    screen::set_mock_start_hook(None);
+    assert_eq!(r2["ok"], true, "R3-2: quick reconnect must not fail with busy: {r2}");
+    assert!(d1.load(Ordering::SeqCst), "R3-2: prior socket's stream dropped before new socket started");
+
+    drop(ws2);
+    server.abort();
+}
+

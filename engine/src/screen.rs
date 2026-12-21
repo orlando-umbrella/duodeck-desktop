@@ -6,9 +6,9 @@ use crate::{host::Sender, security::CodedError};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering},
     },
 };
@@ -42,6 +42,17 @@ pub const MAX_CONCURRENT_STREAMS: usize = 2;
 
 static ACTIVE_STREAMS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static DEVICE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-device async mutex so cross-socket reconnects wait for the prior socket's
+/// `spawn_blocking` teardown to finish before acquiring `StreamGuard` (R3-2).
+pub fn device_lock(device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = DEVICE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(device_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 struct StreamGuard {
     device_id: String,
@@ -581,6 +592,7 @@ enum Backend {
 /// `backend` is declared before `_guard` so native teardown completes BEFORE `StreamGuard` releases the slot.
 pub struct ScreenSession {
     pub stream_id: String,
+    pub device_id: String,
     pub stream_gen: u16,
     pub width: u16,
     pub height: u16,
@@ -638,6 +650,7 @@ impl ScreenSession {
             return Ok((
                 Self {
                     stream_id: uuid::Uuid::new_v4().to_string(),
+                    device_id: device_id.to_owned(),
                     stream_gen,
                     width: cfg.width as u16,
                     height: cfg.height as u16,
@@ -659,6 +672,7 @@ impl ScreenSession {
             Ok((
                 Self {
                     stream_id: uuid::Uuid::new_v4().to_string(),
+                    device_id: device_id.to_owned(),
                     stream_gen,
                     width,
                     height,
