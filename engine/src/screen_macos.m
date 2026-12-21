@@ -5,6 +5,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <os/lock.h>
+#import <math.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
@@ -31,6 +32,13 @@ typedef void (*DuoDeckStateCallback)(
     void *ctx,
     int32_t state,
     const char *message
+);
+
+typedef void (*DuoDeckCursorCallback)(
+    void *ctx,
+    double x,
+    double y,
+    bool visible
 );
 
 bool duodeck_screen_is_supported(void) {
@@ -248,17 +256,26 @@ API_AVAILABLE(macos(12.3))
     VTCompressionSessionRef _encoder;
     dispatch_queue_t _queue;
     dispatch_source_t _lockTimer;
+    dispatch_source_t _cursorTimer;
+    CGDirectDisplayID _displayID;
     CVPixelBufferRef _lastPixelBuffer;
     CMTime _lastPts;
 
-    // Rust callback gate: every call into `_onFrame` / `_onState` holds `_cbLock` and checks `_cbLive`.
+    // Rust callback gate: every call into `_onFrame` / `_onState` / `_onCursor` holds `_cbLock` and checks `_cbLive`.
     // `stopCapture` sets `_cbLive = false` under `_cbLock` first, so no callback can run or start
     // after `stopCapture` returns and Rust frees `_ctx`.
     os_unfair_lock _cbLock;
     bool _cbLive;
     DuoDeckFrameCallback _onFrame;
     DuoDeckStateCallback _onState;
+    DuoDeckCursorCallback _onCursor;
     void *_ctx;
+
+    bool _hasLastCursor;
+    double _lastCursorX;
+    double _lastCursorY;
+    bool _lastCursorVisible;
+    uint32_t _cursorTicksSinceEmit;
 
     uint16_t _width;
     uint16_t _height;
@@ -291,6 +308,49 @@ static void emit_state(DuoDeckScreenCapture *cap, int32_t state, const char *mes
         cap->_onState(cap->_ctx, state, message);
     }
     os_unfair_lock_unlock(&cap->_cbLock);
+}
+
+API_AVAILABLE(macos(12.3))
+static void emit_cursor(DuoDeckScreenCapture *cap, double x, double y, bool visible) {
+    os_unfair_lock_lock(&cap->_cbLock);
+    if (cap->_cbLive && cap->_onCursor) {
+        cap->_onCursor(cap->_ctx, x, y, visible);
+    }
+    os_unfair_lock_unlock(&cap->_cbLock);
+}
+
+API_AVAILABLE(macos(12.3))
+static void poll_cursor_on_queue(DuoDeckScreenCapture *cap) {
+    if (atomic_load(&cap->_stopped) || !cap->_onCursor) return;
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGPoint loc = CGEventGetLocation(ev);
+    CFRelease(ev);
+
+    CGRect bounds = CGDisplayBounds(cap->_displayID);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return;
+
+    double nx = (loc.x - bounds.origin.x) / bounds.size.width;
+    double ny = (loc.y - bounds.origin.y) / bounds.size.height;
+    bool visible = (nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0);
+    if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
+    if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
+
+    // Also resend about twice a second while still, so a phone that missed an event (one sent before the
+    // screen.start reply reached it, or dropped) still learns where a resting cursor is.
+    cap->_cursorTicksSinceEmit++;
+    if (!cap->_hasLastCursor ||
+        cap->_cursorTicksSinceEmit >= 30 ||
+        visible != cap->_lastCursorVisible ||
+        fabs(nx - cap->_lastCursorX) > 1e-4 ||
+        fabs(ny - cap->_lastCursorY) > 1e-4) {
+        cap->_hasLastCursor = true;
+        cap->_lastCursorX = nx;
+        cap->_lastCursorY = ny;
+        cap->_lastCursorVisible = visible;
+        cap->_cursorTicksSinceEmit = 0;
+        emit_cursor(cap, nx, ny, visible);
+    }
 }
 
 API_AVAILABLE(macos(12.3))
@@ -420,6 +480,10 @@ static void fit_dimensions(size_t srcW, size_t srcH, uint32_t maxW, uint32_t max
             dispatch_source_cancel(self->_lockTimer);
             self->_lockTimer = nil;
         }
+        if (self->_cursorTimer) {
+            dispatch_source_cancel(self->_cursorTimer);
+            self->_cursorTimer = nil;
+        }
         if (duodeck_screen_is_locked()) {
             emit_state(self, STATE_LOCKED, "Mac screen is locked");
         } else if (!duodeck_screen_permission_check()) {
@@ -460,6 +524,10 @@ static void fit_dimensions(size_t srcW, size_t srcH, uint32_t maxW, uint32_t max
             dispatch_source_cancel(self->_lockTimer);
             self->_lockTimer = nil;
         }
+        if (self->_cursorTimer) {
+            dispatch_source_cancel(self->_cursorTimer);
+            self->_cursorTimer = nil;
+        }
         streamToStop = self->_stream;
         self->_stream = nil;
     });
@@ -494,8 +562,10 @@ void *duodeck_screen_start(
     uint32_t max_height,
     uint32_t fps,
     uint32_t bitrate_kbps,
+    bool shows_cursor,
     DuoDeckFrameCallback on_frame,
     DuoDeckStateCallback on_state,
+    DuoDeckCursorCallback on_cursor,
     void *ctx,
     uint16_t *out_width,
     uint16_t *out_height,
@@ -554,7 +624,14 @@ void *duodeck_screen_start(
             cap->_cbLive = true;
             cap->_onFrame = on_frame;
             cap->_onState = on_state;
+            cap->_onCursor = shows_cursor ? NULL : on_cursor;
             cap->_ctx = ctx;
+            cap->_displayID = display.displayID;
+            cap->_hasLastCursor = false;
+            cap->_lastCursorX = 0.0;
+            cap->_lastCursorY = 0.0;
+            cap->_lastCursorVisible = false;
+            cap->_cursorTicksSinceEmit = 0;
             cap->_width = encW;
             cap->_height = encH;
             cap->_fps = (int32_t)fps;
@@ -585,7 +662,7 @@ void *duodeck_screen_start(
             cfg.height = encH;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-            cfg.showsCursor = YES;
+            cfg.showsCursor = shows_cursor ? YES : NO;
             cfg.queueDepth = 3;
             cfg.scalesToFit = YES;
 
@@ -613,6 +690,10 @@ void *duodeck_screen_start(
                                 dispatch_source_cancel(strongCap->_lockTimer);
                                 strongCap->_lockTimer = nil;
                             }
+                            if (strongCap->_cursorTimer) {
+                                dispatch_source_cancel(strongCap->_cursorTimer);
+                                strongCap->_cursorTimer = nil;
+                            }
                             emit_state(strongCap, STATE_LOCKED, "Mac screen is locked");
                             SCStream *s = strongCap->_stream;
                             strongCap->_stream = nil;
@@ -624,6 +705,20 @@ void *duodeck_screen_start(
                 });
                 cap->_lockTimer = timer;
                 dispatch_resume(timer);
+
+                if (!shows_cursor && on_cursor) {
+                    dispatch_source_t ctimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cap->_queue);
+                    // ~60 Hz; start 16 ms after capture begins so screen.start reply reaches the client first.
+                    uint64_t interval = 16666667ULL;
+                    dispatch_source_set_timer(ctimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, 4 * NSEC_PER_MSEC);
+                    dispatch_source_set_event_handler(ctimer, ^{
+                        DuoDeckScreenCapture *strongCap = weakCap;
+                        if (!strongCap) return;
+                        poll_cursor_on_queue(strongCap);
+                    });
+                    cap->_cursorTimer = ctimer;
+                    dispatch_resume(ctimer);
+                }
             });
 
             __block NSError *startErr = nil;

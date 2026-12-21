@@ -120,6 +120,8 @@ pub struct StreamConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// When true, omit the OS cursor from video frames and emit `screen.cursor` events instead.
+    pub client_cursor: bool,
 }
 
 impl StreamConfig {
@@ -157,13 +159,37 @@ impl StreamConfig {
         let fps = (params["fps"].as_u64().unwrap_or(30) as u32).clamp(MIN_FPS, MAX_FPS);
         let bitrate_kbps = (params["bitrateKbps"].as_u64().unwrap_or(4000) as u32)
             .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        let client_cursor = matches!(params["cursor"].as_str(), Some("client"));
         Ok(Self {
             width,
             height,
             fps,
             bitrate_kbps,
+            client_cursor,
         })
     }
+}
+
+/// Builds a `screen.cursor` event message with normalised 0..1 coordinates for `stream_gen`.
+#[cfg(any(target_os = "macos", test))]
+pub fn cursor_event(stream_gen: u16, x: f64, y: f64, visible: bool) -> Value {
+    let norm = |v: f64| {
+        let c = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (c * 10_000.0).round() / 10_000.0
+    };
+    json!({
+        "type": "screen.cursor",
+        "data": {
+            "streamGen": stream_gen,
+            "x": norm(x),
+            "y": norm(y),
+            "visible": visible,
+        }
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -257,8 +283,10 @@ mod macos {
             max_height: u32,
             fps: u32,
             bitrate_kbps: u32,
+            shows_cursor: bool,
             on_frame: extern "C" fn(*mut c_void, *const u8, usize, bool, u16, u16, u64),
             on_state: extern "C" fn(*mut c_void, i32, *const c_char),
+            on_cursor: Option<extern "C" fn(*mut c_void, f64, f64, bool)>,
             ctx: *mut c_void,
             out_width: *mut u16,
             out_height: *mut u16,
@@ -426,6 +454,16 @@ mod macos {
         }
     }
 
+    extern "C" fn on_cursor(ctx: *mut c_void, x: f64, y: f64, visible: bool) {
+        if ctx.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ctx as *const CallbackCtx) };
+        let _ = ctx
+            .json_tx
+            .send(cursor_event(ctx.stream_gen, x, y, visible));
+    }
+
     pub struct NativeStream {
         handle: *mut c_void,
         ctx: *mut CallbackCtx,
@@ -480,8 +518,14 @@ mod macos {
                     cfg.height,
                     cfg.fps,
                     cfg.bitrate_kbps,
+                    !cfg.client_cursor,
                     on_frame,
                     on_state,
+                    if cfg.client_cursor {
+                        Some(on_cursor)
+                    } else {
+                        None
+                    },
                     ctx as *mut c_void,
                     &mut out_w,
                     &mut out_h,
@@ -581,6 +625,7 @@ pub(crate) struct MockStartBehavior {
     pub drop_delay: Option<std::time::Duration>,
     pub terminal_state: i32,
     pub initial_idr: bool,
+    pub initial_cursor: Option<(f64, f64, bool)>,
 }
 
 #[cfg(test)]
@@ -592,6 +637,7 @@ impl MockStartBehavior {
             drop_delay: None,
             terminal_state: -1,
             initial_idr: false,
+            initial_cursor: None,
         }
     }
 }
@@ -641,6 +687,7 @@ pub struct ScreenSession {
     pub width: u16,
     pub height: u16,
     pub fps: u32,
+    pub client_cursor: bool,
     backend: Backend,
     _guard: StreamGuard,
 }
@@ -694,6 +741,11 @@ impl ScreenSession {
                 };
                 let _ = video_tx.try_send(idr.encode());
             }
+            if cfg.client_cursor
+                && let Some((cx, cy, vis)) = mock.initial_cursor
+            {
+                let _ = json_tx.send(cursor_event(stream_gen, cx, cy, vis));
+            }
             return Ok((
                 Self {
                     stream_id: uuid::Uuid::new_v4().to_string(),
@@ -702,6 +754,7 @@ impl ScreenSession {
                     width: cfg.width as u16,
                     height: cfg.height as u16,
                     fps: cfg.fps,
+                    client_cursor: cfg.client_cursor,
                     backend: Backend::Mock {
                         dropped: mock.dropped,
                         drop_delay: mock.drop_delay,
@@ -724,6 +777,7 @@ impl ScreenSession {
                     width,
                     height,
                     fps: cfg.fps,
+                    client_cursor: cfg.client_cursor,
                     backend: Backend::Mac(native),
                     _guard: guard,
                 },
@@ -775,14 +829,18 @@ impl ScreenSession {
     }
 
     pub fn start_result(&self) -> Value {
-        json!({
+        let mut res = json!({
             "streamId": self.stream_id,
             "streamGen": self.stream_gen,
             "codec": "h264",
             "width": self.width,
             "height": self.height,
             "fps": self.fps,
-        })
+        });
+        if self.client_cursor {
+            res["cursor"] = json!("client");
+        }
+        res
     }
 }
 
@@ -845,6 +903,21 @@ mod tests {
         assert_eq!(cfg.height, MIN_HEIGHT);
         assert_eq!(cfg.fps, MAX_FPS);
         assert_eq!(cfg.bitrate_kbps, MAX_BITRATE_KBPS);
+        assert!(!cfg.client_cursor);
+
+        let with_cursor = StreamConfig::parse(&json!({
+            "version": 1,
+            "cursor": "client"
+        }))
+        .unwrap();
+        assert!(with_cursor.client_cursor);
+
+        let embedded = StreamConfig::parse(&json!({
+            "version": 1,
+            "cursor": "embedded"
+        }))
+        .unwrap();
+        assert!(!embedded.client_cursor);
 
         let err = StreamConfig::parse(&json!({"version": 99})).unwrap_err();
         assert_eq!(
@@ -869,6 +942,21 @@ mod tests {
         let g3 = StreamGuard::acquire("cap-dev-3").unwrap();
         drop(g2);
         drop(g3);
+    }
+
+    #[test]
+    fn cursor_event_clamps_and_rounds_coordinates() {
+        let ev = cursor_event(5, 0.123456, 1.5, true);
+        assert_eq!(ev["type"], "screen.cursor");
+        assert_eq!(ev["data"]["streamGen"], 5);
+        assert_eq!(ev["data"]["x"], 0.1235);
+        assert_eq!(ev["data"]["y"], 1.0);
+        assert_eq!(ev["data"]["visible"], true);
+
+        let off = cursor_event(2, -0.2, f64::NAN, false);
+        assert_eq!(off["data"]["x"], 0.0);
+        assert_eq!(off["data"]["y"], 0.0);
+        assert_eq!(off["data"]["visible"], false);
     }
 
     #[cfg(target_os = "macos")]
