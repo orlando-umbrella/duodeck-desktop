@@ -11,6 +11,7 @@ mod inspector;
 mod install;
 mod knobs;
 mod model;
+mod screen;
 mod security;
 mod tiles;
 mod trust;
@@ -125,6 +126,7 @@ async fn main() -> Result<()> {
     apps::init(&base);
     input::warm();
     computer::accessibility(); // start the background sampler before any phone connects
+    screen::screen_recording(); // start the Screen Recording permission sampler
     let (tls, fingerprint) = security::certificate(&base).await?;
     security.set_fingerprint(&fingerprint)?;
     let plugins = Plugin::discover(&plugin_dir)?;
@@ -367,6 +369,8 @@ async fn phone_socket(
 ) {
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (video_tx, mut video_rx) = mpsc::channel::<Vec<u8>>(4);
+    let mut screen_stream: Option<screen::ScreenSession> = None;
     let session = uuid::Uuid::new_v4().to_string();
     let mut identity: Option<(String, String)> = None;
     let mut revoked = shared.lock().await.security.changed.subscribe();
@@ -403,6 +407,7 @@ async fn phone_socket(
             },
             _ = &mut idle => break,
             item = rx.recv() => match item { Some(v) => { if v["type"] == host::CLOSE_SIGNAL { let _ = sink.send(Message::Close(None)).await; break; } else if sink.send(Message::Text(v.to_string().into())).await.is_err() { break; } }, None => break },
+            Some(video) = video_rx.recv() => { if sink.send(Message::Binary(video.into())).await.is_err() { break; } },
             frame = source.next() => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let text = match frame { Some(Ok(Message::Text(text))) => text, Some(Ok(Message::Ping(p))) => { if sink.send(Message::Pong(p)).await.is_err() { break; } continue; }, Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => continue };
@@ -479,6 +484,55 @@ async fn phone_socket(
                     });
                     continue;
                 }
+                if kind == "screen.start" {
+                    let Some(id) = msg.get("id").cloned() else { continue };
+                    // Stop any previous stream before starting a new one.
+                    drop(screen_stream.take());
+                    match screen::StreamConfig::parse(&msg["params"]) {
+                        Ok(cfg) => {
+                            let vtx = video_tx.clone();
+                            let jtx = tx.clone();
+                            let started = tokio::task::spawn_blocking(move || {
+                                screen::ScreenSession::start(&cfg, vtx, jtx)
+                            })
+                            .await;
+                            match started {
+                                Ok(Ok(stream)) => {
+                                    let _ = tx.send(json!({"id":id,"ok":true,"result":stream.start_result()}));
+                                    screen_stream = Some(stream);
+                                }
+                                Ok(Err(e)) => {
+                                    let code = e.downcast_ref::<security::CodedError>().map_or("stream_failed", |c| c.code);
+                                    let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}}));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":"stream_failed","message":e.to_string()}}));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let code = e.downcast_ref::<security::CodedError>().map_or("invalid_request", |c| c.code);
+                            let _ = tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}}));
+                        }
+                    }
+                    continue;
+                }
+                if kind == "screen.stop" {
+                    drop(screen_stream.take());
+                    if let Some(id) = msg.get("id") {
+                        let _ = tx.send(json!({"id":id,"ok":true,"result":{"stopped":true}}));
+                    }
+                    continue;
+                }
+                if kind == "screen.keyframe" {
+                    if let Some(stream) = &screen_stream {
+                        stream.request_keyframe();
+                    }
+                    if let Some(id) = msg.get("id") {
+                        let _ = tx.send(json!({"id":id,"ok":true,"result":{"requested":true}}));
+                    }
+                    continue;
+                }
                 let result = if msg["type"] == "inspector.open" {
                     let mut host = shared.lock().await;
                     (|| -> Result<()> {
@@ -506,6 +560,7 @@ async fn phone_socket(
             }
         }
     }
+    drop(screen_stream);
     // A phone that vanishes while it holds a modifier would leave it down on the computer.
     if identity.is_some() {
         input::release_modifiers();

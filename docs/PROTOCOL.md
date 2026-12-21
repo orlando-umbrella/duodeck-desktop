@@ -238,7 +238,8 @@ Example `engine.info` result (icons may be embedded data URLs or null):
     }
   ],
   "builtins": [ { "uuid": "com.duodeck.computer.hotkey", "name": "Hotkey", "icon": null, "controllers": ["Keypad"], "available": true, "requiresAccessibility": true, "sensitive": false } ],
-  "permissions": { "accessibility": true }
+  "permissions": { "accessibility": true, "screenRecording": true },
+  "screen": { "version": 1, "codecs": ["h264"], "maxWidth": 1920, "maxHeight": 1200, "maxFps": 30 }
 }
 ```
 
@@ -861,6 +862,57 @@ directions and real plugin messaging, and checks invalid tokens and traversal.
 Counter sdpi components require network access to their upstream CDN. Both
 scripts use temporary plugin/settings directories, ephemeral ports, and reap
 their engine/plugin/browser processes. Neither runs Gradle or changes the app.
+
+## Screen streaming (v1)
+
+An authenticated phone can request a live video stream of the computer's main display over the existing
+paired, encrypted WebSocket connection (macOS only in v1; other OSes omit `screen` from `engine.info`
+and refuse `screen.start` with `unsupported_os`). Old phones ignore the new `engine.info` fields; new
+phones check `engine.info.screen.version` before sending `screen.start`.
+
+- **Capabilities (`engine.info`)**:
+  - `permissions.screenRecording` (boolean): whether Screen Recording permission is currently granted
+    (`CGPreflightScreenCaptureAccess` on macOS, sampled on a background thread so it never stalls the
+    socket loop).
+  - `screen`: `{ "version": 1, "codecs": ["h264"], "maxWidth": 1920, "maxHeight": 1200, "maxFps": 30 }`
+    on macOS (`null` or absent where unsupported).
+
+| Type | Direction | Payload |
+|---|---|---|
+| `screen.start` | phone → engine (request) | `{ "version": 1, "width": 1280, "height": 800, "fps": 30, "bitrateKbps": 4000, "codec": "h264" }` → `{ "streamId": "…", "codec": "h264", "width": 1280, "height": 800, "fps": 30 }`. Width and height are clamped to even integers within `320..1920` × `200..1200`, `fps` within `5..30`, `bitrateKbps` within `500..12000`. Starting a new stream on a session replaces any previous stream for that session. Cursor is included in the capture. |
+| `screen.stop` | phone → engine (request) | `{}` → `{ "stopped": true }`. Idempotent. Disconnecting or revoking the phone also stops the stream immediately. |
+| `screen.keyframe` | phone → engine (request) | `{}` → `{ "requested": true }`. Asks the encoder to emit an H.264 IDR keyframe on the next captured frame. |
+| `screen.state` | engine → phone (event) | `{ "state": "streaming" \| "locked" \| "permission_required" \| "stopped" \| "error", "message": "optional" }`. Sent when stream state changes asynchronously (for example when the Mac locks or Screen Recording permission is revoked). |
+
+Error codes for `screen.start`: `unsupported_os`, `unsupported_version`, `unsupported_codec`,
+`screen_recording_required`, `screen_locked`, `stream_failed`. The macOS lock and login screens cannot
+be captured by ScreenCaptureKit; when locked at start time the engine returns `screen_locked`, and if
+locked mid-stream it stops capture and emits `screen.state` with `"state": "locked"`.
+
+### Binary video frames
+
+Video frames are sent as **WebSocket Binary messages** on the same TLS socket so frames avoid base64
+and JSON overhead. Each binary message has a fixed 16-byte big-endian header followed by the encoded
+H.264 Annex-B access unit:
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| `0` | 1 | `magic` | `0x44` (`'D'`) |
+| `1` | 1 | `kind` | `0x01` (video frame, protocol v1) |
+| `2` | 1 | `flags` | Bit `0` (`0x01`): keyframe (IDR); SPS and PPS NALUs are prepended in the payload |
+| `3` | 1 | `codec` | `0x01` (H.264 Annex-B with `00 00 00 01` start codes) |
+| `4` | 2 | `width` | Encoded frame width in pixels (`u16` big-endian) |
+| `6` | 2 | `height` | Encoded frame height in pixels (`u16` big-endian) |
+| `8` | 8 | `ptsUs` | Presentation timestamp in microseconds (`u64` big-endian) |
+| `16` | N | `payload` | H.264 Annex-B NAL units (`00 00 00 01` prefixed). Keyframes carry SPS, PPS, and IDR slices. |
+
+To keep latency low and never starve deck key or pointer events, video frames travel on a small
+bounded queue per phone session. If the network backs up, non-keyframes are dropped and the engine
+automatically requests a fresh keyframe once the queue clears.
+
+The loopback desktop control socket (`/control`) also reports `"screenRecording": <bool>` in `status`
+and accepts `{ "type": "screen-recording-prompt" }` to trigger macOS's Screen Recording permission
+request from the engine process.
 
 ## Planned (not built yet)
 

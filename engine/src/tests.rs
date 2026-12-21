@@ -1904,3 +1904,103 @@ fn update_check_is_handed_to_a_running_app_once_and_reports_versions() {
     assert_eq!(reply["updating"], false);
     assert!(host.desktop_poll(None, None));
 }
+
+#[tokio::test]
+async fn screen_stream_protocol_advertises_capability_and_handles_lifecycle() {
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn send_recv(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: Value,
+    ) -> Value {
+        ws.send(ClientMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let want_id = msg.get("id").cloned();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+            if want_id.is_none() || v.get("id") == want_id.as_ref() {
+                return v;
+            }
+        }
+    }
+
+    // 1. Unauthenticated screen.start is rejected.
+    let mut unauth = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    let resp = send_recv(
+        &mut unauth,
+        json!({"id": 1, "type": "screen.start", "params": {"version": 1}}),
+    )
+    .await;
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "unauthorized");
+
+    // 2. Authenticated session sees screen capability + screenRecording permission in engine.info.
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    let hello = send_recv(
+        &mut ws,
+        json!({"id": 1, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-1", "deviceName": "Test Duo", "token": "ignored-in-fixture"}}),
+    )
+    .await;
+    assert_eq!(hello["ok"], true);
+
+    let info = send_recv(&mut ws, json!({"id": 2, "type": "engine.info", "params": {}})).await;
+    assert_eq!(info["ok"], true);
+    assert!(info["result"]["permissions"]["screenRecording"].is_boolean());
+    if cfg!(target_os = "macos") {
+        assert_eq!(info["result"]["screen"]["version"], 1);
+        assert_eq!(info["result"]["screen"]["codecs"], json!(["h264"]));
+    } else {
+        assert!(info["result"]["screen"].is_null());
+    }
+
+    // 3. Version and codec validation work over the wire.
+    let bad_ver = send_recv(
+        &mut ws,
+        json!({"id": 3, "type": "screen.start", "params": {"version": 99}}),
+    )
+    .await;
+    assert_eq!(bad_ver["ok"], false);
+    assert_eq!(bad_ver["error"]["code"], "unsupported_version");
+
+    let bad_codec = send_recv(
+        &mut ws,
+        json!({"id": 4, "type": "screen.start", "params": {"version": 1, "codec": "av1"}}),
+    )
+    .await;
+    assert_eq!(bad_codec["ok"], false);
+    assert_eq!(bad_codec["error"]["code"], "unsupported_codec");
+
+    // 4. screen.stop and screen.keyframe are idempotent and succeed cleanly.
+    let stop = send_recv(&mut ws, json!({"id": 5, "type": "screen.stop", "params": {}})).await;
+    assert_eq!(stop["ok"], true);
+    assert_eq!(stop["result"]["stopped"], true);
+
+    let kf = send_recv(
+        &mut ws,
+        json!({"id": 6, "type": "screen.keyframe", "params": {}}),
+    )
+    .await;
+    assert_eq!(kf["ok"], true);
+    assert_eq!(kf["result"]["requested"], true);
+
+    server.abort();
+}
+
