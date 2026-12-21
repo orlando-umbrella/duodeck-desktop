@@ -47,7 +47,10 @@ fn main() {
         .arg(&obj)
         .status()
         .expect("failed to invoke C/ObjC compiler");
-    assert!(status.success(), "{cc} failed to compile src/screen_macos.m");
+    assert!(
+        status.success(),
+        "{cc} failed to compile src/screen_macos.m"
+    );
 
     let status = Command::new("ar")
         .args(["rcs"])

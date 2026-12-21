@@ -479,7 +479,12 @@ async fn phone_socket(
                 Some(sgen) = recovery_rx.recv() => ScreenCmd::PollRecovery(sgen),
             };
             match cmd {
-                ScreenCmd::Start { sgen, id, cfg, device } => {
+                ScreenCmd::Start {
+                    sgen,
+                    id,
+                    cfg,
+                    device,
+                } => {
                     let _ = worker_swap_tx.send(None);
                     if let Some(old) = current.take() {
                         drop_serialized(old).await;
@@ -509,15 +514,21 @@ async fn phone_socket(
                                 let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":"cancelled","message":"screen start superseded"}}));
                             } else if let Some((code, msg)) = stream.terminal_error() {
                                 let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
-                                let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":msg}}));
+                                let _ = worker_tx.send(
+                                    json!({"id":id,"ok":false,"error":{"code":code,"message":msg}}),
+                                );
                             } else {
-                                let _ = worker_tx.send(json!({"id":id,"ok":true,"result":stream.start_result()}));
+                                let _ = worker_tx.send(
+                                    json!({"id":id,"ok":true,"result":stream.start_result()}),
+                                );
                                 let _ = worker_swap_tx.send(Some((sgen, video_rx)));
                                 current = Some(stream);
                             }
                         }
                         Err(e) => {
-                            let code = e.downcast_ref::<security::CodedError>().map_or("stream_failed", |c| c.code);
+                            let code = e
+                                .downcast_ref::<security::CodedError>()
+                                .map_or("stream_failed", |c| c.code);
                             let _ = worker_tx.send(json!({"id":id,"ok":false,"error":{"code":code,"message":e.to_string()}}));
                         }
                     }
@@ -528,7 +539,8 @@ async fn phone_socket(
                         drop_serialized(old).await;
                     }
                     if let Some(id) = id {
-                        let _ = worker_tx.send(json!({"id":id,"ok":true,"result":{"stopped":true}}));
+                        let _ =
+                            worker_tx.send(json!({"id":id,"ok":true,"result":{"stopped":true}}));
                     }
                 }
                 ScreenCmd::Keyframe => {
@@ -771,7 +783,7 @@ async fn phone_socket(
     {
         writer_task.abort();
     }
-    let _ = screen_worker;
+    drop(screen_worker); // detached on purpose: it drops any session in spawn_blocking
     // A phone that vanishes while it holds a modifier would leave it down on the computer.
     if identity.is_some() {
         input::release_modifiers();

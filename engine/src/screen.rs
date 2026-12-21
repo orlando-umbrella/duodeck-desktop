@@ -3,7 +3,7 @@
 //! Video frames are encoded as Annex-B H.264 access units and framed in a 20-byte big-endian
 //! binary WebSocket header (see `docs/PROTOCOL.md`, "Screen streaming (v1)").
 use crate::{host::Sender, security::CodedError};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -62,7 +62,10 @@ impl StreamGuard {
     fn acquire(device_id: &str) -> Result<Self> {
         let mut active = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         if active.contains(device_id) {
-            return Err(coded("busy", "a screen stream is already active for this device"));
+            return Err(coded(
+                "busy",
+                "a screen stream is already active for this device",
+            ));
         }
         if active.len() >= MAX_CONCURRENT_STREAMS {
             return Err(coded("busy", "too many screen streams active"));
@@ -117,7 +120,9 @@ pub struct StreamConfig {
 
 impl StreamConfig {
     pub fn parse(params: &Value) -> Result<Self> {
-        let version = params["version"].as_u64().unwrap_or(PROTOCOL_VERSION as u64);
+        let version = params["version"]
+            .as_u64()
+            .unwrap_or(PROTOCOL_VERSION as u64);
         if version != PROTOCOL_VERSION as u64 {
             return Err(coded(
                 "unsupported_version",
@@ -135,7 +140,11 @@ impl StreamConfig {
             let clamped = (val as u32).clamp(lo, hi);
             clamped & !1
         };
-        let width = clamp_even(params["width"].as_u64().unwrap_or(1280), MIN_WIDTH, MAX_WIDTH);
+        let width = clamp_even(
+            params["width"].as_u64().unwrap_or(1280),
+            MIN_WIDTH,
+            MAX_WIDTH,
+        );
         let height = clamp_even(
             params["height"].as_u64().unwrap_or(800),
             MIN_HEIGHT,
@@ -182,15 +191,16 @@ impl VideoFrame {
         out
     }
 
+    #[cfg(test)] // the engine only encodes; tests decode to check the header
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER_LEN {
-            bail!("video frame shorter than {HEADER_LEN}-byte header");
+            anyhow::bail!("video frame shorter than {HEADER_LEN}-byte header");
         }
         if bytes[0] != VIDEO_MAGIC {
-            bail!("unexpected video frame magic: 0x{:02x}", bytes[0]);
+            anyhow::bail!("unexpected video frame magic: 0x{:02x}", bytes[0]);
         }
         if bytes[1] != VIDEO_KIND_V1 {
-            bail!("unsupported video frame kind: {}", bytes[1]);
+            anyhow::bail!("unsupported video frame kind: {}", bytes[1]);
         }
         Ok(Self {
             flags: bytes[2],
@@ -267,13 +277,20 @@ mod macos {
     /// Background sampler so `CGPreflightScreenCaptureAccess` never runs on a socket loop.
     pub fn permission() -> bool {
         SAMPLER.call_once(|| {
-            SCREEN_RECORDING.store(unsafe { duodeck_screen_permission_check() }, Ordering::Relaxed);
+            SCREEN_RECORDING.store(
+                unsafe { duodeck_screen_permission_check() },
+                Ordering::Relaxed,
+            );
             std::thread::Builder::new()
                 .name("screen-perm".into())
-                .spawn(|| loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    SCREEN_RECORDING
-                        .store(unsafe { duodeck_screen_permission_check() }, Ordering::Relaxed);
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        SCREEN_RECORDING.store(
+                            unsafe { duodeck_screen_permission_check() },
+                            Ordering::Relaxed,
+                        );
+                    }
                 })
                 .ok();
         });
@@ -380,7 +397,10 @@ mod macos {
         let msg = if message.is_null() {
             None
         } else {
-            unsafe { CStr::from_ptr(message) }.to_str().ok().map(str::to_owned)
+            unsafe { CStr::from_ptr(message) }
+                .to_str()
+                .ok()
+                .map(str::to_owned)
         };
         if state != 0 {
             ctx.terminal_state.store(state, Ordering::Release);
@@ -389,7 +409,9 @@ mod macos {
         if let Some(m) = msg {
             data["message"] = json!(m);
         }
-        let _ = ctx.json_tx.send(json!({ "type": "screen.state", "data": data }));
+        let _ = ctx
+            .json_tx
+            .send(json!({ "type": "screen.state", "data": data }));
         if state != 0 {
             let _ = ctx.dead_tx.send(ctx.stream_gen);
         }
@@ -426,10 +448,7 @@ mod macos {
                 ));
             }
             if is_locked() {
-                return Err(coded(
-                    "screen_locked",
-                    "Unlock the Mac to view its screen",
-                ));
+                return Err(coded("screen_locked", "Unlock the Mac to view its screen"));
             }
 
             let ctx = Box::into_raw(Box::new(CallbackCtx {
