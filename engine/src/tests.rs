@@ -2171,6 +2171,7 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
             drop_delay: Some(std::time::Duration::from_millis(120)),
             terminal_state: -1,
             initial_idr: true,
+            initial_cursor: None,
         }),
     );
     ws.send(ClientMessage::Text(
@@ -2211,6 +2212,7 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
             drop_delay: None,
             terminal_state: -1,
             initial_idr: true,
+            initial_cursor: None,
         }),
     );
     ws.send(ClientMessage::Text(
@@ -2269,6 +2271,7 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
             drop_delay: None,
             terminal_state: -1,
             initial_idr: false,
+            initial_cursor: None,
         }),
     );
     ws.send(ClientMessage::Text(
@@ -2301,6 +2304,7 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
             drop_delay: None,
             terminal_state: 1, // locked
             initial_idr: false,
+            initial_cursor: None,
         }),
     );
     ws.send(ClientMessage::Text(
@@ -2329,6 +2333,7 @@ async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() 
             drop_delay: None,
             terminal_state: -1,
             initial_idr: true,
+            initial_cursor: None,
         }),
     );
     ws.send(ClientMessage::Text(
@@ -2419,6 +2424,7 @@ async fn cross_socket_reconnect_waits_for_prior_teardown_without_busy() {
             drop_delay: Some(std::time::Duration::from_millis(150)),
             terminal_state: -1,
             initial_idr: false,
+            initial_cursor: None,
         }),
     );
     let mut ws1 = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
@@ -2469,6 +2475,122 @@ async fn cross_socket_reconnect_waits_for_prior_teardown_without_busy() {
     while !d2.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(d2.load(Ordering::SeqCst));
+    server.abort();
+}
+
+#[tokio::test]
+async fn screen_start_cursor_opt_in_and_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    let _screen_lock = screen::SCREEN_TEST_LOCK.lock().await;
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn send_recv_with_events(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: Value,
+    ) -> (Value, Vec<Value>) {
+        ws.send(ClientMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let want_id = msg.get("id").cloned();
+        let mut events = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let ClientMessage::Text(t) = frame {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if want_id.is_some() && v.get("id") == want_id.as_ref() {
+                    return (v, events);
+                }
+                events.push(v);
+            }
+        }
+    }
+
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    let (hello, _) = send_recv_with_events(
+        &mut ws,
+        json!({"id": 1, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-cursor", "deviceName": "Test Duo", "token": "ignored"}}),
+    )
+    .await;
+    assert_eq!(hello["ok"], true);
+
+    // 1. Without "cursor" field: engine behaves as before (no "cursor" in reply, no screen.cursor event).
+    let d1 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(
+        "dev-cursor",
+        Some(screen::MockStartBehavior {
+            initial_cursor: Some((0.25, 0.75, true)),
+            ..screen::MockStartBehavior::simple(d1.clone())
+        }),
+    );
+    let (r1, ev1) = send_recv_with_events(
+        &mut ws,
+        json!({"id": 2, "type": "screen.start", "params": {"version": 1}}),
+    )
+    .await;
+    assert_eq!(r1["ok"], true);
+    assert!(r1["result"].get("cursor").is_none());
+    assert!(
+        ev1.iter().all(|e| e["type"] != "screen.cursor"),
+        "embedded cursor mode must not emit screen.cursor"
+    );
+
+    // 2. With "cursor": "client": engine announces "cursor": "client" and emits screen.cursor with matching streamGen.
+    let d2 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(
+        "dev-cursor",
+        Some(screen::MockStartBehavior {
+            initial_cursor: Some((0.42, 0.31, true)),
+            ..screen::MockStartBehavior::simple(d2.clone())
+        }),
+    );
+    let (r2, mut ev2) = send_recv_with_events(
+        &mut ws,
+        json!({"id": 3, "type": "screen.start", "params": {"version": 1, "cursor": "client"}}),
+    )
+    .await;
+    screen::set_mock_start_hook("dev-cursor", None);
+    assert_eq!(r2["ok"], true);
+    assert_eq!(r2["result"]["cursor"], "client");
+    let gen2 = r2["result"]["streamGen"].as_u64().unwrap();
+    if !ev2.iter().any(|e| e["type"] == "screen.cursor")
+        && let Ok(Some(Ok(ClientMessage::Text(t)))) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), ws.next()).await
+    {
+        ev2.push(serde_json::from_str(&t).unwrap());
+    }
+    let cursor = ev2
+        .iter()
+        .find(|e| e["type"] == "screen.cursor")
+        .expect("expected screen.cursor event in client cursor mode");
+    assert_eq!(cursor["data"]["streamGen"], gen2);
+    assert_eq!(cursor["data"]["x"], 0.42);
+    assert_eq!(cursor["data"]["y"], 0.31);
+    assert_eq!(cursor["data"]["visible"], true);
+
+    let (stop, _) = send_recv_with_events(
+        &mut ws,
+        json!({"id": 4, "type": "screen.stop", "params": {}}),
+    )
+    .await;
+    assert_eq!(stop["ok"], true);
     assert!(d2.load(Ordering::SeqCst));
     server.abort();
 }
