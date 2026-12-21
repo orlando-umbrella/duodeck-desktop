@@ -5,12 +5,11 @@
 use crate::{host::Sender, security::CodedError};
 use anyhow::Result;
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex},
 };
 use tokio::sync::mpsc;
 
@@ -235,7 +234,10 @@ mod macos {
     use super::*;
     use std::{
         ffi::{CStr, c_char, c_void},
-        sync::Once,
+        sync::{
+            Once,
+            atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering},
+        },
     };
 
     unsafe extern "C" {
@@ -618,6 +620,9 @@ enum Backend {
         drop_delay: Option<std::time::Duration>,
         terminal_state: i32,
     },
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    #[allow(dead_code)]
+    Unsupported,
 }
 
 /// Active screen stream owned by one phone WebSocket session.
@@ -636,16 +641,19 @@ pub struct ScreenSession {
 impl Drop for ScreenSession {
     fn drop(&mut self) {
         #[cfg(test)]
-        if let Backend::Mock {
-            dropped,
-            drop_delay,
-            ..
-        } = &self.backend
-        {
-            if let Some(d) = drop_delay {
-                std::thread::sleep(*d);
+        match &self.backend {
+            Backend::Mock {
+                dropped,
+                drop_delay,
+                ..
+            } => {
+                if let Some(d) = drop_delay {
+                    std::thread::sleep(*d);
+                }
+                dropped.store(true, Ordering::SeqCst);
             }
-            dropped.store(true, Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            Backend::Mac(_) => {}
         }
     }
 }
@@ -717,7 +725,7 @@ impl ScreenSession {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (video_tx, video_rx, json_tx, dead_tx, guard);
+            let _ = (stream_gen, cfg, video_tx, video_rx, json_tx, dead_tx, guard);
             Err(coded(
                 "unsupported_os",
                 "screen streaming is only available on macOS",
@@ -731,6 +739,8 @@ impl ScreenSession {
             Backend::Mac(native) => native.request_keyframe(),
             #[cfg(test)]
             Backend::Mock { .. } => {}
+            #[cfg(all(not(target_os = "macos"), not(test)))]
+            Backend::Unsupported => {}
         }
     }
 
@@ -740,6 +750,8 @@ impl ScreenSession {
             Backend::Mac(native) => native.poll_recovery(),
             #[cfg(test)]
             Backend::Mock { .. } => {}
+            #[cfg(all(not(target_os = "macos"), not(test)))]
+            Backend::Unsupported => {}
         }
     }
 
@@ -749,6 +761,8 @@ impl ScreenSession {
             Backend::Mac(native) => native.terminal_state(),
             #[cfg(test)]
             Backend::Mock { terminal_state, .. } => *terminal_state,
+            #[cfg(all(not(target_os = "macos"), not(test)))]
+            Backend::Unsupported => -1,
         };
         terminal_error_for(state)
     }
