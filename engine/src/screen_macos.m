@@ -353,11 +353,17 @@ static void fit_dimensions(size_t srcW, size_t srcH, uint32_t maxW, uint32_t max
     if (atomic_load(&_stopped) || !_encoder || !pixelBuffer) {
         return;
     }
-    CMTime duration = CMTimeMake(1, _fps);
-    NSDictionary *frameProps = nil;
-    if (forceKey || atomic_exchange(&_forceKeyframe, false)) {
-        frameProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+    // Keep PTS strictly monotonic even when requestKeyframe re-encodes the last buffer.
+    if (CMTIME_IS_VALID(_lastPts) && (!CMTIME_IS_VALID(pts) || CMTimeCompare(pts, _lastPts) <= 0)) {
+        pts = CMTimeAdd(_lastPts, CMTimeMake(1, 1000000));
     }
+    _lastPts = pts;
+    CMTime duration = CMTimeMake(1, _fps);
+    // Always consume `_forceKeyframe` so a forced keyframe never triggers a second consecutive IDR.
+    BOOL key = atomic_exchange(&_forceKeyframe, false) || forceKey;
+    NSDictionary *frameProps = key
+        ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
+        : nil;
     VTCompressionSessionEncodeFrame(
         _encoder,
         pixelBuffer,
@@ -399,7 +405,6 @@ static void fit_dimensions(size_t srcW, size_t srcH, uint32_t maxW, uint32_t max
         CVPixelBufferRelease(_lastPixelBuffer);
     }
     _lastPixelBuffer = CVPixelBufferRetain(pixelBuffer);
-    _lastPts = pts;
 
     [self encodePixelBufferOnQueue:pixelBuffer pts:pts forceKey:NO];
 }
@@ -434,9 +439,8 @@ static void fit_dimensions(size_t srcW, size_t srcH, uint32_t maxW, uint32_t max
             return;
         }
         CMTime nextPts = CMTIME_IS_VALID(self->_lastPts)
-            ? CMTimeAdd(self->_lastPts, CMTimeMake(1, self->_fps))
+            ? CMTimeAdd(self->_lastPts, CMTimeMake(1, 1000000))
             : CMTimeMake(0, self->_fps);
-        self->_lastPts = nextPts;
         [self encodePixelBufferOnQueue:self->_lastPixelBuffer pts:nextPts forceKey:YES];
     });
 }
@@ -503,147 +507,149 @@ void *duodeck_screen_start(
             write_err(err_buf, err_len, @"ScreenCaptureKit is unavailable on this macOS version");
             return NULL;
         }
+        @autoreleasepool {
+            if (!duodeck_screen_permission_check()) {
+                write_err(err_buf, err_len, @"Screen Recording permission is required");
+                return NULL;
+            }
+            if (duodeck_screen_is_locked()) {
+                write_err(err_buf, err_len, @"Mac screen is locked");
+                return NULL;
+            }
+
+            __block SCShareableContent *content = nil;
+            __block NSError *contentErr = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *c, NSError *err) {
+                content = c;
+                contentErr = err;
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+                write_err(err_buf, err_len, @"Timed out querying displays");
+                return NULL;
+            }
+            if (contentErr || !content || content.displays.count == 0) {
+                write_err(err_buf, err_len, contentErr ? contentErr.localizedDescription : @"No display available");
+                return NULL;
+            }
+
+            CGDirectDisplayID mainID = CGMainDisplayID();
+            SCDisplay *display = content.displays.firstObject;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == mainID) {
+                    display = d;
+                    break;
+                }
+            }
+
+            uint16_t encW = 0, encH = 0;
+            fit_dimensions((size_t)display.width, (size_t)display.height, max_width, max_height, &encW, &encH);
+
+            DuoDeckScreenCapture *cap = [[DuoDeckScreenCapture alloc] init];
+            cap->_queue = dispatch_queue_create("com.duodeck.screen.capture", DISPATCH_QUEUE_SERIAL);
+            cap->_cbLock = OS_UNFAIR_LOCK_INIT;
+            cap->_cbLive = true;
+            cap->_onFrame = on_frame;
+            cap->_onState = on_state;
+            cap->_ctx = ctx;
+            cap->_width = encW;
+            cap->_height = encH;
+            cap->_fps = (int32_t)fps;
+            cap->_bitrateKbps = (int32_t)bitrate_kbps;
+            cap->_lastPixelBuffer = NULL;
+            cap->_lastPts = kCMTimeInvalid;
+            atomic_init(&cap->_forceKeyframe, true);
+            atomic_init(&cap->_stopped, false);
+
+            OSStatus encStatus = noErr;
+            cap->_encoder = create_h264_encoder(
+                (int32_t)encW,
+                (int32_t)encH,
+                (int32_t)fps,
+                (int32_t)bitrate_kbps,
+                encoder_output_cb,
+                (__bridge void *)cap,
+                &encStatus
+            );
+            if (!cap->_encoder) {
+                write_err(err_buf, err_len, [NSString stringWithFormat:@"VideoToolbox encoder failed (%d)", (int)encStatus]);
+                return NULL;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = encW;
+            cfg.height = encH;
+            cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            cfg.showsCursor = YES;
+            cfg.queueDepth = 3;
+            cfg.scalesToFit = YES;
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
+            NSError *addErr = nil;
+            if (![stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:cap->_queue error:&addErr]) {
+                [cap stopCapture];
+                write_err(err_buf, err_len, addErr ? addErr.localizedDescription : @"Failed to attach stream output");
+                return NULL;
+            }
+
+            // Install `_stream` and `_lockTimer` on `_queue` BEFORE starting capture so
+            // `didStopWithError:` can never race with ivar initialization (B1/N8).
+            dispatch_sync(cap->_queue, ^{
+                cap->_stream = stream;
+                dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cap->_queue);
+                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
+                __weak DuoDeckScreenCapture *weakCap = cap;
+                dispatch_source_set_event_handler(timer, ^{
+                    DuoDeckScreenCapture *strongCap = weakCap;
+                    if (!strongCap || atomic_load(&strongCap->_stopped)) return;
+                    if (duodeck_screen_is_locked()) {
+                        if (!atomic_exchange(&strongCap->_stopped, true)) {
+                            if (strongCap->_lockTimer) {
+                                dispatch_source_cancel(strongCap->_lockTimer);
+                                strongCap->_lockTimer = nil;
+                            }
+                            emit_state(strongCap, STATE_LOCKED, "Mac screen is locked");
+                            SCStream *s = strongCap->_stream;
+                            strongCap->_stream = nil;
+                            if (s) {
+                                [s stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {}];
+                            }
+                        }
+                    }
+                });
+                cap->_lockTimer = timer;
+                dispatch_resume(timer);
+            });
+
+            __block NSError *startErr = nil;
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable err) {
+                startErr = err;
+                dispatch_semaphore_signal(startSem);
+            }];
+            if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+                [cap stopCapture];
+                write_err(err_buf, err_len, @"Timed out starting screen capture");
+                return NULL;
+            }
+            if (startErr) {
+                [cap stopCapture];
+                write_err(err_buf, err_len, startErr.localizedDescription);
+                return NULL;
+            }
+
+            if (out_width) *out_width = encW;
+            if (out_height) *out_height = encH;
+            return (void *)CFBridgingRetain(cap);
+        }
     } else {
         write_err(err_buf, err_len, @"ScreenCaptureKit requires macOS 12.3 or later");
         return NULL;
-    }
-
-    @autoreleasepool {
-        if (!duodeck_screen_permission_check()) {
-            write_err(err_buf, err_len, @"Screen Recording permission is required");
-            return NULL;
-        }
-        if (duodeck_screen_is_locked()) {
-            write_err(err_buf, err_len, @"Mac screen is locked");
-            return NULL;
-        }
-
-        __block SCShareableContent *content = nil;
-        __block NSError *contentErr = nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:YES
-                                                     completionHandler:^(SCShareableContent *c, NSError *err) {
-            content = c;
-            contentErr = err;
-            dispatch_semaphore_signal(sem);
-        }];
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
-            write_err(err_buf, err_len, @"Timed out querying displays");
-            return NULL;
-        }
-        if (contentErr || !content || content.displays.count == 0) {
-            write_err(err_buf, err_len, contentErr ? contentErr.localizedDescription : @"No display available");
-            return NULL;
-        }
-
-        CGDirectDisplayID mainID = CGMainDisplayID();
-        SCDisplay *display = content.displays.firstObject;
-        for (SCDisplay *d in content.displays) {
-            if (d.displayID == mainID) {
-                display = d;
-                break;
-            }
-        }
-
-        uint16_t encW = 0, encH = 0;
-        fit_dimensions((size_t)display.width, (size_t)display.height, max_width, max_height, &encW, &encH);
-
-        DuoDeckScreenCapture *cap = [[DuoDeckScreenCapture alloc] init];
-        cap->_queue = dispatch_queue_create("com.duodeck.screen.capture", DISPATCH_QUEUE_SERIAL);
-        cap->_cbLock = OS_UNFAIR_LOCK_INIT;
-        cap->_cbLive = true;
-        cap->_onFrame = on_frame;
-        cap->_onState = on_state;
-        cap->_ctx = ctx;
-        cap->_width = encW;
-        cap->_height = encH;
-        cap->_fps = (int32_t)fps;
-        cap->_bitrateKbps = (int32_t)bitrate_kbps;
-        cap->_lastPixelBuffer = NULL;
-        cap->_lastPts = kCMTimeInvalid;
-        atomic_init(&cap->_forceKeyframe, true);
-        atomic_init(&cap->_stopped, false);
-
-        OSStatus encStatus = noErr;
-        cap->_encoder = create_h264_encoder(
-            (int32_t)encW,
-            (int32_t)encH,
-            (int32_t)fps,
-            (int32_t)bitrate_kbps,
-            encoder_output_cb,
-            (__bridge void *)cap,
-            &encStatus
-        );
-        if (!cap->_encoder) {
-            write_err(err_buf, err_len, [NSString stringWithFormat:@"VideoToolbox encoder failed (%d)", (int)encStatus]);
-            return NULL;
-        }
-
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-        cfg.width = encW;
-        cfg.height = encH;
-        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        cfg.showsCursor = YES;
-        cfg.queueDepth = 3;
-        cfg.scalesToFit = YES;
-
-        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
-        NSError *addErr = nil;
-        if (![stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:cap->_queue error:&addErr]) {
-            [cap stopCapture];
-            write_err(err_buf, err_len, addErr ? addErr.localizedDescription : @"Failed to attach stream output");
-            return NULL;
-        }
-        cap->_stream = stream;
-
-        __block NSError *startErr = nil;
-        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
-        [stream startCaptureWithCompletionHandler:^(NSError * _Nullable err) {
-            startErr = err;
-            dispatch_semaphore_signal(startSem);
-        }];
-        if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
-            [cap stopCapture];
-            write_err(err_buf, err_len, @"Timed out starting screen capture");
-            return NULL;
-        }
-        if (startErr) {
-            [cap stopCapture];
-            write_err(err_buf, err_len, startErr.localizedDescription);
-            return NULL;
-        }
-
-        // Watch for macOS lock/login screen transitions on `_queue` so ivar access is serialized.
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cap->_queue);
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
-        __weak DuoDeckScreenCapture *weakCap = cap;
-        dispatch_source_set_event_handler(timer, ^{
-            DuoDeckScreenCapture *strongCap = weakCap;
-            if (!strongCap || atomic_load(&strongCap->_stopped)) return;
-            if (duodeck_screen_is_locked()) {
-                if (!atomic_exchange(&strongCap->_stopped, true)) {
-                    if (strongCap->_lockTimer) {
-                        dispatch_source_cancel(strongCap->_lockTimer);
-                        strongCap->_lockTimer = nil;
-                    }
-                    emit_state(strongCap, STATE_LOCKED, "Mac screen is locked");
-                    SCStream *s = strongCap->_stream;
-                    strongCap->_stream = nil;
-                    if (s) {
-                        [s stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {}];
-                    }
-                }
-            }
-        });
-        cap->_lockTimer = timer;
-        dispatch_resume(timer);
-
-        if (out_width) *out_width = encW;
-        if (out_height) *out_height = encH;
-        return (void *)CFBridgingRetain(cap);
     }
 }
 

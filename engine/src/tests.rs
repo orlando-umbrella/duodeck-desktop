@@ -2062,7 +2062,7 @@ async fn revoking_a_phone_closes_its_socket_and_drops_its_screen_stream() {
     assert_eq!(hello["ok"], true);
 
     let dropped = Arc::new(AtomicBool::new(false));
-    screen::set_mock_start_hook(Some(dropped.clone()));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior::simple(dropped.clone())));
     let started = send_recv(
         &mut ws,
         json!({"id": 3, "type": "screen.start", "params": {"version": 1}}),
@@ -2091,6 +2091,195 @@ async fn revoking_a_phone_closes_its_socket_and_drops_its_screen_stream() {
         matches!(next, None | Some(Ok(ClientMessage::Close(_))) | Some(Err(_))),
         "expected closed socket after revoke, got {next:?}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn screen_start_stop_serialization_cancelled_terminal_and_fresh_channel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    let (_dir, host) = fixture();
+    let shared = Arc::new(Mutex::new(host));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v0", get(phone_upgrade))
+        .with_state(shared.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn recv_json(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        want_id: u64,
+    ) -> (Value, Vec<Vec<u8>>) {
+        let mut bins = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                ClientMessage::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v.get("id").and_then(Value::as_u64) == Some(want_id) {
+                        return (v, bins);
+                    }
+                }
+                ClientMessage::Binary(b) => bins.push(b.to_vec()),
+                _ => {}
+            }
+        }
+    }
+
+    let mut ws = connect_async(format!("ws://{address}/v0")).await.unwrap().0;
+    ws.send(ClientMessage::Text(
+        json!({"id": 1, "type": "hello", "params": {"app": "test", "version": "0.1.0", "deviceId": "dev-n1", "deviceName": "Test Duo", "token": "ignored"}}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let (hello, _) = recv_json(&mut ws, 1).await;
+    assert_eq!(hello["ok"], true);
+
+    // N1 + N7: rapid start -> stop (with slow drop) -> start succeeds without "busy" and delivers the new stream's initial IDR.
+    let d1 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d1.clone(),
+        start_delay: None,
+        drop_delay: Some(std::time::Duration::from_millis(120)),
+        terminal_state: -1,
+        initial_idr: true,
+    }));
+    ws.send(ClientMessage::Text(
+        json!({"id": 10, "type": "screen.start", "params": {"version": 1}}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let (r1, mut bins1) = recv_json(&mut ws, 10).await;
+    assert_eq!(r1["ok"], true);
+    let gen1 = r1["result"]["streamGen"].as_u64().unwrap() as u16;
+    if bins1.is_empty() {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let ClientMessage::Binary(b) = frame {
+            bins1.push(b.to_vec());
+        }
+    }
+    assert!(!bins1.is_empty(), "N7: initial IDR from fresh channel should arrive");
+    let vf1 = screen::VideoFrame::decode(&bins1[0]).unwrap();
+    assert_eq!(vf1.stream_gen, gen1);
+    assert_eq!(vf1.flags & screen::FLAG_KEYFRAME, screen::FLAG_KEYFRAME);
+
+    // Immediately fire stop + start back-to-back while drop_delay (120 ms) is running.
+    let d2 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d2.clone(),
+        start_delay: None,
+        drop_delay: None,
+        terminal_state: -1,
+        initial_idr: true,
+    }));
+    ws.send(ClientMessage::Text(json!({"id": 11, "type": "screen.stop", "params": {}}).to_string().into()))
+        .await
+        .unwrap();
+    ws.send(ClientMessage::Text(json!({"id": 12, "type": "screen.start", "params": {"version": 1}}).to_string().into()))
+        .await
+        .unwrap();
+    let (stop_r, _) = recv_json(&mut ws, 11).await;
+    assert_eq!(stop_r["ok"], true);
+    assert!(d1.load(Ordering::SeqCst), "N1: previous stream dropped before next start");
+    let (r2, mut bins2) = recv_json(&mut ws, 12).await;
+    assert_eq!(r2["ok"], true, "N1: rapid restart must not fail with busy: {r2}");
+    let gen2 = r2["result"]["streamGen"].as_u64().unwrap() as u16;
+    assert!(gen2 > gen1);
+    if bins2.is_empty() {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let ClientMessage::Binary(b) = frame {
+            bins2.push(b.to_vec());
+        }
+    }
+    assert!(!bins2.is_empty(), "N7: second stream's initial IDR should arrive");
+    assert_eq!(screen::VideoFrame::decode(&bins2[0]).unwrap().stream_gen, gen2);
+
+    // N3a: superseded screen.start gets "cancelled" reply.
+    let d3 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d3.clone(),
+        start_delay: Some(std::time::Duration::from_millis(120)),
+        drop_delay: None,
+        terminal_state: -1,
+        initial_idr: false,
+    }));
+    ws.send(ClientMessage::Text(json!({"id": 13, "type": "screen.start", "params": {"version": 1}}).to_string().into()))
+        .await
+        .unwrap();
+    ws.send(ClientMessage::Text(json!({"id": 14, "type": "screen.stop", "params": {}}).to_string().into()))
+        .await
+        .unwrap();
+    let (r3, _) = recv_json(&mut ws, 13).await;
+    assert_eq!(r3["ok"], false);
+    assert_eq!(r3["error"]["code"], "cancelled");
+    let (r4, _) = recv_json(&mut ws, 14).await;
+    assert_eq!(r4["ok"], true);
+
+    // N3b: stream that enters locked terminal state before start completes returns screen_locked and drops cleanly.
+    let d4 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d4.clone(),
+        start_delay: None,
+        drop_delay: None,
+        terminal_state: 1, // locked
+        initial_idr: false,
+    }));
+    ws.send(ClientMessage::Text(json!({"id": 15, "type": "screen.start", "params": {"version": 1}}).to_string().into()))
+        .await
+        .unwrap();
+    let (r5, _) = recv_json(&mut ws, 15).await;
+    screen::set_mock_start_hook(None);
+    assert_eq!(r5["ok"], false);
+    assert_eq!(r5["error"]["code"], "screen_locked");
+    assert!(d4.load(Ordering::SeqCst), "N3: terminal stream dropped before returning error");
+
+    // N2: dedicated writer task never blocks input or revocation even while a stream is active.
+    let d5 = Arc::new(AtomicBool::new(false));
+    screen::set_mock_start_hook(Some(screen::MockStartBehavior {
+        dropped: d5.clone(),
+        start_delay: None,
+        drop_delay: None,
+        terminal_state: -1,
+        initial_idr: true,
+    }));
+    ws.send(ClientMessage::Text(json!({"id": 16, "type": "screen.start", "params": {"version": 1}}).to_string().into()))
+        .await
+        .unwrap();
+    let (r6, _) = recv_json(&mut ws, 16).await;
+    screen::set_mock_start_hook(None);
+    assert_eq!(r6["ok"], true);
+    // Ping + engine.info are answered promptly via prioritized control channel.
+    ws.send(ClientMessage::Ping(vec![1, 2, 3].into())).await.unwrap();
+    ws.send(ClientMessage::Text(json!({"id": 17, "type": "engine.info", "params": {}}).to_string().into()))
+        .await
+        .unwrap();
+    let (info, _) = recv_json(&mut ws, 17).await;
+    assert_eq!(info["ok"], true);
+
+    drop(ws);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !d5.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(d5.load(Ordering::SeqCst), "disconnect dropped active stream via screen_worker");
     server.abort();
 }
 
