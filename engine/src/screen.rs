@@ -22,10 +22,15 @@ fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
 }
 
 pub const PROTOCOL_VERSION: u32 = 1;
+#[cfg(any(target_os = "macos", test))]
 pub const VIDEO_MAGIC: u8 = 0x44; // 'D'
+#[cfg(any(target_os = "macos", test))]
 pub const VIDEO_KIND_V1: u8 = 0x01;
+#[cfg(any(target_os = "macos", test))]
 pub const FLAG_KEYFRAME: u8 = 0x01;
+#[cfg(any(target_os = "macos", test))]
 pub const CODEC_H264: u8 = 0x01;
+#[cfg(any(target_os = "macos", test))]
 pub const HEADER_LEN: usize = 20;
 
 pub const MIN_WIDTH: u32 = 320;
@@ -161,6 +166,7 @@ impl StreamConfig {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// One binary video frame sent over the phone WebSocket (20-byte BE header + Annex-B payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
@@ -174,6 +180,7 @@ pub struct VideoFrame {
     pub payload: Vec<u8>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl VideoFrame {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
