@@ -50,3 +50,45 @@ jobs:
       - name: The built engine starts, logs, answers its control endpoint and stops on quit
         if: always()
         run: node tools/windows-smoke.mjs target/debug/duodeck-engine.exe
+
+  tray:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: windows
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            windows
+            engine
+      - name: Build the tray app
+        run: cargo build --all-targets
+      - name: Keep the lock file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tray-cargo-lock
+          path: windows/Cargo.lock
+      - name: Format
+        if: always()
+        run: cargo fmt --check
+      - name: Clippy
+        if: always()
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        if: always()
+        run: cargo test
+      - name: The tray starts the engine, mints a pairing link and stops it
+        if: always()
+        run: |
+          (cd ../engine && cargo build --locked)
+          rm -rf "$RUNNER_TEMP/tray-check"
+          ./target/debug/duodeck-tray.exe --check --engine "$(pwd)/../engine/target/debug/duodeck-engine.exe" --data-dir "$(cygpath -w "$RUNNER_TEMP/tray-check")" --out check.txt
+          cat check.txt

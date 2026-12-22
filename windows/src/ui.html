@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
+<style>
+  :root { --bg:#16161a; --fg:#ececf1; --dim:#8b8b97; --line:#2a2a31; --accent:#ff8800; }
+  @media (prefers-color-scheme: light) { :root { --bg:#fafafa; --fg:#18181b; --dim:#6b6b76; --line:#e4e4e8; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 "Segoe UI Variable Text","Segoe UI",sans-serif; user-select:none; }
+  main { padding:24px 24px 16px; display:flex; flex-direction:column; align-items:center; gap:18px; }
+  #qr { width:232px; height:232px; border-radius:12px; overflow:hidden; background:#fff; display:grid; place-items:center; }
+  #qr svg { width:100%; height:100%; display:block; }
+  .hint { color:var(--dim); text-align:center; }
+  button { font:inherit; color:var(--accent); background:none; border:0; padding:4px 6px; cursor:pointer; border-radius:6px; }
+  button:hover { background:color-mix(in srgb, var(--accent) 14%, transparent); }
+  section { width:100%; display:flex; flex-direction:column; }
+  .row { display:flex; align-items:center; justify-content:space-between; padding:10px 0; border-top:1px solid var(--line); }
+  .row b { font-weight:600; }
+  .code { font:600 22px/1 "Cascadia Mono",Consolas,monospace; letter-spacing:.12em; color:var(--accent); }
+  footer { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
+  [hidden] { display:none !important; }
+</style>
+<main>
+  <div id="qr"></div>
+  <div class="hint" id="hint">Starting…</div>
+  <button id="copy" hidden>Copy link</button>
+  <section id="requests"></section>
+  <section id="phones"></section>
+</main>
+<footer id="version"></footer>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const send = (message) => window.ipc.postMessage(message);
+  let uri = null;
+  $("copy").onclick = () => { if (uri) navigator.clipboard.writeText(uri); };
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  window.render = (s) => {
+    uri = s.uri || null;
+    $("qr").innerHTML = s.qr || "";
+    $("copy").hidden = !uri;
+    $("hint").textContent =
+      s.state === "starting" ? "Starting…" :
+      s.state === "error" ? (s.error || "DuoDeck could not start.") :
+      s.paused ? "Pairing by code is paused." :
+      "Scan with the DuoDeck app on your phone";
+    $("requests").innerHTML = (s.pending || []).map((p) =>
+      `<div class="row"><div><b>${esc(p.name)}</b><br><span class="code">${esc(p.code)}</span></div><button data-cancel="${esc(p.id)}">Refuse</button></div>`).join("") +
+      (s.paused ? `<div class="row"><span>Phones may pair by code again</span><button data-resume>Allow</button></div>` : "");
+    $("phones").innerHTML = (s.devices || []).map((d) =>
+      `<div class="row"><b>${esc(d.name)}</b><button data-revoke="${esc(d.id)}">Remove</button></div>`).join("");
+    $("version").textContent = s.version ? `DuoDeck ${s.version}` : "";
+  };
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (t.dataset.revoke) send("revoke:" + t.dataset.revoke);
+    if (t.dataset.cancel) send("cancel:" + t.dataset.cancel);
+    if ("resume" in t.dataset) send("resume");
+  });
+</script>

@@ -1,0 +1,15 @@
+[package]
+name = "duodeck-tray"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/orlando-umbrella/duodeck-desktop"
+publish = false
+description = "The DuoDeck tray app for Windows: starts the engine, shows the pairing QR and the paired phones."
+
+[dependencies]
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+serde_json = "1"
+tao = "0.34"
+tray-icon = "0.21"
+wry = "0.53"
