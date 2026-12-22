@@ -138,15 +138,40 @@ const HOTKEY_KEYS: &[(u8, &str)] = &[
     (109, "F10"),
     (103, "F11"),
     (111, "F12"),
+    (115, "Home"),
+    (119, "End"),
+    (116, "Page up"),
+    (121, "Page down"),
+    (117, "Forward delete"),
 ];
+/// What a key is called on this computer: the macOS names, except where Windows prints something else on the keycap.
+fn key_label(name: &str) -> &str {
+    match (cfg!(windows), name) {
+        (true, "Return") => "Enter",
+        (true, "Delete") => "Backspace",
+        (true, "Forward delete") => "Delete",
+        _ => name,
+    }
+}
 /// The built-ins' settings and icons in the same declared form plugins use (`declared.rs`), so the phone
 /// can draw every form from data. Live tiles keep their own `value` kinds ("Live tile values"), so no
 /// built-in declares `Live`. Checked by a test: every entry parses and validates.
+/// The modifiers a hotkey offers. The values are the protocol's; Windows labels them as its keys are named:
+/// `command` is Ctrl there, `option` is Alt, and `windows` is the Windows key (`control` would repeat Ctrl).
+fn modifier_options() -> Value {
+    if cfg!(windows) {
+        json!([{"value":"command","label":"Ctrl"},{"value":"shift","label":"Shift"},
+            {"value":"option","label":"Alt"},{"value":"windows","label":"Windows"}])
+    } else {
+        json!([{"value":"command","label":"Command"},{"value":"shift","label":"Shift"},
+            {"value":"option","label":"Option"},{"value":"control","label":"Control"}])
+    }
+}
 static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Value>> =
     std::sync::LazyLock::new(|| {
         let keys: Vec<Value> = HOTKEY_KEYS
             .iter()
-            .map(|(code, name)| json!({"value": code, "label": name}))
+            .map(|(code, name)| json!({"value": code, "label": key_label(name)}))
             .collect();
         let mode = |options: &[(&str, &str)], default: &str| {
             json!({"key":"mode","type":"enum","label":"Mode","default":default,
@@ -173,9 +198,7 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
                 "hotkey",
                 json!({"Settings":[
                 {"key":"keyCode","type":"enum","label":"Key","required":true,"options":keys},
-                {"key":"modifiers","type":"enum","label":"Modifiers","multiple":true,"options":[
-                    {"value":"command","label":"Command"},{"value":"shift","label":"Shift"},
-                    {"value":"option","label":"Option"},{"value":"control","label":"Control"}]}
+                {"key":"modifiers","type":"enum","label":"Modifiers","multiple":true,"options":modifier_options()}
             ],"Icon":"keyboard"}),
             ),
             (
@@ -725,6 +748,7 @@ async fn execute_for(
                         Some("shift") => 1 << 17,
                         Some("option") => 1 << 19,
                         Some("control") => 1 << 18,
+                        Some("windows") if cfg!(windows) => 1 << 40,
                         _ => bail!("unknown modifier"),
                     };
                 }
@@ -1017,6 +1041,17 @@ mod screen_tests {
             HOTKEY_KEYS.len()
         );
         assert!(action("cpu")["duodeck"].get("live").is_none());
+    }
+    #[test]
+    fn the_hotkey_form_uses_this_computers_key_names() {
+        let values = |options: Value| -> Vec<String> {
+            options.as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap().to_owned()).collect()
+        };
+        let modifiers = values(modifier_options());
+        assert_eq!(modifiers.contains(&"windows".to_owned()), cfg!(windows));
+        assert_eq!(modifiers.contains(&"control".to_owned()), !cfg!(windows));
+        assert_eq!(key_label("Return"), if cfg!(windows) { "Enter" } else { "Return" });
+        assert_eq!(key_label("A"), "A");
     }
     #[test]
     fn screen_is_a_keypad_builtin() {
