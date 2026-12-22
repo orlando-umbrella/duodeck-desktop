@@ -10,6 +10,7 @@ on:
     paths:
       - "engine/**"
       - "plugins/**"
+      - "windows/**"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
 
