@@ -7,6 +7,7 @@ The Mac side of **DuoDeck**, a Stream Deck-style control surface where your phon
 - **Engine** (`engine/`, Rust): runs Elgato Stream Deck SDK plugins (Node.js or native executables, as each plugin's manifest declares) on your computer and serves the phone over your local network.
 - **Menu-bar app** (`engine/desktop/`, Swift/AppKit): shows the pairing QR, lists paired phones, manages start-at-login, Accessibility and updates.
 - **Packaging** (`engine/desktop/package.sh`, `appcast.sh`): builds the signed, notarized `DuoDeck.dmg` with the engine, Node and Sparkle inside.
+- **Windows** (`windows/`, Rust): the tray app and the MSIX package. See [docs/DESKTOP-DISTRIBUTION.md](docs/DESKTOP-DISTRIBUTION.md#windows).
 - **Catalogue** (`catalogue/`): the curated list of third-party plugins the phone can install.
 - **Protocol** ([docs/PROTOCOL.md](docs/PROTOCOL.md)): the phone-to-engine API. Anyone can write a client.
 

@@ -162,13 +162,23 @@ Steps 4 and 5 depend on macOS prompts; check them on a clean Mac with the notari
 
 Menu bar → **Uninstall DuoDeck…** (or `DuoDeck --uninstall [--remove-data]`): stops the engine, unregisters the agent and the login item, resets the Accessibility entries (`tccutil`), optionally deletes `~/Library/Application Support/DuoDeck` (pairing, installed plugins, logs), clears the app's preferences and moves the app to the Trash. Profiles live on the phone, so nothing there is lost. Dragging the app to the Trash by hand skips these steps, so the engine keeps running until restart and its login-item entry may linger (not tested); point people to the menu item.
 
-## Windows (later)
+## Windows
 
-- **Package:** MSIX with the engine and Node as full-trust desktop components (`runFullTrust`), the tray app as its UI, and a startup task (`desktop:StartupTask`) for start at login.
-- **Store:** free individual registration, and the **Store signs the package** (no certificate to buy). Updates come through the Store automatically.
-- **Policy risk to check before building:** Microsoft Store Policy 10.2.2 (v7.20) says a product "must not attempt to fundamentally change or extend its described functionality or introduce features or functionality that are in violation of Store Policies through any form of dynamic inclusion of code", with the example of downloading a remote script and executing it "in a manner that is not consistent with the described functionality". DuoDeck's described purpose is running Stream Deck plugins, so a plugin that does what the listing says is consistent; the risk is a reviewer reading "installs and runs third-party code" as dynamic code. Mitigations: say it plainly in the listing and certification notes, keep the curated [catalogue](../catalogue/), show what a plugin may do before install. Ask Microsoft through the Partner Center pre-submission channel before investing.
-- **Fallback if the Store says no:** a signed MSIX or MSI served from the project's site (code signing through Azure Trusted Signing, a few dollars a month; verify current price and eligibility) with `.appinstaller` auto-update for MSIX, or WinSparkle (Sparkle's Windows sibling) for an EXE installer.
-- Mac-first: nothing here blocks the Mac release.
+What is built (CI proves each on a GitHub-hosted Windows runner, free for this public repository; see `.github/workflows/windows.yml`):
+
+- **Engine**: the same Rust engine, data in `%LOCALAPPDATA%\DuoDeck`, pointer, keyboard, hotkey, paste, media keys and open link through `SendInput` and the clipboard (docs/PROTOCOL.md, "On Windows").
+- **Tray app** (`windows/`, Rust): tray icon, a WebView2 window with the pairing QR, code-pairing requests and the paired phones, start at login (Run key when unpackaged, the package's startup task when installed), show logs, quit. It starts the engine hidden, talks to it only through the loopback control endpoint, and stops it with `quit`.
+- **Package** (`windows/package/package.ps1`): `DuoDeck.msix` with the tray app, the engine and Node 24 (pinned, SHA-256 checked) as full-trust components, a startup task, and a firewall rule for the engine on private networks. `-TestSign` signs it with a throwaway certificate for testing.
+
+```powershell
+windows\package\package.ps1 -Version 1.0.0.0 -IdentityName <Partner Center name> -Publisher "<Partner Center publisher>" -PublisherDisplayName <name>
+```
+
+- **Store:** free individual registration, and the **Store signs the package** (no certificate to buy). Updates come through the Store automatically. Upload the unsigned `.msix` from the manual **Windows release** workflow (it builds and attaches the file; it never submits anything). The Partner Center gives the three identity values the script takes.
+- **Policy risk to check before submitting:** Microsoft Store Policy 10.2.2 (v7.20) says a product "must not attempt to fundamentally change or extend its described functionality or introduce features or functionality that are in violation of Store Policies through any form of dynamic inclusion of code", with the example of downloading a remote script and executing it "in a manner that is not consistent with the described functionality". DuoDeck's described purpose is running Stream Deck plugins, so a plugin that does what the listing says is consistent; the risk is a reviewer reading "installs and runs third-party code" as dynamic code. Mitigations: say it plainly in the listing and certification notes, keep the curated [catalogue](../catalogue/), show what a plugin may do before install. Ask Microsoft through the Partner Center pre-submission channel before investing.
+- **Fallback if the Store says no:** a signed MSIX or MSI served from the project's site (code signing through Azure Artifact Signing, formerly Trusted Signing, a few dollars a month; verify current price and eligibility) with `.appinstaller` auto-update for MSIX. Not built.
+- **Not built yet:** screen streaming, the installed-apps list, dials and live tiles, ARM64 packages, the direct-download updater.
+- **Never run on a real PC yet:** pairing with a phone over the LAN, input into real applications, the tray on a real desktop, a Store install. CI proves the program starts, pairs headlessly, installs from the package and registers its firewall rules on a Windows Server runner, which is not a person's desktop.
 
 ## Release checklist (maintainers)
 
