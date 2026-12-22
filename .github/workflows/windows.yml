@@ -1,0 +1,49 @@
+name: Windows
+
+# The engine and the Windows app on a GitHub-hosted Windows runner (free for a public repository).
+# Runs for the Windows work on `epic/windows`; the release branch gets it through the epic's pull request.
+on:
+  push:
+    branches: [epic/windows]
+  pull_request:
+    branches: [main, epic/windows]
+    paths:
+      - "engine/**"
+      - "plugins/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Format
+        if: always()
+        run: cargo fmt --check
+      - name: Clippy
+        if: always()
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        if: always()
+        run: cargo test --locked --no-fail-fast

@@ -359,7 +359,7 @@ impl Installer {
             ));
         };
 
-        let canonical_base = self.plugin_dir.canonicalize().map_err(|e| {
+        let canonical_base = crate::model::canonical(&self.plugin_dir).map_err(|e| {
             ApiError::new("install_failed", format!("canonicalize plugin dir: {e}"))
         })?;
         if plugin.root.parent() != Some(canonical_base.as_path()) {

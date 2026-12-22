@@ -95,7 +95,7 @@ impl Plugin {
             }
         }
         let plugin = Self {
-            root: root.canonicalize()?,
+            root: canonical(root)?,
             manifest,
             sideloaded: crate::install::sideload::marker(root),
             images: Default::default(),
@@ -163,7 +163,7 @@ impl Plugin {
         Ok(LaunchKind::Native(self.file(rel)?))
     }
     pub fn file(&self, name: &str) -> Result<PathBuf> {
-        let path = self.root.join(name).canonicalize()?;
+        let path = canonical(&self.root.join(name))?;
         if !path.starts_with(&self.root) {
             bail!("plugin path escapes bundle");
         }
@@ -359,4 +359,16 @@ pub struct VisibleSlot {
     /// The last `slot.settings` revision the phone had seen for this slot; absent on a first show.
     #[serde(default)]
     pub rev: Option<u64>,
+}
+
+/// `canonicalize`, minus the `\\?\` prefix Windows puts on the result: Node and most tools cannot open such paths.
+pub fn canonical(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && !plain.starts_with("UNC\\")
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(path)
 }

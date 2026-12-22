@@ -36,7 +36,8 @@ const MARKER: &str = ".duodeck-sideloaded.json";
 pub struct Upload {
     owner: Sender,
     dir: PathBuf,
-    file: File,
+    /// Closed before the folder is staged: Windows cannot rename a folder that holds an open file.
+    file: Option<File>,
     hasher: Sha256,
     received: u64,
     size: u64,
@@ -114,7 +115,7 @@ impl Installer {
             Upload {
                 owner: tx.clone(),
                 dir,
-                file,
+                file: Some(file),
                 hasher: Sha256::new(),
                 received: 0,
                 size,
@@ -191,7 +192,9 @@ impl Installer {
                 "the uploaded file does not match its sha256",
             ));
         }
-        upload.file.flush().map_err(|e| failed("save upload", e))?;
+        let mut file = upload.file.take().expect("open until staged");
+        file.flush().map_err(|e| failed("save upload", e))?;
+        drop(file);
 
         let _guard = self.install_lock.lock().await;
         let staged_dir = self
@@ -275,6 +278,8 @@ fn write_chunk(upload: &mut Upload, params: &Value) -> Result<u64, ApiError> {
     }
     upload
         .file
+        .as_mut()
+        .expect("open until staged")
         .write_all(&data)
         .map_err(|e| failed("write upload", e))?;
     upload.hasher.update(&data);
