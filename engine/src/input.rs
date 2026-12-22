@@ -203,7 +203,9 @@ fn modifier_flag(name: &str) -> Option<u64> {
     Some(match name.trim().to_lowercase().as_str() {
         #[cfg(windows)]
         "win" | "windows" | "meta" | "super" => WIN,
-        "cmd" | "command" | "meta" | "super" => CMD,
+        "cmd" | "command" => CMD,
+        #[cfg(not(windows))]
+        "meta" | "super" => CMD,
         "shift" => SHIFT,
         "alt" | "option" | "opt" => OPTION,
         "ctrl" | "control" => CONTROL,

@@ -5,6 +5,7 @@ use super::{Button, CMD, CONTROL, Combo, OPTION, Poster, SHIFT, SystemKey, WIN, 
 use anyhow::{Result, bail};
 
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct MouseInput {
     dx: i32,
@@ -15,6 +16,7 @@ struct MouseInput {
     extra: usize,
 }
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct KeybdInput {
     vk: u16,
