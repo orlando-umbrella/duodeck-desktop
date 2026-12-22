@@ -1021,14 +1021,17 @@ fn locate_bundle_root(unpack_dir: &Path, plugin_id: &str) -> Result<PathBuf> {
 mod tests;
 
 /// Node for JS plugins: `DUODECK_NODE`, else the Node bundled in the app
-/// (`DuoDeck.app/Contents/Helpers/node`, next to this engine), else `node` on PATH.
+/// (`node` beside this engine; `node.exe` on Windows), else `node` on PATH.
 fn node_program() -> std::ffi::OsString {
     if let Some(node) = env::var_os("DUODECK_NODE") {
         return node;
     }
     let bundled = env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("node")))
+        .and_then(|exe| {
+            let name = if cfg!(windows) { "node.exe" } else { "node" };
+            exe.parent().map(|dir| dir.join(name))
+        })
         .filter(|node| node.is_file());
     bundled.map_or_else(|| "node".into(), Into::into)
 }
