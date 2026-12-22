@@ -405,11 +405,53 @@ fn valid_bundle_id(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
+/// A Start menu AppID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`, or a path for a classic app). It is passed to
+/// explorer as one argument, never a shell, but only characters real ids use are accepted.
+pub fn valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && !id.contains("..")
+        && id.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '-'
+                        | '_'
+                        | '!'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | ' '
+                        | '('
+                        | ')'
+                        | ','
+                        | '+'
+                        | ':'
+                        | '\''
+                )
+        })
+}
 fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
     settings[field]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .with_context(|| format!("{field} must be a nonempty string"))
+}
+/// Starts a Start menu app. explorer exits 1 even when it launched the app, so only a failure to run it is an error.
+async fn open_start_app(id: &str) -> Result<()> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Command::new(format!("{root}\\explorer.exe"))
+            .arg(format!("shell:AppsFolder\\{id}"))
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .status(),
+    )
+    .await
+    .context("action timed out")?
+    .context("cannot run explorer")?;
+    Ok(())
 }
 async fn run(program: &str, args: &[&str]) -> Result<()> {
     if !cfg!(any(target_os = "macos", windows)) {
@@ -648,6 +690,12 @@ async fn execute_for(
         "open-app" => {
             // `bundleId` (from engine.apps) is the stable choice; `app` (a name or path) still works.
             if let Some(id) = settings["bundleId"].as_str().filter(|s| !s.is_empty()) {
+                if cfg!(windows) {
+                    if !valid_app_id(id) {
+                        bail!("bundleId is not a Start menu app id");
+                    }
+                    return open_start_app(id).await;
+                }
                 if !valid_bundle_id(id) {
                     bail!("bundleId must look like com.example.App");
                 }
