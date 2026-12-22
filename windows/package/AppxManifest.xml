@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template: package.ps1 fills the @@TOKENS@@. The identity values come from the Microsoft Partner Center
+     (Product identity); until then they are placeholders and the package is for testing only. -->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+         IgnorableNamespaces="uap rescap desktop desktop2">
+  <Identity Name="@@IDENTITY_NAME@@" Publisher="@@PUBLISHER@@" Version="@@VERSION@@" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>DuoDeck</DisplayName>
+    <PublisherDisplayName>@@PUBLISHER_DISPLAY_NAME@@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="DuoDeck" Executable="DuoDeck\duodeck-tray.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="DuoDeck"
+                          Description="Use your phone as a Stream Deck: buttons that run Stream Deck plugins on this PC."
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Start at login. The person can turn it off in Windows Settings > Apps > Startup. -->
+        <desktop:Extension Category="windows.startupTask" Executable="DuoDeck\duodeck-tray.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="DuoDeckStartup" Enabled="true" DisplayName="DuoDeck" />
+        </desktop:Extension>
+        <!-- The phone connects to the engine over the local network (HTTPS on 7878, Bonjour on UDP 5353): allow it on private networks only. -->
+        <desktop2:Extension Category="windows.firewallRules">
+          <desktop2:FirewallRules Executable="DuoDeck\duodeck-engine.exe">
+            <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="private" />
+            <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="private" />
+          </desktop2:FirewallRules>
+        </desktop2:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <!-- The engine runs Stream Deck plugins (Node.js or native programs) and posts keyboard and pointer input. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

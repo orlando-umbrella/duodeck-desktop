@@ -93,3 +93,84 @@ jobs:
           rm -rf "$RUNNER_TEMP/tray-check"
           ./target/debug/duodeck-tray.exe --check --engine "$(pwd)/../engine/target/debug/duodeck-engine.exe" --data-dir "$(cygpath -w "$RUNNER_TEMP/tray-check")" --out check.txt
           cat check.txt
+      - name: The tray app opens its window and starts the engine (debug build, hidden desktop session)
+        if: always()
+        shell: pwsh
+        run: |
+          $engine = (Resolve-Path ../engine/target/debug/duodeck-engine.exe).Path
+          $data = Join-Path $env:RUNNER_TEMP "tray-gui"
+          Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+          $tray = Start-Process (Resolve-Path target/debug/duodeck-tray.exe).Path -ArgumentList "--show", "--data-dir", $data, "--engine", $engine -PassThru
+          $control = Join-Path $data "control.json"
+          $deadline = (Get-Date).AddSeconds(40)
+          while (-not (Test-Path $control) -and (Get-Date) -lt $deadline -and -not $tray.HasExited) { Start-Sleep -Milliseconds 250 }
+          Start-Sleep -Seconds 8
+          $log = Join-Path $data "Logs\tray.log"
+          if (Test-Path $log) { Write-Host "tray.log:"; Get-Content $log }
+          if ($tray.HasExited) { throw "the tray app exited with code $($tray.ExitCode)" }
+          if (-not (Test-Path $control)) { throw "the tray app did not start the engine" }
+          $engineProcess = Get-Process -Id (Get-Content $control -Raw | ConvertFrom-Json).pid
+          Write-Host "tray app alive (pid $($tray.Id)), engine started by it (pid $($engineProcess.Id)), window title: '$($tray.MainWindowTitle)'"
+          Stop-Process -Id $tray.Id -Force
+          Stop-Process -Id $engineProcess.Id -Force
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            windows
+            engine
+      - name: Build DuoDeck.msix (test-signed)
+        shell: pwsh
+        run: ./windows/package/package.ps1 -Version 0.0.1.0 -TestSign -Out "$env:RUNNER_TEMP\dist"
+      - name: Look inside the package
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          $unpacked = Join-Path $env:RUNNER_TEMP "unpacked"
+          & $sdk.FullName unpack /p "$env:RUNNER_TEMP\dist\DuoDeck-0.0.1.0.msix" /d $unpacked /o
+          if ($LASTEXITCODE) { throw "unpack failed" }
+          Get-ChildItem $unpacked -Recurse -File | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.FullName.Substring($unpacked.Length + 1) }
+          foreach ($f in "DuoDeck\duodeck-engine.exe", "DuoDeck\duodeck-tray.exe", "DuoDeck\node.exe", "AppxManifest.xml", "Assets\StoreLogo.png") {
+            if (-not (Test-Path (Join-Path $unpacked $f))) { throw "missing $f" }
+          }
+          $signature = Get-AuthenticodeSignature "$env:RUNNER_TEMP\dist\DuoDeck-0.0.1.0.msix"
+          Write-Host "signature: $($signature.Status) ($($signature.SignerCertificate.Subject))"
+      - name: The packaged engine and tray run from the package layout
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP "unpacked\DuoDeck"
+          $out = Join-Path $env:RUNNER_TEMP "package-check.txt"
+          $p = Start-Process "$app\duodeck-tray.exe" -ArgumentList "--check", "--engine", "$app\duodeck-engine.exe", "--data-dir", (Join-Path $env:RUNNER_TEMP "package-data"), "--out", $out -PassThru -Wait
+          Get-Content $out
+          if ($p.ExitCode -ne 0) { throw "check failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DuoDeck-msix-test-signed
+          path: |
+            ${{ runner.temp }}/dist/*.msix
+            ${{ runner.temp }}/dist/test-signing.cer
+      - name: Install the package, start it, remove it (informational; a hosted runner is not a desktop)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP "dist"
+          Import-Certificate -FilePath "$dist\test-signing.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Add-AppxPackage -Path "$dist\DuoDeck-0.0.1.0.msix"
+          $pkg = Get-AppxPackage -Name DuoDeck.Placeholder
+          Write-Host "installed $($pkg.PackageFullName)"
+          Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!DuoDeck"
+          $control = Join-Path $env:LOCALAPPDATA "Packages\$($pkg.PackageFamilyName)\LocalCache\Local\DuoDeck\control.json"
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not (Test-Path $control) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          Get-Process duodeck-* -ErrorAction SilentlyContinue | Select-Object Name, Id | Format-Table | Out-String | Write-Host
+          if (-not (Test-Path $control)) { throw "the packaged app did not start its engine" }
+          Write-Host "the packaged app started its engine; its data folder is virtualised into the package"
+          Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like "*DuoDeck*" } | Select-Object Program | Format-Table | Out-String | Write-Host
+          Get-Process duodeck-* -ErrorAction SilentlyContinue | Stop-Process -Force
+          Remove-AppxPackage -Package $pkg.PackageFullName
