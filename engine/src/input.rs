@@ -540,7 +540,7 @@ mod win;
 #[path = "input_winkeys.rs"]
 mod winkeys;
 #[cfg(windows)]
-pub use win::{tap, tap_system};
+pub use win::{set_clipboard, tap, tap_system};
 
 mod sink {
     use super::*;

@@ -1013,6 +1013,27 @@ fn default_data_dir() -> Result<PathBuf> {
 
 /// Ctrl-C or SIGTERM (what launchd sends when the login item stops).
 async fn shutdown_signal() {
+    tokio::select! {
+        _ = os_signal() => {}
+        _ = desktop::QUIT.notified() => {}
+    }
+}
+async fn os_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        if let (Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) =
+            (ctrl_close(), ctrl_logoff(), ctrl_shutdown())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = close.recv() => {}
+                _ = logoff.recv() => {}
+                _ = shutdown.recv() => {}
+            }
+            return;
+        }
+    }
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -1047,7 +1068,30 @@ fn redirect_output(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn redirect_output(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(id: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    // STD_OUTPUT_HANDLE and STD_ERROR_HANDLE are -11 and -12 as unsigned numbers.
+    const STD_HANDLES: [u32; 2] = [0xFFFF_FFF5, 0xFFFF_FFF4];
+    std::fs::create_dir_all(path.parent().context("log path has no parent")?)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    // The handle stays open for the life of the process, so it is not closed here.
+    let handle = file.into_raw_handle();
+    for id in STD_HANDLES {
+        if unsafe { SetStdHandle(id, handle) } == 0 {
+            bail!("could not redirect output to {}", path.display());
+        }
+    }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
 fn redirect_output(_: &std::path::Path) -> Result<()> {
     Ok(())
 }

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::process::Command;
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
 const ACTIONS: [(&str, &str); 17] = [
     ("open-link", "Open link"),
@@ -400,8 +400,8 @@ fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("{field} must be a nonempty string"))
 }
 async fn run(program: &str, args: &[&str]) -> Result<()> {
-    if !cfg!(target_os = "macos") {
-        bail!("computer actions require macOS");
+    if !cfg!(any(target_os = "macos", windows)) {
+        bail!("computer actions require macOS or Windows");
     }
     let mut command = Command::new(program);
     command
@@ -530,6 +530,53 @@ pub async fn appearance(runner: &dyn Runner) -> bool {
     )
 }
 
+/// Opens an http(s) link in the default browser.
+#[cfg(windows)]
+async fn open_url(url: &str) -> Result<()> {
+    // `rundll32` exits 0 on success; `explorer.exe <url>` exits 1 even when it worked. A fixed program and an
+    // argument array, never a shell; the caller has checked that `url` starts with http(s)://.
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    run(
+        &format!(r"{root}\System32\rundll32.exe"),
+        &["url.dll,FileProtocolHandler", url],
+    )
+    .await
+}
+#[cfg(not(windows))]
+async fn open_url(url: &str) -> Result<()> {
+    run("/usr/bin/open", &["--", url]).await
+}
+/// Puts `value` on the clipboard and pastes it into the focused app.
+#[cfg(windows)]
+async fn paste(value: &str) -> Result<()> {
+    let value = value.to_owned();
+    tokio::task::spawn_blocking(move || crate::input::set_clipboard(&value)).await??;
+    // Command is the shortcut key on both systems: Control+V here.
+    key(9, 1 << 20)
+}
+#[cfg(not(windows))]
+async fn paste(value: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let limit = std::time::Duration::from_secs(10);
+    let mut stdin = child.stdin.take().unwrap();
+    tokio::time::timeout(limit, stdin.write_all(value.as_bytes()))
+        .await
+        .context("clipboard write timed out")??;
+    drop(stdin);
+    if !tokio::time::timeout(limit, child.wait())
+        .await
+        .context("clipboard write timed out")??
+        .success()
+    {
+        bail!("clipboard write failed");
+    }
+    key(9, 1 << 20)
+}
+
 /// A media key for whatever app is playing: play/pause, next or previous.
 #[cfg(windows)]
 async fn media(command: &str) -> Result<()> {
@@ -581,7 +628,7 @@ async fn execute_for(
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 bail!("url must use http(s)");
             }
-            run("/usr/bin/open", &["--", url]).await
+            open_url(url).await
         }
         "open-app" => {
             // `bundleId` (from engine.apps) is the stable choice; `app` (a name or path) still works.
@@ -601,27 +648,7 @@ async fn execute_for(
             )
             .await
         }
-        "paste" => {
-            let value = settings["text"].as_str().context("text must be a string")?;
-            let mut child = Command::new("/usr/bin/pbcopy")
-                .stdin(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let limit = std::time::Duration::from_secs(10);
-            let mut stdin = child.stdin.take().unwrap();
-            tokio::time::timeout(limit, stdin.write_all(value.as_bytes()))
-                .await
-                .context("clipboard write timed out")??;
-            drop(stdin);
-            if !tokio::time::timeout(limit, child.wait())
-                .await
-                .context("clipboard write timed out")??
-                .success()
-            {
-                bail!("clipboard write failed");
-            }
-            key(9, 1 << 20)
-        }
+        "paste" => paste(settings["text"].as_str().context("text must be a string")?).await,
         "hotkey" => {
             let code = settings["keyCode"]
                 .as_u64()

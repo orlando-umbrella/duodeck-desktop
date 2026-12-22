@@ -29,6 +29,8 @@ struct Control {
     secret: Arc<String>,
     ready: watch::Receiver<Option<Arc<Ready>>>,
 }
+/// Set by the `quit` command: the settings app asks the engine to stop cleanly (where there is no SIGTERM to send).
+pub static QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Commands other than `status` wait this long for the engine to finish starting.
 const READY_WAIT: Duration = Duration::from_secs(15);
 /// The address this computer would use to reach the LAN (the source address of a route to a
@@ -63,6 +65,10 @@ async fn command(
                     json!({"starting":true,"devices":[],"pending":[],"version":crate::host::ENGINE_VERSION,"accessibility":crate::computer::accessibility_sample(),"screenRecording":crate::screen::screen_recording_sample()}),
                 ));
             }
+        }
+        "quit" => {
+            QUIT.notify_one();
+            return Ok(Json(json!({"ok":true})));
         }
         "accessibility-prompt" => {
             crate::trust::prompted();
