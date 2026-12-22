@@ -30,7 +30,9 @@ pub fn first_instance() -> bool {
 /// Whether the app runs from an installed MSIX package (which starts it at login itself).
 pub fn packaged() -> bool {
     let mut length = 0u32;
-    unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+    unsafe {
+        GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE
+    }
 }
 
 fn system32(program: &str) -> String {
@@ -61,7 +63,9 @@ pub fn set_login(on: bool, exe: &Path) -> bool {
         let command = format!("\"{}\"", exe.display());
         quiet(
             "reg.exe",
-            &["add", RUN_KEY, "/v", "DuoDeck", "/t", "REG_SZ", "/d", &command, "/f"],
+            &[
+                "add", RUN_KEY, "/v", "DuoDeck", "/t", "REG_SZ", "/d", &command, "/f",
+            ],
         )
     } else {
         quiet("reg.exe", &["delete", RUN_KEY, "/v", "DuoDeck", "/f"])
@@ -70,7 +74,6 @@ pub fn set_login(on: bool, exe: &Path) -> bool {
 
 /// Shows a folder in Explorer. Explorer exits 1 even when it worked, so the result is ignored.
 pub fn show_folder(folder: &Path) {
-    let _ = Command::new(format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))
-        .arg(folder)
-        .spawn();
+    let explorer = system32("..\\explorer.exe");
+    let _ = Command::new(explorer).arg(folder).spawn();
 }

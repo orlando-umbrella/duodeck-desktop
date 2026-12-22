@@ -133,7 +133,10 @@ mod tests {
     fn reads_the_control_file() {
         let v = json!({"url":"http://127.0.0.1:5123/control","secret":"s3cret","pid":42});
         let c = Control::from_json(&v).unwrap();
-        assert_eq!((c.addr.as_str(), c.path.as_str(), c.pid), ("127.0.0.1:5123", "/control", 42));
+        assert_eq!(
+            (c.addr.as_str(), c.path.as_str(), c.pid),
+            ("127.0.0.1:5123", "/control", 42)
+        );
         assert!(Control::from_json(&json!({"url":"https://x/y","secret":"s","pid":1})).is_none());
         assert!(Control::from_json(&json!({"url":"http://127.0.0.1:1/c","pid":1})).is_none());
     }
@@ -174,19 +177,34 @@ mod tests {
                 .unwrap();
             (headers, String::from_utf8(body).unwrap())
         });
-        let control = Control::from_json(&json!({"url":format!("http://127.0.0.1:{port}/control"),"secret":"abc","pid":1})).unwrap();
-        let answer = control.ask(&json!({"type":"revoke","deviceId":"d1"})).unwrap();
+        let control = Control::from_json(
+            &json!({"url":format!("http://127.0.0.1:{port}/control"),"secret":"abc","pid":1}),
+        )
+        .unwrap();
+        let answer = control
+            .ask(&json!({"type":"revoke","deviceId":"d1"}))
+            .unwrap();
         assert_eq!(answer["removed"], true);
         let (headers, body) = server.join().unwrap();
         assert!(headers.starts_with("POST /control HTTP/1.1"));
         assert!(headers.contains("Authorization: Bearer abc"));
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["deviceId"], "d1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["deviceId"],
+            "d1"
+        );
     }
 
     #[test]
     fn refuses_a_control_address_that_is_not_loopback() {
-        let c = Control::from_json(&json!({"url":"http://192.168.1.5:80/control","secret":"s","pid":1})).unwrap();
-        assert!(c.ask(&json!({"type":"status"})).unwrap_err().contains("loopback"));
+        let c = Control::from_json(
+            &json!({"url":"http://192.168.1.5:80/control","secret":"s","pid":1}),
+        )
+        .unwrap();
+        assert!(
+            c.ask(&json!({"type":"status"}))
+                .unwrap_err()
+                .contains("loopback")
+        );
     }
 
     #[test]
@@ -209,7 +227,10 @@ mod tests {
         assert_eq!(v["pending"][0]["code"], "123456");
         assert_eq!(v["paused"], true);
         assert_eq!(v["uri"], "duodeck://pair?x");
-        assert_eq!(view(Some(&json!({"starting":true})), None, None)["state"], "starting");
+        assert_eq!(
+            view(Some(&json!({"starting":true})), None, None)["state"],
+            "starting"
+        );
         assert_eq!(view(None, None, Some("boom"))["state"], "error");
         assert_eq!(view(None, None, None)["state"], "starting");
     }

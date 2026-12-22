@@ -170,7 +170,11 @@ mod app {
             }
             let svg = control::qr_svg(uri)?;
             control.ask(&json!({"type":"quit"}))?;
-            Ok(format!("pairing link {} chars, QR {} bytes", uri.len(), svg.len()))
+            Ok(format!(
+                "pairing link {} chars, QR {} bytes",
+                uri.len(),
+                svg.len()
+            ))
         })();
         if result.is_err() {
             let _ = child.kill();
@@ -209,7 +213,8 @@ mod app {
                     && let Ok(Some(exit)) = c.try_wait()
                 {
                     log(&data, &format!("the engine stopped: {exit}"));
-                    error = Some("The DuoDeck engine stopped. Is another copy using port 7878?".into());
+                    error =
+                        Some("The DuoDeck engine stopped. Is another copy using port 7878?".into());
                     failed_at = Some(Instant::now());
                     child = None;
                     control = None;
@@ -232,20 +237,26 @@ mod app {
             if !visible.load(Ordering::Relaxed) {
                 pairing = None;
             } else if ready
-                && pairing
-                    .as_ref()
-                    .is_none_or(|(_, _, expires)| expires.saturating_duration_since(Instant::now()) < REFRESH_BEFORE)
+                && pairing.as_ref().is_none_or(|(_, _, expires)| {
+                    expires.saturating_duration_since(Instant::now()) < REFRESH_BEFORE
+                })
                 && let Some(c) = control.as_ref()
                 && let Ok(answer) = c.ask(&json!({"type":"pair"}))
                 && let Some(uri) = answer["uri"].as_str()
                 && let Ok(svg) = control::qr_svg(uri)
             {
                 let ttl = answer["expiresIn"].as_u64().unwrap_or(120);
-                pairing = Some((uri.to_owned(), svg, Instant::now() + Duration::from_secs(ttl)));
+                pairing = Some((
+                    uri.to_owned(),
+                    svg,
+                    Instant::now() + Duration::from_secs(ttl),
+                ));
             }
             let view = control::view(
                 status.as_ref(),
-                pairing.as_ref().map(|(uri, svg, _)| (uri.as_str(), svg.as_str())),
+                pairing
+                    .as_ref()
+                    .map(|(uri, svg, _)| (uri.as_str(), svg.as_str())),
                 error.as_deref(),
             );
             let _ = proxy.send_event(UserEvent::State(view.to_string()));
@@ -285,7 +296,11 @@ mod app {
             for x in 0..size {
                 let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
                 let inside = (dx * dx + dy * dy).sqrt() <= 14.0;
-                rgba.extend_from_slice(if inside { &[255, 136, 0, 255] } else { &[0, 0, 0, 0] });
+                rgba.extend_from_slice(if inside {
+                    &[255, 136, 0, 255]
+                } else {
+                    &[0, 0, 0, 0]
+                });
             }
         }
         Icon::from_rgba(rgba, size, size).expect("a 32 x 32 icon")
@@ -313,7 +328,9 @@ mod app {
                 let message = request.body().clone();
                 let data = ipc_data.clone();
                 thread::spawn(move || {
-                    let Some(control) = Control::load(&data) else { return };
+                    let Some(control) = Control::load(&data) else {
+                        return;
+                    };
                     let command: Option<Value> = match message.split_once(':') {
                         Some(("revoke", id)) => Some(json!({"type":"revoke","deviceId":id})),
                         Some(("cancel", id)) => Some(json!({"type":"pair.cancel","requestId":id})),
@@ -368,7 +385,10 @@ mod app {
                     let _ = webview.evaluate_script(&format!("window.render({view})"));
                 }
                 Event::UserEvent(UserEvent::Exit) => *control_flow = ControlFlow::Exit,
-                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
                     window.set_visible(false);
                     visible.store(false, Ordering::Relaxed);
                 }
