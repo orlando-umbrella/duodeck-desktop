@@ -825,7 +825,8 @@ impl Env {
     }
 }
 async fn wait_connected(shared: &Arc<Mutex<Host>>, id: &str, want: bool) {
-    for _ in 0..80 {
+    // Up to 20 s: a Node plugin's first start can take seconds on a loaded CI machine (Windows runners especially).
+    for _ in 0..400 {
         if shared.lock().await.connections.contains_key(id) == want {
             return;
         }

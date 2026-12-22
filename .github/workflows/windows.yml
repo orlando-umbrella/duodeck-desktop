@@ -70,7 +70,7 @@ jobs:
             windows
             engine
       - name: Build the tray app
-        run: cargo build --all-targets
+        run: cargo build --locked --all-targets
       - name: Keep the lock file
         if: always()
         uses: actions/upload-artifact@v4
@@ -82,10 +82,10 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         if: always()
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         if: always()
-        run: cargo test
+        run: cargo test --locked
       - name: The tray starts the engine, mints a pairing link and stops it
         if: always()
         run: |
