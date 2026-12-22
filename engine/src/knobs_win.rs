@@ -2,7 +2,9 @@
 //! Same function names as the macOS module, so `knobs.rs` uses it as `mac`.
 use super::{Reading, VolumeState};
 use anyhow::{Context, Result, bail};
-use std::{ffi::c_void, os::windows::process::CommandExt, process::Command, ptr::null_mut, sync::Mutex};
+use std::{
+    ffi::c_void, os::windows::process::CommandExt, process::Command, ptr::null_mut, sync::Mutex,
+};
 
 /// Read-modify-write of the level must not interleave when detents arrive faster than the system answers.
 static LEVEL: Mutex<()> = Mutex::new(());
@@ -92,8 +94,12 @@ impl Endpoint {
                 ),
             )?;
             // IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eMultimedia)
-            let get_default: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
-                method(enumerator, 4);
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = method(enumerator, 4);
             let mut device = null_mut();
             let hr = get_default(enumerator, 0, 1, &mut device);
             release(enumerator);
@@ -107,7 +113,13 @@ impl Endpoint {
                 *mut *mut c_void,
             ) -> i32 = method(device, 3);
             let mut volume = null_mut();
-            let hr = activate(device, &IID_IAUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, null_mut(), &mut volume);
+            let hr = activate(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut volume,
+            );
             release(device);
             check("volume control", hr)?;
             Ok(Endpoint(volume))
@@ -115,22 +127,30 @@ impl Endpoint {
     }
     fn level(&self) -> Result<f64> {
         let mut level = 0f32;
-        let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 = unsafe { method(self.0, 9) };
+        let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+            unsafe { method(self.0, 9) };
         check("read volume", unsafe { get(self.0, &mut level) })?;
         Ok(f64::from(level).clamp(0.0, 1.0))
     }
     fn set_level(&self, level: f64) -> Result<()> {
-        let set: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 = unsafe { method(self.0, 7) };
-        check("set volume", unsafe { set(self.0, level.clamp(0.0, 1.0) as f32, std::ptr::null()) })
+        let set: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+            unsafe { method(self.0, 7) };
+        check("set volume", unsafe {
+            set(self.0, level.clamp(0.0, 1.0) as f32, std::ptr::null())
+        })
     }
     fn muted(&self) -> bool {
         let mut muted = 0i32;
-        let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = unsafe { method(self.0, 15) };
+        let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            unsafe { method(self.0, 15) };
         (unsafe { get(self.0, &mut muted) }) >= 0 && muted != 0
     }
     fn set_muted(&self, muted: bool) -> Result<()> {
-        let set: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 = unsafe { method(self.0, 14) };
-        check("set mute", unsafe { set(self.0, i32::from(muted), std::ptr::null()) })
+        let set: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+            unsafe { method(self.0, 14) };
+        check("set mute", unsafe {
+            set(self.0, i32::from(muted), std::ptr::null())
+        })
     }
 }
 impl Drop for Endpoint {
@@ -144,8 +164,14 @@ pub fn volume() -> Result<VolumeState> {
     let endpoint = Endpoint::open()?;
     // A device without a volume control (HDMI, some DACs) cannot be turned: say so.
     Ok(match endpoint.level() {
-        Ok(level) => VolumeState { level: Some(level), muted: endpoint.muted() },
-        Err(_) => VolumeState { level: None, muted: false },
+        Ok(level) => VolumeState {
+            level: Some(level),
+            muted: endpoint.muted(),
+        },
+        Err(_) => VolumeState {
+            level: None,
+            muted: false,
+        },
     })
 }
 pub fn step_volume(delta: f64) -> Result<()> {
@@ -184,12 +210,14 @@ pub fn toggle_mute() -> Result<()> {
 /// Runs a fixed Windows PowerShell script (numbers only are ever formatted into it) and returns what it printed.
 fn powershell(script: &str) -> Result<String> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let output = Command::new(format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(0x0800_0000) // no console window
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("cannot run PowerShell")?;
+    let output = Command::new(format!(
+        r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"
+    ))
+    .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    .creation_flags(0x0800_0000) // no console window
+    .stdin(std::process::Stdio::null())
+    .output()
+    .context("cannot run PowerShell")?;
     if !output.status.success() {
         bail!("the display did not answer");
     }
@@ -197,7 +225,9 @@ fn powershell(script: &str) -> Result<String> {
 }
 const BRIGHTNESS: &str = "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness";
 fn read_brightness() -> Result<f64> {
-    let percent: f64 = powershell(BRIGHTNESS)?.parse().context("no brightness reading")?;
+    let percent: f64 = powershell(BRIGHTNESS)?
+        .parse()
+        .context("no brightness reading")?;
     Ok((percent / 100.0).clamp(0.0, 1.0))
 }
 fn write_brightness(level: f64) -> Result<()> {
@@ -214,7 +244,10 @@ pub fn brightness() -> Result<Reading> {
     let Ok(level) = read_brightness() else {
         return Ok(Reading::none("No built-in display"));
     };
-    Ok(Reading { value: super::percent(level), level: Some(level) })
+    Ok(Reading {
+        value: super::percent(level),
+        level: Some(level),
+    })
 }
 pub fn step_brightness(delta: f64) -> Result<()> {
     let _guard = LEVEL.lock().unwrap_or_else(|e| e.into_inner());

@@ -443,6 +443,7 @@ const APPEARANCE_TOGGLE: (&str, &[&str]) = (
 );
 /// `defaults read -g AppleInterfaceStyle` prints `Dark` in dark mode; a light Mac has no such key at
 /// all, so a failed read means light.
+#[cfg_attr(windows, allow(dead_code))]
 const APPEARANCE_STYLE: (&str, &[&str]) =
     ("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]);
 
@@ -528,11 +529,13 @@ impl Runner for System {
 }
 
 /// The Mac's current appearance: true = dark. `Dark` means dark; a missing key means light.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn parse_appearance(output: Option<&str>) -> bool {
     output.is_some_and(|out| out.trim() == "Dark")
 }
 
 /// Reads the current appearance through `runner`.
+#[cfg_attr(windows, allow(dead_code))]
 pub async fn appearance(runner: &dyn Runner) -> bool {
     parse_appearance(
         runner

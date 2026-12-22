@@ -5,10 +5,12 @@
 //! `osascript`. A `slots.show` that adds a tile wakes it, and the new tile gets a render at once.
 //!
 //! The system is read through a [`Source`], so tests inject a fake instead of Mach and `osascript`.
+// The macOS readers and their parsers are not used on Windows (`tiles_win.rs` replaces them).
+#![cfg_attr(windows, allow(dead_code))]
 use crate::host::Host;
+use anyhow::Result;
 #[cfg(not(windows))]
 use anyhow::bail;
-use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
@@ -803,7 +805,7 @@ mod tests {
             "",
             "not json",
             r#"{"player":"Music","title":""}"#,
-            r#"{"player":"Evil","title":"x"}"#,
+            r#"{"player":"","title":"x"}"#,
             "[1]",
         ] {
             assert!(parse_track(nothing).is_none(), "{nothing:?}");
