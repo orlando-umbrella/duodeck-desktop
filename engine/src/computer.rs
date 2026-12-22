@@ -1045,12 +1045,20 @@ mod screen_tests {
     #[test]
     fn the_hotkey_form_uses_this_computers_key_names() {
         let values = |options: Value| -> Vec<String> {
-            options.as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap().to_owned()).collect()
+            options
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["value"].as_str().unwrap().to_owned())
+                .collect()
         };
         let modifiers = values(modifier_options());
         assert_eq!(modifiers.contains(&"windows".to_owned()), cfg!(windows));
         assert_eq!(modifiers.contains(&"control".to_owned()), !cfg!(windows));
-        assert_eq!(key_label("Return"), if cfg!(windows) { "Enter" } else { "Return" });
+        assert_eq!(
+            key_label("Return"),
+            if cfg!(windows) { "Enter" } else { "Return" }
+        );
         assert_eq!(key_label("A"), "A");
     }
     #[test]
