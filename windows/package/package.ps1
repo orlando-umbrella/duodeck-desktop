@@ -59,7 +59,7 @@ if (-not (Test-Path (Join-Path $nodeDir "node.exe"))) {
 $stage = Join-Path $Out "stage"; Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 $app = Join-Path $stage "DuoDeck"; $assets = Join-Path $stage "Assets"
 New-Item -ItemType Directory -Force $app, $assets | Out-Null
-Copy-Item $engine, $tray (Join-Path $nodeDir "node.exe") $app
+Copy-Item -Path $engine, $tray, (Join-Path $nodeDir "node.exe") -Destination $app
 Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE") $app
 
 # Tiles and the Store logo, drawn from the 1024 px app icon.
