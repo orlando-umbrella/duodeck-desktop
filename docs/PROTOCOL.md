@@ -313,7 +313,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | Action UUID suffix under `com.duodeck.computer.` | Settings | Behavior |
 |---|---|---|
 | `open-link` | `{ "url": "https://example.com" }` | Open an HTTP/HTTPS link in the default browser. Other schemes are rejected. |
-| `open-app` | `{ "bundleId": "com.apple.calculator" }` or `{ "app": "Calculator" }` | `bundleId` (from `engine.apps`) runs `open -b`; it must look like `com.example.App` (letters, digits, `.`, `-`, `_`). The older `app` form is `open -a` with an installed app name or path. `bundleId` wins when both are set. |
+| `open-app` | `{ "bundleId": "com.apple.calculator" }` or `{ "app": "Calculator" }` | `bundleId` (from `engine.apps`) runs `open -b`; it must look like `com.example.App` (letters, digits, `.`, `-`, `_`). The older `app` form is `open -a` with an installed app name or path. `bundleId` wins when both are set. On Windows `bundleId` is a Start menu AppID from `engine.apps` (letters, digits and `. - _ ! { } \ : ( ) , + ' space`) and is started through `explorer.exe shell:AppsFolder\<id>`; the `app` form is macOS only. |
 | `shortcut` | `{ "name": "My Shortcut" }` | `shortcuts run` by name. |
 | `paste` | `{ "text": "Hello" }` | Replace the clipboard with UTF-8 text and send Command-V to the foreground app. The clipboard remains replaced. |
 | `hotkey` | `{ "keyCode": 9, "modifiers": ["command"] }` | macOS virtual key code 0–127; optional modifier array accepts `command`, `shift`, `option`, `control`. Posts both down and up. |
@@ -393,7 +393,9 @@ there is none); clients must not send `app.icon` without it. `size` is brought i
 The reply's base64 is at most 250000 characters. Rendered icons are cached in memory, 64 at most, until the app changes;
 one is rendered at a time. Errors: `invalid_request`, `unknown_app`, `icon_unavailable`, `apps_unavailable`.
 
-macOS only (other systems return an empty list). Apps come from `/Applications`, `~/Applications` and
+On Windows the list is the Start menu (`Get-StartApps`): `name`, and the app's AppID as `bundleId`; there is no `path`
+and no icon (`appIcon` is `null`, `iconPngBase64` absent), and the built-in `open-app` starts the AppID through
+`shell:AppsFolder`. Other systems return an empty list. On macOS apps come from `/Applications`, `~/Applications` and
 `/System/Applications`, one folder level down (so `Utilities` is included); background-only helpers
 (`LSUIElement`, `LSBackgroundOnly`) are left out; sorted by name. `iconPngBase64` is the plain base64 of a
 PNG (no `data:` prefix), 64 x 64 px whatever the display scale (so the reply stays small): the icon NSWorkspace shows in Finder.

@@ -1,9 +1,10 @@
 //! Installed applications for the "Open app" picker: name, bundle id, path and a small icon.
 //!
-//! macOS only. One `osascript` (JXA) process walks /Applications, ~/Applications and
+//! macOS: one `osascript` (JXA) process walks /Applications, ~/Applications and
 //! /System/Applications (one folder level down, so Utilities is included) and asks NSWorkspace for each
 //! icon, drawn at exactly 64 x 64 px (whatever the display's scale), so the reply stays small. The result is cached in memory and in
 //! `apps.json` in the data dir, so the picker opens instantly; `refresh: true` rescans.
+//! Windows: the Start menu list (`Get-StartApps`: name and AppID, no icons), cached the same way.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -72,7 +73,7 @@ fn roots() -> Vec<String> {
 
 /// The `engine.apps` result. Waits for a scan only when nothing is cached yet (or `refresh`).
 pub async fn list(refresh: bool) -> Result<Value> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", windows)) {
         return Ok(json!({"apps":[],"scannedAt":0}));
     }
     let cached = cache().lock().unwrap().clone();
@@ -186,7 +187,50 @@ async fn rescan() -> Result<Value> {
     });
     Ok(json!({"apps":apps,"scannedAt":scanned_at}))
 }
+/// Windows Start menu apps as `{name, bundleId}`: the AppID goes in `bundleId`, which `open-app` starts through
+/// `shell:AppsFolder`. Prints a JSON array, an object when there is one app, nothing when there are none.
+const WINDOWS_SCRIPT: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+    Get-StartApps | Sort-Object Name | ForEach-Object { @{ name = $_.Name; bundleId = $_.AppID } } | ConvertTo-Json -Compress";
+/// Reads the script's output: a list, a single object, or nothing; entries without a name or a usable id are dropped.
+fn parse_start_apps(output: &[u8]) -> Result<Value> {
+    let text = String::from_utf8_lossy(output);
+    let text = text.trim().trim_start_matches('\u{feff}');
+    let found: Vec<Value> = match serde_json::from_str(text) {
+        Ok(Value::Array(list)) => list,
+        Ok(one @ Value::Object(_)) => vec![one],
+        _ if text.is_empty() => vec![],
+        _ => bail!("the Start menu list was not JSON"),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let apps: Vec<Value> = found
+        .into_iter()
+        .filter(|app| {
+            let (name, id) = (app["name"].as_str().unwrap_or(""), app["bundleId"].as_str().unwrap_or(""));
+            !name.is_empty() && crate::computer::valid_app_id(id) && seen.insert(id.to_owned())
+        })
+        .map(|app| json!({"name":app["name"],"bundleId":app["bundleId"]}))
+        .collect();
+    Ok(Value::Array(apps))
+}
+async fn scan_windows() -> Result<Value> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut command = Command::new(format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    let output = tokio::time::timeout(SCAN_TIMEOUT, command.output())
+        .await
+        .context("app scan timed out")??;
+    if !output.status.success() {
+        bail!("app scan failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    parse_start_apps(&output.stdout)
+}
 async fn scan() -> Result<Value> {
+    if cfg!(windows) {
+        return scan_windows().await;
+    }
     // osascript prints the returned JSON string followed by a newline.
     let output = osascript(&roots()).await?;
     let apps: Value = serde_json::from_slice(output.trim_ascii())?;
@@ -215,6 +259,23 @@ async fn osascript(args: &[String]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_menu_output_becomes_an_app_list() {
+        let one = br#"{"name":"Notepad","bundleId":"Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"}"#;
+        assert_eq!(parse_start_apps(one).unwrap().as_array().unwrap().len(), 1);
+        let many = "\u{feff}[{\"name\":\"B\",\"bundleId\":\"x!App\"},{\"name\":\"B again\",\"bundleId\":\"x!App\"},{\"name\":\"\",\"bundleId\":\"y\"},{\"name\":\"Bad\",\"bundleId\":\"a&calc\"}]";
+        let apps = parse_start_apps(many.as_bytes()).unwrap();
+        assert_eq!(apps, json!([{"name":"B","bundleId":"x!App"}]));
+        assert_eq!(parse_start_apps(b"").unwrap(), json!([]));
+        assert!(parse_start_apps(b"oops").is_err());
+    }
+    /// The real Start menu on the Windows runner: the script runs and every entry is a name and a safe id.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_start_menu_lists_apps() {
+        let apps = scan_windows().await.unwrap();
+        assert!(!apps.as_array().unwrap().is_empty(), "no Start menu apps");
+    }
     #[test]
     fn script_defines_run() {
         assert!(SCRIPT.contains("function run(argv)"));
