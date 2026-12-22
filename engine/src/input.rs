@@ -533,12 +533,12 @@ fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
     }
 }
 
-#[cfg(any(windows, test))]
-#[path = "input_winkeys.rs"]
-mod winkeys;
 #[cfg(windows)]
 #[path = "input_win.rs"]
 mod win;
+#[cfg(any(windows, test))]
+#[path = "input_winkeys.rs"]
+mod winkeys;
 #[cfg(windows)]
 pub use win::{tap, tap_system};
 
@@ -589,9 +589,9 @@ mod sink {
             self.line(json!({"kind":"system","key":key.name()}))
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub struct Unsupported;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     impl Poster for Unsupported {
         fn trusted(&mut self) -> bool {
             false

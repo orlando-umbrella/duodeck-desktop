@@ -53,12 +53,12 @@ pub fn vk(code: u16) -> Option<(u16, bool)> {
         44 => plain(0xBF), // /
         45 => plain(0x4E),
         46 => plain(0x4D),
-        47 => plain(0xBE), // .
-        48 => plain(0x09), // tab
-        49 => plain(0x20), // space
-        50 => plain(0xC0), // `
-        51 => plain(0x08), // backspace
-        53 => plain(0x1B), // escape
+        47 => plain(0xBE),
+        48 => plain(0x09),
+        49 => plain(0x20),
+        50 => plain(0xC0),
+        51 => plain(0x08),
+        53 => plain(0x1B),
         115 => extended(0x24), // home
         116 => extended(0x21), // page up
         117 => extended(0x2E), // forward delete
@@ -101,14 +101,8 @@ mod tests {
     #[test]
     fn every_key_name_the_protocol_accepts_has_a_windows_key() {
         let mut names: Vec<String> = ('a'..='z').chain('0'..='9').map(String::from).collect();
-        names.extend(
-            [
-                "=", "-", "]", "[", "return", "'", ";", "\\", ",", "/", ".", "tab", "space", "`",
-                "delete", "escape", "forwarddelete", "home", "end", "pageup", "pagedown", "left",
-                "right", "down", "up",
-            ]
-            .map(String::from),
-        );
+        let others = "= - ] [ return ' ; \\ , / . tab space ` delete escape forwarddelete home end pageup pagedown left right down up";
+        names.extend(others.split(' ').map(String::from));
         names.extend((1..=20).map(|n| format!("f{n}")));
         let mut seen = HashSet::new();
         for name in &names {
@@ -129,7 +123,7 @@ mod tests {
 
     #[test]
     fn navigation_keys_are_extended_and_unknown_codes_are_refused() {
-        for name in ["left", "right", "up", "down", "home", "end", "forwarddelete"] {
+        for name in "left right up down home end forwarddelete".split(' ') {
             assert!(vk(keycode(name).unwrap()).unwrap().1, "{name}");
         }
         assert_eq!(vk(54), None);

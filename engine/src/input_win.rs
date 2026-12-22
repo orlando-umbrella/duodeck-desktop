@@ -1,7 +1,9 @@
 //! Pointer and keyboard on Windows through `SendInput` (user32). No permission is needed; the system drops the
 //! events only for windows of a higher integrity level (an elevated program), and `SendInput` then reports fewer
 //! events than it was given.
-use super::{Button, CMD, CONTROL, Combo, OPTION, Poster, SHIFT, SystemKey, WIN, winkeys::vk as mac_vk};
+use super::{
+    Button, CMD, CONTROL, Combo, OPTION, Poster, SHIFT, SystemKey, WIN, winkeys::vk as mac_vk,
+};
 use anyhow::{Result, bail};
 
 #[allow(dead_code)]
@@ -304,7 +306,12 @@ mod tests {
     /// the `INPUT` layout is the size Windows expects (it refuses any other) and the session accepts input.
     #[test]
     fn send_input_accepts_a_harmless_key() {
-        assert_eq!(size_of::<Input>(), if cfg!(target_pointer_width = "64") { 40 } else { 28 });
+        let expected = if cfg!(target_pointer_width = "64") {
+            40
+        } else {
+            28
+        };
+        assert_eq!(size_of::<Input>(), expected);
         send(&tap_vk(0xE8, false)).unwrap();
         let mut p = WinPoster::new();
         p.modifiers(SHIFT).unwrap();
