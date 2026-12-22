@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Template: package.ps1 fills the @@TOKENS@@. The identity values come from the Microsoft Partner Center
+<!-- Template: package.ps1 fills in the marked values. The identity values come from the Microsoft Partner Center
      (Product identity); until then they are placeholders and the package is for testing only. -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
