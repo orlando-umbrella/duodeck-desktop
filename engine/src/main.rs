@@ -50,8 +50,7 @@ type Shared = Arc<Mutex<Host>>;
 #[tokio::main]
 async fn main() -> Result<()> {
     let started = std::time::Instant::now();
-    let home = env::var_os("HOME").context("HOME is required")?;
-    let mut base = PathBuf::from(home).join("Library/Application Support/DuoDeck");
+    let mut base = default_data_dir()?;
     let mut plugin_dir: Option<PathBuf> = None;
     let mut profile_arg: Option<PathBuf> = None;
     let mut store_arg: Option<PathBuf> = None;
@@ -990,9 +989,26 @@ fn friendly_computer_name() -> String {
     } else {
         None
     };
+    let fallback = if cfg!(windows) {
+        "DuoDeck PC"
+    } else {
+        "DuoDeck Mac"
+    };
     friendly
         .or_else(|| run("hostname", &[]))
-        .unwrap_or_else(|| "DuoDeck Mac".to_owned())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Where identity, paired phones, settings and plugins live unless `--data-dir` says otherwise.
+fn default_data_dir() -> Result<PathBuf> {
+    if cfg!(windows) {
+        // Local, not roaming: the certificate and device tokens belong to this computer.
+        let local = env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is required")?;
+        Ok(PathBuf::from(local).join("DuoDeck"))
+    } else {
+        let home = env::var_os("HOME").context("HOME is required")?;
+        Ok(PathBuf::from(home).join("Library/Application Support/DuoDeck"))
+    }
 }
 
 /// Ctrl-C or SIGTERM (what launchd sends when the login item stops).

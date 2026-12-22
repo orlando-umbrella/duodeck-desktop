@@ -143,19 +143,39 @@ pub fn secret() -> String {
 pub fn hash(value: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(value.as_ref()))
 }
+/// Owner-only file modes. Windows has no mode bits: the files live in the user's own profile folder, whose
+/// default ACL already admits only that user, SYSTEM and administrators.
+fn private_options(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600)
+    }
+    #[cfg(not(unix))]
+    {
+        options
+    }
+}
+fn make_private(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
 pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        let mut file = private_options(options.write(true).create_new(true)).open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
+        // Windows `rename` replaces an existing file too (std uses MoveFileEx with replace).
         fs::rename(&tmp, path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        make_private(path, 0o600)?;
         Ok(())
     })();
     if result.is_err() {
@@ -185,9 +205,8 @@ impl Security {
         }
     }
     pub fn load(base: &Path) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(base)?;
-        fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+        make_private(base, 0o700)?;
         let path = base.join("devices.json");
         let devices = match read_existing(&path)? {
             Some(bytes) => serde_json::from_slice(&bytes)
@@ -211,7 +230,6 @@ impl Security {
         })
     }
     pub fn audit(&self, event: &str) {
-        use std::os::unix::fs::OpenOptionsExt;
         // Events contain no caller-provided text or credentials.
         let line = format!(
             "{} {event}\n",
@@ -220,10 +238,8 @@ impl Security {
                 .unwrap_or_default()
                 .as_secs()
         );
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
+        let mut options = fs::OpenOptions::new();
+        if let Ok(mut f) = private_options(options.append(true).create(true))
             .open(self.path.with_file_name("security.log"))
         {
             let _ = f.write_all(line.as_bytes());
