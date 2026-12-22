@@ -5,6 +5,7 @@ use super::{
     Button, CMD, CONTROL, Combo, OPTION, Poster, SHIFT, SystemKey, WIN, winkeys::vk as mac_vk,
 };
 use anyhow::{Result, bail};
+use std::ffi::c_void;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -42,6 +43,66 @@ struct Input {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenClipboard(owner: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn GetClipboardData(format: u32) -> *mut c_void;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(memory: *mut c_void) -> i32;
+    fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+}
+const GMEM_MOVEABLE: u32 = 0x0002;
+const CF_UNICODETEXT: u32 = 13;
+
+/// Replaces the clipboard's contents with `text` (Unicode text).
+pub fn set_clipboard(text: &str) -> Result<()> {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        if memory.is_null() {
+            bail!("no memory for the clipboard");
+        }
+        let target = GlobalLock(memory).cast::<u16>();
+        if target.is_null() {
+            GlobalFree(memory);
+            bail!("could not lock clipboard memory");
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+        GlobalUnlock(memory);
+        // Another program may hold the clipboard for a moment.
+        let mut opened = false;
+        for _ in 0..20 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !opened {
+            GlobalFree(memory);
+            bail!("the clipboard is in use by another program");
+        }
+        EmptyClipboard();
+        // On success the system owns `memory`.
+        if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+            CloseClipboard();
+            GlobalFree(memory);
+            bail!("could not set the clipboard");
+        }
+        CloseClipboard();
+    }
+    Ok(())
 }
 
 const INPUT_MOUSE: u32 = 0;
@@ -300,6 +361,23 @@ mod tests {
         p.move_by(0.4, -0.4).unwrap();
         p.move_by(0.4, -0.4).unwrap();
         assert!((p.carry.0 - 0.8).abs() < 1e-9 && (p.carry.1 + 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_clipboard_round_trips_unicode_text() {
+        let text = "paste ✓ 日本 😀";
+        set_clipboard(text).unwrap();
+        let read = unsafe {
+            assert_ne!(OpenClipboard(std::ptr::null_mut()), 0);
+            let memory = GetClipboardData(CF_UNICODETEXT);
+            let units = GlobalLock(memory).cast::<u16>();
+            let len = (0..).take_while(|i| *units.add(*i) != 0).count();
+            let read = String::from_utf16(std::slice::from_raw_parts(units, len)).unwrap();
+            GlobalUnlock(memory);
+            CloseClipboard();
+            read
+        };
+        assert_eq!(read, text);
     }
 
     /// The real call, with a key no keyboard has (VK 0xE8 is unassigned): proves `SendInput` is linked,

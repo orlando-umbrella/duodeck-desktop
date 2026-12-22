@@ -47,3 +47,6 @@ jobs:
       - name: Test
         if: always()
         run: cargo test --locked --no-fail-fast
+      - name: The built engine starts, logs, answers its control endpoint and stops on quit
+        if: always()
+        run: node tools/windows-smoke.mjs target/debug/duodeck-engine.exe
