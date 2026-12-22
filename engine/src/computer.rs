@@ -412,7 +412,23 @@ pub fn valid_app_id(id: &str) -> bool {
         && id.len() <= 512
         && !id.contains("..")
         && id.chars().all(|c| {
-            c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '!' | '{' | '}' | '\\' | ' ' | '(' | ')' | ',' | '+' | ':' | '\'')
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '-'
+                        | '_'
+                        | '!'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | ' '
+                        | '('
+                        | ')'
+                        | ','
+                        | '+'
+                        | ':'
+                        | '\''
+                )
         })
 }
 fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {

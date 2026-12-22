@@ -205,7 +205,10 @@ fn parse_start_apps(output: &[u8]) -> Result<Value> {
     let apps: Vec<Value> = found
         .into_iter()
         .filter(|app| {
-            let (name, id) = (app["name"].as_str().unwrap_or(""), app["bundleId"].as_str().unwrap_or(""));
+            let (name, id) = (
+                app["name"].as_str().unwrap_or(""),
+                app["bundleId"].as_str().unwrap_or(""),
+            );
             !name.is_empty() && crate::computer::valid_app_id(id) && seen.insert(id.to_owned())
         })
         .map(|app| json!({"name":app["name"],"bundleId":app["bundleId"]}))
@@ -214,7 +217,9 @@ fn parse_start_apps(output: &[u8]) -> Result<Value> {
 }
 async fn scan_windows() -> Result<Value> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let mut command = Command::new(format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"));
+    let mut command = Command::new(format!(
+        r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"
+    ));
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT])
         .kill_on_drop(true)
@@ -223,7 +228,10 @@ async fn scan_windows() -> Result<Value> {
         .await
         .context("app scan timed out")??;
     if !output.status.success() {
-        bail!("app scan failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!(
+            "app scan failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     parse_start_apps(&output.stdout)
 }
