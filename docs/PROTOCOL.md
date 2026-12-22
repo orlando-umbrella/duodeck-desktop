@@ -131,12 +131,12 @@ without codes, tokens, or caller-provided names.
 
 The native macOS menu-bar settings app uses a separate random loopback port and
 an Authorization bearer secret in private `control.json`. Its `/control` POST
-commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`) are never routed on the LAN listener and
+commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`, `quit`) are never routed on the LAN listener and
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
 command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
 does not see it until it restarts. `activity` in `status` (`idleSeconds` since the last phone press, dial, dragged level,
-pointer or key input, `held`, `pluginInstall`) tells the app when it can install an update. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
+pointer or key input, `held`, `pluginInstall`) tells the app when it can install an update. `quit` stops the engine cleanly (it reaps its plugins and removes the control file); the Windows tray app uses it because Windows has no SIGTERM to send. The control file (`url`, `secret`, `pid`) is removed on normal shutdown. This trusts the local OS user,
 who already owns the engine’s identity files.
 
 ## Envelope
@@ -417,6 +417,8 @@ the macOS Accessibility permission (`permissions.accessibility` in `engine.info`
 | `key.combo` | `{ "keys": ["cmd", "shift", "4"] }` or `{ "keys": "ctrl+left" }` | One non-modifier key plus any modifiers (`cmd`, `shift`, `alt`/`option`, `ctrl`, `fn`), at most 8 names. Keys: `a`–`z`, `0`–`9`, punctuation (`-`, `=`, `[`, `]`, `;`, `'`, `,`, `.`, `/`, `\`, `` ` ``), `space`, `tab`, `return`, `esc`, `delete`, `forwarddelete`, `home`, `end`, `pageup`, `pagedown`, `left`, `right`, `up`, `down`, `f1`–`f20`. Posts key down then up, with the named modifiers plus any held by `key.modifiers`. The key is a physical key code, so this is what a hardware keyboard sends (use it, not `key.text`, for a keyboard that has to work with shortcuts). |
 | `key.modifiers` | `{ "keys": ["cmd", "shift"] }` | The modifiers held down **now**, as the whole set: the engine presses the modifier keys that are new and releases those that are gone (an empty list releases all). While held they ride on every `key.combo`, `pointer.button`, `pointer.move` and `pointer.scroll`, so a phone can hold Command and tap Tab repeatedly (the app switcher stays open) or control+click. Names: `cmd`, `shift`, `alt`/`option`, `ctrl`, `fn`. Safety: the engine releases everything when the phone's socket closes and after 60 s with no input at all. |
 | `key.system` | `{ "key": "volumeup" }` | A key that is not a keyboard key to macOS, pressed and released: `volumeup`, `volumedown`, `mute`, `brightnessup`, `brightnessdown`, `playpause`, `next`, `previous` (a MacBook's function row). |
+
+**On Windows** the same messages work with these differences. `os` in `engine.info` is `windows`, and no permission is needed (`permissions.accessibility` is always `true`; the system drops input only for windows of an elevated program). `cmd`/`command` is the shortcut key, so it presses **Control** (a profile written for a Mac copies and pastes the same way); `win`/`windows`/`super`/`meta` is the Windows key; `fn` and `option` map to nothing and Alt. Key codes stay macOS virtual key codes (US layout positions) and are translated to Windows virtual keys. `key.system` has no `brightnessup`/`brightnessdown` (no such keys exist; the call fails). `hotkey` and `paste` built-in actions (`paste` puts the text on the clipboard, then presses Control+V) and `media` work; `open-link` opens the default browser. Screen streaming, installed-apps list, Shortcuts, appearance, dials and live tiles are not available yet and are omitted or fail with an error.
 
 Invalid events (bad numbers, unknown key names) are logged and dropped; the socket stays up. When
 Accessibility is not granted the engine drops the events and sends at most one
