@@ -189,6 +189,9 @@ fn finite(dx: f64, dy: f64) -> Result<()> {
     Ok(())
 }
 
+/// The Windows key. Not a macOS modifier, so no macOS flag bit means it; Windows only (`modifier_flag`).
+#[cfg(windows)]
+const WIN: u64 = 1 << 40;
 const CMD: u64 = 1 << 20;
 const SHIFT: u64 = 1 << 17;
 const OPTION: u64 = 1 << 19;
@@ -198,6 +201,8 @@ const FN: u64 = 1 << 23;
 /// The flag for a modifier name, `None` for anything else.
 fn modifier_flag(name: &str) -> Option<u64> {
     Some(match name.trim().to_lowercase().as_str() {
+        #[cfg(windows)]
+        "win" | "windows" | "meta" | "super" => WIN,
         "cmd" | "command" | "meta" | "super" => CMD,
         "shift" => SHIFT,
         "alt" | "option" | "opt" => OPTION,
@@ -431,7 +436,11 @@ fn make_poster() -> Box<dyn Poster + Send> {
     {
         Box::new(mac::MacPoster::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Box::new(win::WinPoster::new())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Box::new(sink::Unsupported)
     }
@@ -521,6 +530,15 @@ fn worker(rx: Receiver<Queued>, mut poster: Box<dyn Poster + Send>) {
         }
     }
 }
+
+#[cfg(any(windows, test))]
+#[path = "input_winkeys.rs"]
+mod winkeys;
+#[cfg(windows)]
+#[path = "input_win.rs"]
+mod win;
+#[cfg(windows)]
+pub use win::{tap, tap_system};
 
 mod sink {
     use super::*;

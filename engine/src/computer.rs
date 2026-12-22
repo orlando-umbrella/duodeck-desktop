@@ -239,7 +239,8 @@ pub fn request_accessibility() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        // Windows needs no permission to post input (only elevated windows refuse it).
+        cfg!(windows)
     }
 }
 /// 0 = not sampled yet, 1 = not trusted, 2 = trusted.
@@ -293,7 +294,8 @@ pub fn accessibility_now() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        // Windows needs no permission to post input (only elevated windows refuse it).
+        cfg!(windows)
     }
 }
 /// The last sample without ever waiting; false until there is one.
@@ -305,7 +307,8 @@ pub fn accessibility_sample() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        // Windows needs no permission to post input (only elevated windows refuse it).
+        cfg!(windows)
     }
 }
 /// Whether macOS Accessibility is granted to this process (at most ~1 s old).
@@ -325,7 +328,8 @@ pub fn accessibility() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        // Windows needs no permission to post input (only elevated windows refuse it).
+        cfg!(windows)
     }
 }
 #[cfg(target_os = "macos")]
@@ -371,7 +375,11 @@ fn key(key: u16, flags: u64) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::input::tap(key, flags)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (key, flags);
         bail!("macOS required")
@@ -522,6 +530,32 @@ pub async fn appearance(runner: &dyn Runner) -> bool {
     )
 }
 
+/// A media key for whatever app is playing: play/pause, next or previous.
+#[cfg(windows)]
+async fn media(command: &str) -> Result<()> {
+    use crate::input::SystemKey;
+    crate::input::tap_system(match command {
+        "playPause" => SystemKey::PlayPause,
+        "next" => SystemKey::Next,
+        "previous" => SystemKey::Previous,
+        _ => bail!("media command must be playPause, next or previous"),
+    })
+}
+#[cfg(not(windows))]
+async fn media(command: &str) -> Result<()> {
+    let code = match command {
+        "playPause" => 16,
+        "next" => 17,
+        "previous" => 18,
+        _ => bail!("media command must be playPause, next or previous"),
+    };
+    // AppKit creates the standard NX_SYSDEFINED media key events, for the active media app.
+    let script = format!(
+        "ObjC.import('AppKit'); ObjC.import('CoreGraphics'); for (const state of [10,11]) {{ const e=$.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(14,$.NSMakePoint(0,0),0,0,0,null,8,({code}<<16)|(state<<8),-1); $.CGEventPost(0,e.CGEvent); }}"
+    );
+    run("/usr/bin/osascript", &["-l", "JavaScript", "-e", &script]).await
+}
+
 pub async fn execute(action: &str, settings: &Value) -> Result<()> {
     execute_for(action, settings, accessibility(), &System).await
 }
@@ -617,19 +651,7 @@ async fn execute_for(
         }
         "scrub" => bail!("dial actions run from a dial"),
         "screen" => execute_screen(settings).await,
-        "media" => {
-            let code = match text(settings, "command")? {
-                "playPause" => 16,
-                "next" => 17,
-                "previous" => 18,
-                _ => bail!("media command must be playPause, next or previous"),
-            };
-            // AppKit creates the standard NX_SYSDEFINED media key events, for the active media app.
-            let script = format!(
-                "ObjC.import('AppKit'); ObjC.import('CoreGraphics'); for (const state of [10,11]) {{ const e=$.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(14,$.NSMakePoint(0,0),0,0,0,null,8,({code}<<16)|(state<<8),-1); $.CGEventPost(0,e.CGEvent); }}"
-            );
-            run("/usr/bin/osascript", &["-l", "JavaScript", "-e", &script]).await
-        }
+        "media" => media(text(settings, "command")?).await,
         // The live value is sampled by `tiles`; the key itself does nothing.
         "cpu" | "memory" | "disk" | "battery" | "network" => Ok(()),
         "now-playing" => crate::tiles::play_pause().await,
