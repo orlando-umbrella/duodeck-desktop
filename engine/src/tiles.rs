@@ -232,10 +232,8 @@ pub struct Track {
 pub fn parse_track(output: &str) -> Option<Track> {
     let v: Value = serde_json::from_str(output.trim()).ok()?;
     let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
-    let player = match v["player"].as_str()? {
-        p @ ("Music" | "Spotify") => p.to_owned(),
-        _ => return None,
-    };
+    // The Mac scripts name Music or Spotify; Windows reports whichever app owns the media session.
+    let player = v["player"].as_str().filter(|p| !p.is_empty())?.to_owned();
     let title = text("title");
     if title.is_empty() {
         return None;
@@ -574,6 +572,21 @@ const MUSIC_ART_SCRIPT: &[&str] = &[
     "end run",
 ];
 
+#[cfg(windows)]
+#[path = "tiles_win.rs"]
+mod win;
+/// The source the engine reads: this computer.
+pub fn system_source() -> Arc<dyn Source> {
+    #[cfg(windows)]
+    {
+        Arc::new(win::WinSource::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(MacSource::new())
+    }
+}
+
 pub struct MacSource {
     http: reqwest::Client,
 }
@@ -727,9 +740,13 @@ fn mac_cpu_ticks() -> Option<Ticks> {
 
 /// Play/pause the player the tile is showing.
 pub async fn play_pause() -> Result<()> {
+    #[cfg(windows)]
+    return crate::input::tap_system(crate::input::SystemKey::PlayPause);
+    #[cfg(not(windows))]
     if !cfg!(target_os = "macos") {
         bail!("computer actions require macOS");
     }
+    #[cfg(not(windows))]
     match osascript(&["-l", "JavaScript", "-e", PLAYER_SCRIPT, "toggle"]).await {
         Some(_) => Ok(()),
         None => bail!("scripting the player failed (Automation permission?)"),
