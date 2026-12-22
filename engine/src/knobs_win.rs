@@ -126,7 +126,7 @@ impl Endpoint {
     fn muted(&self) -> bool {
         let mut muted = 0i32;
         let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = unsafe { method(self.0, 15) };
-        unsafe { get(self.0, &mut muted) } >= 0 && muted != 0
+        (unsafe { get(self.0, &mut muted) }) >= 0 && muted != 0
     }
     fn set_muted(&self, muted: bool) -> Result<()> {
         let set: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 = unsafe { method(self.0, 14) };

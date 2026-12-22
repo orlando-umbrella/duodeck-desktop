@@ -6,7 +6,9 @@
 //!
 //! The system is read through a [`Source`], so tests inject a fake instead of Mach and `osascript`.
 use crate::host::Host;
-use anyhow::{Result, bail};
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
