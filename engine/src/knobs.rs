@@ -968,7 +968,11 @@ mod mac {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+#[path = "knobs_win.rs"]
+mod mac;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod mac {
     use super::{Reading, VolumeState};
     use anyhow::{Result, bail};

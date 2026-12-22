@@ -17,7 +17,7 @@ const ACTIONS: [(&str, &str); 17] = [
     ("cpu", "CPU"),
     ("memory", "Memory"),
     ("disk", "Disk"),
-    ("battery", "Mac battery"),
+    ("battery", "Battery"),
     ("network", "Network"),
     ("now-playing", "Now playing"),
     ("appearance", "Appearance"),
@@ -47,9 +47,21 @@ pub fn is_action(action: &str) -> bool {
         .iter()
         .any(|(id, _)| action == format!("{PLUGIN_ID}.{id}"))
 }
+/// Whether this computer can run a built-in. A Mac runs all of them; Windows has no Shortcuts, scrubbing the player,
+/// the dark-mode tile or the lock/sleep action yet. Brightness needs a laptop panel on both.
+fn available(id: &str) -> bool {
+    let supported = if cfg!(target_os = "macos") {
+        true
+    } else if cfg!(windows) {
+        !matches!(id, "shortcut" | "scrub" | "appearance" | "screen")
+    } else {
+        false
+    };
+    supported && (id != "brightness" || crate::knobs::has_builtin_display())
+}
 pub fn info() -> Value {
     json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":crate::host::ENGINE_VERSION,"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
-        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":cfg!(target_os="macos") && (*id != "brightness" || crate::knobs::has_builtin_display()),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media"),"sensitive":is_sensitive(id)});
+        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":available(id),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media"),"sensitive":is_sensitive(id)});
         if let Some(declared) = DECLARED.get(id) {
             action["duodeck"] = declared.clone();
         }
@@ -431,6 +443,7 @@ const APPEARANCE_TOGGLE: (&str, &[&str]) = (
 );
 /// `defaults read -g AppleInterfaceStyle` prints `Dark` in dark mode; a light Mac has no such key at
 /// all, so a failed read means light.
+#[cfg_attr(windows, allow(dead_code))]
 const APPEARANCE_STYLE: (&str, &[&str]) =
     ("/usr/bin/defaults", &["read", "-g", "AppleInterfaceStyle"]);
 
@@ -516,11 +529,13 @@ impl Runner for System {
 }
 
 /// The Mac's current appearance: true = dark. `Dark` means dark; a missing key means light.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn parse_appearance(output: Option<&str>) -> bool {
     output.is_some_and(|out| out.trim() == "Dark")
 }
 
 /// Reads the current appearance through `runner`.
+#[cfg_attr(windows, allow(dead_code))]
 pub async fn appearance(runner: &dyn Runner) -> bool {
     parse_appearance(
         runner

@@ -180,7 +180,7 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(tiles::run(
         shared.clone(),
-        Arc::new(tiles::MacSource::new()),
+        tiles::system_source(),
         tiles::Timing::default(),
     ));
     let plugin_app = Router::new()

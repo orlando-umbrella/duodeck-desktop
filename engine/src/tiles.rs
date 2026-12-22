@@ -5,8 +5,12 @@
 //! `osascript`. A `slots.show` that adds a tile wakes it, and the new tile gets a render at once.
 //!
 //! The system is read through a [`Source`], so tests inject a fake instead of Mach and `osascript`.
+// The macOS readers and their parsers are not used on Windows (`tiles_win.rs` replaces them).
+#![cfg_attr(windows, allow(dead_code))]
 use crate::host::Host;
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(not(windows))]
+use anyhow::bail;
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
@@ -232,10 +236,8 @@ pub struct Track {
 pub fn parse_track(output: &str) -> Option<Track> {
     let v: Value = serde_json::from_str(output.trim()).ok()?;
     let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
-    let player = match v["player"].as_str()? {
-        p @ ("Music" | "Spotify") => p.to_owned(),
-        _ => return None,
-    };
+    // The Mac scripts name Music or Spotify; Windows reports whichever app owns the media session.
+    let player = v["player"].as_str().filter(|p| !p.is_empty())?.to_owned();
     let title = text("title");
     if title.is_empty() {
         return None;
@@ -574,6 +576,21 @@ const MUSIC_ART_SCRIPT: &[&str] = &[
     "end run",
 ];
 
+#[cfg(windows)]
+#[path = "tiles_win.rs"]
+mod win;
+/// The source the engine reads: this computer.
+pub fn system_source() -> Arc<dyn Source> {
+    #[cfg(windows)]
+    {
+        Arc::new(win::WinSource::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(MacSource::new())
+    }
+}
+
 pub struct MacSource {
     http: reqwest::Client,
 }
@@ -727,9 +744,13 @@ fn mac_cpu_ticks() -> Option<Ticks> {
 
 /// Play/pause the player the tile is showing.
 pub async fn play_pause() -> Result<()> {
+    #[cfg(windows)]
+    return crate::input::tap_system(crate::input::SystemKey::PlayPause);
+    #[cfg(not(windows))]
     if !cfg!(target_os = "macos") {
         bail!("computer actions require macOS");
     }
+    #[cfg(not(windows))]
     match osascript(&["-l", "JavaScript", "-e", PLAYER_SCRIPT, "toggle"]).await {
         Some(_) => Ok(()),
         None => bail!("scripting the player failed (Automation permission?)"),
@@ -784,7 +805,7 @@ mod tests {
             "",
             "not json",
             r#"{"player":"Music","title":""}"#,
-            r#"{"player":"Evil","title":"x"}"#,
+            r#"{"player":"","title":"x"}"#,
             "[1]",
         ] {
             assert!(parse_track(nothing).is_none(), "{nothing:?}");
