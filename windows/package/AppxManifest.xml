@@ -31,13 +31,6 @@
         <desktop:Extension Category="windows.startupTask" Executable="DuoDeck\duodeck-tray.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="DuoDeckStartup" Enabled="true" DisplayName="DuoDeck" />
         </desktop:Extension>
-        <!-- The phone connects to the engine over the local network (HTTPS on 7878, Bonjour on UDP 5353): allow it on private networks only. -->
-        <desktop2:Extension Category="windows.firewallRules">
-          <desktop2:FirewallRules Executable="DuoDeck\duodeck-engine.exe">
-            <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="private" />
-            <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="private" />
-          </desktop2:FirewallRules>
-        </desktop2:Extension>
       </Extensions>
     </Application>
   </Applications>
@@ -45,4 +38,13 @@
     <!-- The engine runs Stream Deck plugins (Node.js or native programs) and posts keyboard and pointer input. -->
     <rescap:Capability Name="runFullTrust" />
   </Capabilities>
+  <Extensions>
+    <!-- The phone connects to the engine over the local network (HTTPS on 7878, Bonjour on UDP 5353): allow it on private networks only. -->
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="DuoDeck\duodeck-engine.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="private" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="private" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
 </Package>
