@@ -105,6 +105,21 @@ pub fn set_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Empties the clipboard, whatever it held.
+pub fn clear_clipboard() -> Result<()> {
+    unsafe {
+        for _ in 0..20 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                EmptyClipboard();
+                CloseClipboard();
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    bail!("the clipboard is in use by another program")
+}
+
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
 const MOVE: u32 = 0x0001;

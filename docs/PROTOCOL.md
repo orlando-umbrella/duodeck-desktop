@@ -336,6 +336,30 @@ emits a slot-keyed `alert`. They accept these settings:
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
 | `appearance` | none | Live tile ([below](#live-tile-values)). Key down toggles the Mac between Light and Dark appearance through System Events (`osascript`); the first use asks for macOS Automation permission. |
 | `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`CGSession -suspend`) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
+| `quit-app` | none | **Sensitive.** Quits the frontmost app: Command-Q on a Mac, Alt-F4 on Windows (closes its window). |
+| `focus-app` | `{ "bundleId": "com.apple.calculator" }` | Same as `open-app`: starts the app or brings it to the front. |
+| `minimize-window` | `{ "mode": "minimize" }` or `"hide"` | Minimizes the active window (Command-M; Win+Down twice on Windows). `hide` hides the app on a Mac (Command-H). |
+| `show-desktop` | none | F11 on a Mac, Win+D on Windows. |
+| `tile-window` | `{ "place": "left" }` | `left`, `right`, `top`, `bottom`, `max` or `center`. A Mac uses the macOS 15 tiling keys (fn+Control with an arrow, F or C). Windows has `left`, `right` and `max` (Win+Arrow). |
+| `next-monitor` | none | Moves the active window to the next screen, keeping its place on it (System Events on a Mac, Win+Shift+Right on Windows). |
+| `switch-space` | `{ "direction": "right" }` | `left` or `right`: Control+Arrow on a Mac, Win+Control+Arrow on Windows. |
+| `open-file` | `{ "path": "~/Downloads" }` | Opens a file or folder with its default app. Programs and scripts (`.app`, `.command`, `.sh`, `.exe`, `.bat`, `.ps1`, ...) are refused. A leading `~/` is the user's home. |
+| `reveal-file` | `{ "path": "~/Downloads/a.zip" }` | Shows the file in Finder (`open -R`) or Explorer (`/select,`). |
+| `empty-trash` | none | **Sensitive.** Empties the Trash (Finder) or the Recycle Bin (`SHEmptyRecycleBinW`, no prompt). |
+| `eject-drive` | `{ "volume": "Backup" }` | A Mac: `diskutil eject /Volumes/<volume>`; the name is one folder name. Windows: a drive letter such as `E:` and the Explorer Eject verb. |
+| `pin-window` | none | Windows only. Toggles always-on-top for the active window. |
+| `stage-manager` | none | A Mac toggles Stage Manager (`com.apple.WindowManager GloballyEnabled`); Windows presses Win+Z (Snap layouts). |
+| `mission-control` | none | Mission Control on a Mac, Task View (Win+Tab) on Windows. |
+| `copy-text` | `{ "text": "..." }` | Puts the text on this computer's clipboard (no paste). |
+| `clear-clipboard` | none | Empties this computer's clipboard. |
+| `type-text` | `{ "text": "..." }` | Types the text key by key through the input queue (at most 2000 characters). |
+| `mouse-click` | `{ "click": "left" }` | `left`, `double` or `right`, at the pointer. |
+| `scroll` | `{ "direction": "down", "distance": "page" }` | `up`, `down`, `left`, `right`; `line` (60 px), `page` (300) or `far` (900). |
+| `zoom` | `{ "direction": "in" }` | `in`, `out` or `reset`: Command (Control on Windows) with `=`, `-`, `0`. |
+| `dictation` | none | Win+H on Windows; on a Mac the Edit > Start Dictation menu item of the frontmost app (English menus). |
+| `shell-script` | `{ "command": "..." }` | **Sensitive, macOS only.** `/bin/zsh -c`, 60 s limit. Never in a shared profile. |
+| `applescript` | `{ "language": "AppleScript", "script": "..." }` | **Sensitive, macOS only.** `osascript` (`AppleScript` or `JavaScript`), 60 s limit. Never in a shared profile. |
+| `project-task` | `{ "folder": "~/code/app", "tool": "npm", "task": "build" }` | **Sensitive, macOS only.** `npm run`, `make` or `cargo` with one task name (letters, digits, `: _ . -`) in a login zsh, 10 min limit. Never in a shared profile. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
