@@ -324,6 +324,15 @@ impl Drop for WinPoster {
 pub fn tap(code: u16, flags: u64) -> Result<()> {
     WinPoster::new().combo(Combo { flags, key: code })
 }
+/// Presses or releases one key without modifiers (used by push-to-talk).
+pub fn key_state(code: u16, down: bool) -> Result<()> {
+    let (vk, extended) = mac_key(code)?;
+    let mut flags = if extended { KEY_EXTENDED } else { 0 };
+    if !down {
+        flags |= KEY_UP;
+    }
+    send(&[key(vk, 0, flags)])
+}
 /// One media or volume key.
 pub fn tap_system(key: SystemKey) -> Result<()> {
     WinPoster::new().system(key)
