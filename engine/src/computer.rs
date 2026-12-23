@@ -407,7 +407,7 @@ pub fn last_input_at() -> Option<u64> {
         None
     }
 }
-fn key(key: u16, flags: u64) -> Result<()> {
+pub(crate) fn key(key: u16, flags: u64) -> Result<()> {
     #[cfg(target_os = "macos")]
     unsafe {
         for down in [true, false] {
@@ -638,15 +638,19 @@ pub(crate) async fn open_url(url: &str) -> Result<()> {
     run("/usr/bin/open", &["--", url]).await
 }
 /// Puts `value` on the clipboard and pastes it into the focused app.
-#[cfg(windows)]
 async fn paste(value: &str) -> Result<()> {
-    let value = value.to_owned();
-    tokio::task::spawn_blocking(move || crate::input::set_clipboard(&value)).await??;
+    copy(value).await?;
     // Command is the shortcut key on both systems: Control+V here.
     key(9, 1 << 20)
 }
+/// Puts `value` on this computer's clipboard.
+#[cfg(windows)]
+pub(crate) async fn copy(value: &str) -> Result<()> {
+    let value = value.to_owned();
+    tokio::task::spawn_blocking(move || crate::input::set_clipboard(&value)).await?
+}
 #[cfg(not(windows))]
-async fn paste(value: &str) -> Result<()> {
+pub(crate) async fn copy(value: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut child = Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
@@ -665,7 +669,7 @@ async fn paste(value: &str) -> Result<()> {
     {
         bail!("clipboard write failed");
     }
-    key(9, 1 << 20)
+    Ok(())
 }
 
 /// A media key for whatever app is playing: play/pause, next or previous.
