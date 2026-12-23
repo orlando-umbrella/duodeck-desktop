@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
 pub const ACTION: Builtin = Builtin {
-    id: "wifi",
+    id: "wifi-toggle",
     name: "Toggle Wi-Fi",
     os: MAC_WINDOWS,
     controllers: KEY,
