@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn maps_every_call_app_and_is_sensitive() {
-        assert!(ACTION.sensitive);
+        const { assert!(ACTION.sensitive) };
         assert_eq!(shortcut("zoom", false).unwrap(), (13, CMD));
         assert_eq!(shortcut("zoom", true).unwrap(), (12, OPTION));
         assert_eq!(shortcut("teams", false).unwrap(), (4, CMD | SHIFT));
