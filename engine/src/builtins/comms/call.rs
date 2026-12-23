@@ -27,10 +27,16 @@ fn press(settings: &Value) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '
 
 fn link(settings: &Value, windows: bool) -> Result<String> {
     let who = crate::computer::text(settings, "number")?;
-    if !who
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "+*#,;-.@ ()".contains(c))
-    {
+    // A phone number, or (with an @) an Apple ID: nothing else reaches the link.
+    let apple_id = who.contains('@');
+    let ok = |c: char| {
+        if apple_id {
+            c.is_ascii_alphanumeric() || "@.-_+".contains(c)
+        } else {
+            c.is_ascii_digit() || "+*#,;-.() ".contains(c)
+        }
+    };
+    if !who.chars().all(ok) {
         anyhow::bail!("number has characters that are not allowed");
     }
     let who = who.replace(' ', "");
