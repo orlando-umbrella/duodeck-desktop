@@ -70,6 +70,9 @@ fn main() {
         "CoreVideo",
         "CoreGraphics",
         "Foundation",
+        "AVFoundation",
+        "AppKit",
+        "CoreImage",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

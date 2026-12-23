@@ -238,6 +238,11 @@ impl AudioSink for CoreAudioSink {
 pub fn core_audio() -> Arc<dyn AudioSink> {
     Arc::new(CoreAudioSink)
 }
+/// What the default speakers are playing right now, 0..1.
+#[cfg(windows)]
+pub fn output_peak() -> Result<f64> {
+    mac::output_peak()
+}
 /// Flips the mute of the default microphone.
 #[cfg(windows)]
 pub fn toggle_mic_mute() -> Result<()> {
@@ -462,6 +467,26 @@ function state(p) {
 }
 function read() { const p = players(); return p ? state(p) : JSON.stringify({}); }
 "#;
+/// Windows: the system media session, whatever player has it (builtins/media/winmedia.rs).
+#[cfg(windows)]
+async fn scrub_command(call: &str) -> Result<Value> {
+    // `call` is "read()", "toggle()" or "seek(<whole seconds>)", built from fixed names and integers.
+    let (mode, delta) = match call {
+        "read()" => ("read", 0),
+        "toggle()" => ("toggle", 0),
+        other => (
+            "seek",
+            other
+                .strip_prefix("seek(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<i64>().ok())
+                .context("unknown scrub call")?,
+        ),
+    };
+    let out = crate::builtins::media::winmedia::run(mode, delta).await?;
+    Ok(serde_json::from_str(&out).unwrap_or(json!({})))
+}
+#[cfg(not(windows))]
 async fn scrub_command(call: &str) -> Result<Value> {
     // `call` is built from integers and fixed names only, never from a phone-supplied string.
     let script = format!("{SCRUB_SCRIPT}\n{call};");

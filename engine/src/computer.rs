@@ -9,7 +9,6 @@ const DIAL: &[&str] = &["Encoder"];
 // Volume and brightness also run as keys: their `mode` setting (volume mute, up and down; brightness up and down).
 const DIAL_KEY: &[&str] = &["Encoder", "Keypad"];
 /// The older built-ins, run by [`execute_for`]; their forms are in [`DECLARED`]. New ones go in `builtins/`.
-/// Windows has no scrubbing of the player, the dark-mode tile or the lock/sleep action yet.
 pub(crate) const BUILTINS: &[Builtin] = &[
     old("open-app", "Open app", MAC_WINDOWS, KEY, false),
     old("paste", "Paste text", MAC_WINDOWS, KEY, true),
@@ -23,7 +22,7 @@ pub(crate) const BUILTINS: &[Builtin] = &[
         DIAL_KEY,
         false,
     ),
-    old("scrub", "Media scrub", MAC, DIAL, false),
+    old("scrub", "Media scrub", MAC_WINDOWS, DIAL, false),
     old("cpu", "CPU", MAC_WINDOWS, KEY, false),
     old("memory", "Memory", MAC_WINDOWS, KEY, false),
     old("disk", "Disk", MAC_WINDOWS, KEY, false),

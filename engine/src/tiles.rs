@@ -47,6 +47,7 @@ pub enum Kind {
     Ip,
     Thermal,
     KeepAwake,
+    AudioLevel,
 }
 impl Kind {
     pub fn of(action: &str) -> Option<Kind> {
@@ -67,6 +68,7 @@ impl Kind {
             "ip" => Some(Kind::Ip),
             "thermal" => Some(Kind::Thermal),
             "keep-awake" => Some(Kind::KeepAwake),
+            "audio-level" => Some(Kind::AudioLevel),
             _ => None,
         }
     }
@@ -484,6 +486,10 @@ pub trait Source: Send + Sync + 'static {
     fn thermal(&self) -> Fut<Option<(String, bool)>> {
         Box::pin(async { None })
     }
+    /// How loud it is, 0..1: the speakers on Windows, the microphone on macOS.
+    fn audio_level(&self) -> Fut<Option<f64>> {
+        Box::pin(async { crate::builtins::media::audio_level::peak().await })
+    }
     fn keep_awake(&self) -> Fut<(bool, Option<u64>)> {
         Box::pin(async { crate::builtins::system::keep_awake::status() })
     }
@@ -531,6 +537,9 @@ impl Sampler {
             Kind::Wifi => wifi_value(self.source.wifi().await),
             Kind::Ip => ip_value(self.source.ip().await),
             Kind::Thermal => thermal_value(self.source.thermal().await),
+            Kind::AudioLevel => {
+                crate::builtins::media::audio_level::level_value(self.source.audio_level().await)
+            }
             Kind::KeepAwake => {
                 let (active, rem) = self.source.keep_awake().await;
                 keep_awake_value(active, rem)
