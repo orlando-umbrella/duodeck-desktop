@@ -34,5 +34,5 @@ async fn clear() -> Result<()> {
 #[cfg(not(windows))]
 async fn clear() -> Result<()> {
     // An empty text replaces whatever was there.
-    crate::computer::copy("").await
+    crate::computer::copy_text("").await
 }

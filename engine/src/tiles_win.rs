@@ -189,6 +189,393 @@ impl Source for WinSource {
     fn artwork(&self, _: &Track) -> Fut<Option<String>> {
         Box::pin(async { None })
     }
+    fn appearance(&self) -> Fut<bool> {
+        Box::pin(async { crate::computer::win_is_dark() })
+    }
+    fn gpu(&self) -> Fut<Option<f64>> {
+        Box::pin(async { tokio::task::spawn_blocking(win_gpu).await.ok().flatten() })
+    }
+    fn bt_battery(&self) -> Fut<Option<(String, u8)>> {
+        Box::pin(async {
+            tokio::task::spawn_blocking(win_bt_battery)
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+    fn wifi(&self) -> Fut<Option<(String, Option<u8>)>> {
+        Box::pin(async { tokio::task::spawn_blocking(win_wifi).await.ok().flatten() })
+    }
+    fn thermal(&self) -> Fut<Option<(String, bool)>> {
+        Box::pin(async {
+            let mut status = PowerStatus::default();
+            if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+                return None;
+            }
+            let saver = status.saver != 0;
+            // Windows does not expose a generic user-mode CPU thermal sensor without admin/WMI.
+            Some((if saver { "Battery Saver" } else { "Normal" }.into(), saver))
+        })
+    }
+}
+
+/// GPU utilization (%) across Windows GPU Engine PDH counters.
+fn win_gpu() -> Option<f64> {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PdhFmtCounterValue {
+        status: u32,
+        value: f64,
+    }
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PdhFmtCounterValueItemW {
+        name: *mut u16,
+        fmt: PdhFmtCounterValue,
+    }
+
+    #[link(name = "pdh")]
+    unsafe extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user_data: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: *mut c_void,
+            path: *const u16,
+            user_data: usize,
+            counter: *mut *mut c_void,
+        ) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            counter: *mut c_void,
+            format: u32,
+            buffer_size: *mut u32,
+            item_count: *mut u32,
+            item_buffer: *mut PdhFmtCounterValueItemW,
+        ) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+    }
+
+    let mut query = null_mut();
+    if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+        return None;
+    }
+    let path: Vec<u16> = r"\GPU Engine(*)\Utilization Percentage"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut counter = null_mut();
+    let added = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) };
+    if added != 0 {
+        unsafe { PdhCloseQuery(query) };
+        return None;
+    }
+    let _ = unsafe { PdhCollectQueryData(query) };
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        unsafe { PdhCloseQuery(query) };
+        return None;
+    }
+    let (mut buf_size, mut count) = (0u32, 0u32);
+    let first = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut count,
+            null_mut(),
+        )
+    };
+    let result = if (first == PDH_MORE_DATA || first == 0) && buf_size > 0 {
+        let mut raw = vec![0u8; buf_size as usize];
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut count,
+                raw.as_mut_ptr().cast::<PdhFmtCounterValueItemW>(),
+            )
+        };
+        if status == 0 && count > 0 {
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    raw.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                    count as usize,
+                )
+            };
+            let total: f64 = items
+                .iter()
+                .filter(|item| item.fmt.status == 0 && item.fmt.value.is_finite())
+                .map(|item| item.fmt.value)
+                .sum();
+            Some(total.clamp(0.0, 100.0))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { PdhCloseQuery(query) };
+    result
+}
+
+/// First connected Bluetooth device reporting `DEVPKEY_Bluetooth_Battery`.
+fn win_bt_battery() -> Option<(String, u8)> {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    const DIGCF_PRESENT: u32 = 0x0000_0002;
+    const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DevPropKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct SpDevInfoData {
+        cb_size: u32,
+        class_guid: Guid,
+        dev_inst: u32,
+        reserved: usize,
+    }
+
+    const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
+        fmtid: Guid(
+            0x104E_A319,
+            0x6EE2,
+            0x4701,
+            [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
+        ),
+        pid: 2,
+    };
+    const DEVPKEY_NAME: DevPropKey = DevPropKey {
+        fmtid: Guid(
+            0xB725_F130,
+            0x47EF,
+            0x101A,
+            [0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC],
+        ),
+        pid: 10,
+    };
+
+    #[link(name = "setupapi")]
+    unsafe extern "system" {
+        fn SetupDiGetClassDevsW(
+            class_guid: *const Guid,
+            enumerator: *const u16,
+            hwnd: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SetupDiEnumDeviceInfo(set: *mut c_void, index: u32, data: *mut SpDevInfoData) -> i32;
+        fn SetupDiGetDevicePropertyW(
+            set: *mut c_void,
+            data: *const SpDevInfoData,
+            key: *const DevPropKey,
+            prop_type: *mut u32,
+            buf: *mut u8,
+            buf_size: u32,
+            required: *mut u32,
+            flags: u32,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(set: *mut c_void) -> i32;
+    }
+
+    let set = unsafe {
+        SetupDiGetClassDevsW(
+            std::ptr::null(),
+            std::ptr::null(),
+            null_mut(),
+            DIGCF_PRESENT | DIGCF_ALLCLASSES,
+        )
+    };
+    if set.is_null() || set == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut found = None;
+    let mut index = 0u32;
+    loop {
+        let mut data = SpDevInfoData {
+            cb_size: size_of::<SpDevInfoData>() as u32,
+            class_guid: Guid(0, 0, 0, [0; 8]),
+            dev_inst: 0,
+            reserved: 0,
+        };
+        if unsafe { SetupDiEnumDeviceInfo(set, index, &mut data) } == 0 {
+            break;
+        }
+        index += 1;
+        let mut prop_type = 0u32;
+        let mut level = 0u8;
+        let mut req = 0u32;
+        if unsafe {
+            SetupDiGetDevicePropertyW(
+                set,
+                &data,
+                &DEVPKEY_BLUETOOTH_BATTERY,
+                &mut prop_type,
+                &mut level,
+                1,
+                &mut req,
+                0,
+            )
+        } != 0
+        {
+            let mut name_buf = [0u16; 128];
+            let mut name_req = 0u32;
+            let name = if unsafe {
+                SetupDiGetDevicePropertyW(
+                    set,
+                    &data,
+                    &DEVPKEY_NAME,
+                    &mut prop_type,
+                    name_buf.as_mut_ptr().cast::<u8>(),
+                    (name_buf.len() * 2) as u32,
+                    &mut name_req,
+                    0,
+                )
+            } != 0
+            {
+                let len = name_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(name_buf.len());
+                String::from_utf16_lossy(&name_buf[..len])
+            } else {
+                "Bluetooth".into()
+            };
+            found = Some((name, level));
+            break;
+        }
+    }
+    unsafe { SetupDiDestroyDeviceInfoList(set) };
+    found
+}
+
+/// Active Wi-Fi SSID and signal quality (0..100%) via `wlanapi`.
+fn win_wifi() -> Option<(String, Option<u8>)> {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct WlanInterfaceInfo {
+        guid: [u8; 16],
+        description: [u16; 256],
+        state: u32,
+    }
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct WlanInterfaceInfoList {
+        count: u32,
+        index: u32,
+        items: [WlanInterfaceInfo; 1],
+    }
+    #[repr(C)]
+    struct Dot11Ssid {
+        length: u32,
+        ssid: [u8; 32],
+    }
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct WlanAssociationAttributes {
+        ssid: Dot11Ssid,
+        bss_type: u32,
+        bssid: [u8; 6],
+        phy_type: u32,
+        phy_index: u32,
+        signal_quality: u32,
+    }
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct WlanConnectionAttributes {
+        state: u32,
+        mode: u32,
+        profile_name: [u16; 256],
+        assoc: WlanAssociationAttributes,
+    }
+
+    #[link(name = "wlanapi")]
+    unsafe extern "system" {
+        fn WlanOpenHandle(
+            version: u32,
+            reserved: *mut c_void,
+            negotiated: *mut u32,
+            handle: *mut *mut c_void,
+        ) -> u32;
+        fn WlanCloseHandle(handle: *mut c_void, reserved: *mut c_void) -> u32;
+        fn WlanEnumInterfaces(
+            handle: *mut c_void,
+            reserved: *mut c_void,
+            list: *mut *mut WlanInterfaceInfoList,
+        ) -> u32;
+        fn WlanQueryInterface(
+            handle: *mut c_void,
+            guid: *const u8,
+            opcode: u32,
+            reserved: *mut c_void,
+            data_size: *mut u32,
+            data: *mut *mut c_void,
+            value_type: *mut u32,
+        ) -> u32;
+        fn WlanFreeMemory(memory: *mut c_void);
+    }
+
+    let (mut negotiated, mut handle) = (0u32, null_mut());
+    if unsafe { WlanOpenHandle(2, null_mut(), &mut negotiated, &mut handle) } != 0
+        || handle.is_null()
+    {
+        return None;
+    }
+    let mut list: *mut WlanInterfaceInfoList = null_mut();
+    let mut found = None;
+    if unsafe { WlanEnumInterfaces(handle, null_mut(), &mut list) } == 0 && !list.is_null() {
+        let count = unsafe { (*list).count } as usize;
+        let base = unsafe { (*list).items.as_ptr() };
+        for i in 0..count {
+            let iface = unsafe { &*base.add(i) };
+            let (mut size, mut data, mut vtype) = (0u32, null_mut(), 0u32);
+            if unsafe {
+                WlanQueryInterface(
+                    handle,
+                    iface.guid.as_ptr(),
+                    WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                    null_mut(),
+                    &mut size,
+                    &mut data,
+                    &mut vtype,
+                )
+            } == 0
+                && !data.is_null()
+                && (size as usize) >= size_of::<WlanConnectionAttributes>()
+            {
+                let conn = unsafe { &*data.cast::<WlanConnectionAttributes>() };
+                let len = (conn.assoc.ssid.length as usize).min(32);
+                let ssid = String::from_utf8_lossy(&conn.assoc.ssid.ssid[..len]).into_owned();
+                let signal =
+                    (conn.assoc.signal_quality <= 100).then_some(conn.assoc.signal_quality as u8);
+                unsafe { WlanFreeMemory(data) };
+                if !ssid.is_empty() {
+                    found = Some((ssid, signal));
+                    break;
+                }
+            }
+        }
+        unsafe { WlanFreeMemory(list.cast()) };
+    }
+    unsafe { WlanCloseHandle(handle, null_mut()) };
+    found
 }
 
 pub async fn run_player_script() -> Option<String> {

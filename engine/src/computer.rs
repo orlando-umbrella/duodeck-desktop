@@ -30,12 +30,12 @@ pub(crate) const BUILTINS: &[Builtin] = &[
     old("battery", "Battery", MAC_WINDOWS, KEY, false),
     old("network", "Network", MAC_WINDOWS, KEY, false),
     old("now-playing", "Now playing", MAC_WINDOWS, KEY, false),
-    old("appearance", "Appearance", MAC, KEY, false),
+    old("appearance", "Appearance", MAC_WINDOWS, KEY, false),
     // Locking or sleeping ends the user's session: a phone may ask for Face ID or a passcode first. The engine itself never
     // changes how the action runs.
     Builtin {
         sensitive: true,
-        ..old("screen", "Lock or sleep screen", MAC, KEY, false)
+        ..old("screen", "Lock or sleep screen", MAC_WINDOWS, KEY, false)
     },
 ];
 const fn old(
@@ -407,7 +407,10 @@ pub fn last_input_at() -> Option<u64> {
         None
     }
 }
-pub(crate) fn key(key: u16, flags: u64) -> Result<()> {
+pub(crate) fn send_key(code: u16, flags: u64) -> Result<()> {
+    key(code, flags)
+}
+fn key(key: u16, flags: u64) -> Result<()> {
     #[cfg(target_os = "macos")]
     unsafe {
         for down in [true, false] {
@@ -510,6 +513,7 @@ pub(crate) async fn run(program: &str, args: &[&str]) -> Result<()> {
 
 /// Toggles the appearance through System Events; `osascript` triggers the macOS Automation prompt
 /// (for System Events) once, on the first run.
+#[cfg_attr(windows, allow(dead_code))]
 const APPEARANCE_TOGGLE: (&str, &[&str]) = (
     "/usr/bin/osascript",
     &[
@@ -565,6 +569,7 @@ impl ScreenCommand {
 }
 /// Runs the screen mode's command through a caller-supplied runner. The seam lets unit tests capture
 /// the exact command per mode with a fake; the real path uses the same `run` helper as every other action.
+#[cfg_attr(windows, allow(dead_code))]
 pub async fn execute_screen_with<F, Fut>(settings: &Value, run_with: F) -> Result<()>
 where
     F: FnOnce(&'static str, &'static [&'static str]) -> Fut,
@@ -573,9 +578,173 @@ where
     let command = ScreenCommand::parse(settings)?;
     run_with(command.program, command.args).await
 }
-/// No confirmation is asked: a press runs the command directly (it only affects the user's own Mac).
+/// No confirmation is asked: a press runs the command directly (it only affects the user's own Mac/PC).
 async fn execute_screen(settings: &Value) -> Result<()> {
-    execute_screen_with(settings, run).await
+    #[cfg(windows)]
+    {
+        let cmd = ScreenCommand::parse(settings)?;
+        let sleep_display = cmd == SLEEP_DISPLAY;
+        tokio::task::spawn_blocking(move || win_screen(sleep_display)).await?
+    }
+    #[cfg(not(windows))]
+    {
+        execute_screen_with(settings, run).await
+    }
+}
+
+#[cfg(windows)]
+fn win_screen(sleep_display: bool) -> Result<()> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LockWorkStation() -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    if sleep_display {
+        const HWND_BROADCAST: *mut c_void = 0xFFFF as *mut c_void;
+        const WM_SYSCOMMAND: u32 = 0x0112;
+        const SC_MONITORPOWER: usize = 0xF170;
+        if unsafe { PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2) } == 0 {
+            bail!("Windows refused to sleep the display");
+        }
+        Ok(())
+    } else {
+        if unsafe { LockWorkStation() } == 0 {
+            bail!("Windows refused to lock the workstation");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+const PERSONALIZE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+/// Reads whether Windows AppsUseLightTheme is 0 (dark). Defaults to light on error.
+#[cfg(windows)]
+pub(crate) fn win_is_dark() -> bool {
+    use std::{ffi::c_void, ptr::null_mut};
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: *const u32,
+            kind: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+    let subkey: Vec<u16> = PERSONALIZE_SUBKEY.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
+    let mut handle = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut handle) } != 0 {
+        return false;
+    }
+    let mut data = 1u32;
+    let mut len = 4u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            value.as_ptr(),
+            std::ptr::null(),
+            null_mut(),
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut len,
+        )
+    };
+    unsafe { RegCloseKey(handle) };
+    status == 0 && data == 0
+}
+
+#[cfg(windows)]
+fn win_toggle_appearance() -> Result<()> {
+    use std::{ffi::c_void, ptr::null_mut};
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_DWORD: u32 = 4;
+    const HWND_BROADCAST: *mut c_void = 0xFFFF as *mut c_void;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            len: u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+    let next: u32 = if win_is_dark() { 1 } else { 0 };
+    let subkey: Vec<u16> = PERSONALIZE_SUBKEY.encode_utf16().chain([0]).collect();
+    let mut handle = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut handle,
+        )
+    };
+    if status != 0 {
+        bail!("could not open Windows Personalize registry key (error {status})");
+    }
+    let bytes = next.to_le_bytes();
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let err = unsafe { RegSetValueExW(handle, wide.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) };
+        if err != 0 {
+            unsafe { RegCloseKey(handle) };
+            bail!("could not update {name} (error {err})");
+        }
+    }
+    unsafe { RegCloseKey(handle) };
+    let param: Vec<u16> = "ImmersiveColorSet".encode_utf16().chain([0]).collect();
+    let mut ignored = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            param.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut ignored,
+        );
+    }
+    Ok(())
 }
 
 /// The real runner; a 30 s timeout, like every other program action.
@@ -637,20 +806,14 @@ pub(crate) async fn open_url(url: &str) -> Result<()> {
 pub(crate) async fn open_url(url: &str) -> Result<()> {
     run("/usr/bin/open", &["--", url]).await
 }
-/// Puts `value` on the clipboard and pastes it into the focused app.
-async fn paste(value: &str) -> Result<()> {
-    copy(value).await?;
-    // Command is the shortcut key on both systems: Control+V here.
-    key(9, 1 << 20)
-}
-/// Puts `value` on this computer's clipboard.
+/// Puts `value` on the clipboard without pasting it.
 #[cfg(windows)]
-pub(crate) async fn copy(value: &str) -> Result<()> {
+pub(crate) async fn copy_text(value: &str) -> Result<()> {
     let value = value.to_owned();
     tokio::task::spawn_blocking(move || crate::input::set_clipboard(&value)).await?
 }
 #[cfg(not(windows))]
-pub(crate) async fn copy(value: &str) -> Result<()> {
+pub(crate) async fn copy_text(value: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut child = Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
@@ -670,6 +833,12 @@ pub(crate) async fn copy(value: &str) -> Result<()> {
         bail!("clipboard write failed");
     }
     Ok(())
+}
+/// Puts `value` on the clipboard and pastes it into the focused app.
+async fn paste(value: &str) -> Result<()> {
+    copy_text(value).await?;
+    // Command is the shortcut key on both systems: Control+V on Windows.
+    key(9, 1 << 20)
 }
 
 /// A media key for whatever app is playing: play/pause, next or previous.
@@ -771,13 +940,21 @@ async fn execute_for(
         // The live value is sampled by `tiles`; the key itself does nothing.
         "cpu" | "memory" | "disk" | "battery" | "network" => Ok(()),
         "now-playing" => crate::tiles::play_pause().await,
-        "appearance" => match runner
-            .capture(APPEARANCE_TOGGLE.0, APPEARANCE_TOGGLE.1)
-            .await
-        {
-            Some(_) => Ok(()),
-            None => bail!("toggling the appearance failed (Automation permission?)"),
-        },
+        "appearance" => {
+            #[cfg(windows)]
+            {
+                let _ = runner;
+                tokio::task::spawn_blocking(win_toggle_appearance).await?
+            }
+            #[cfg(not(windows))]
+            match runner
+                .capture(APPEARANCE_TOGGLE.0, APPEARANCE_TOGGLE.1)
+                .await
+            {
+                Some(_) => Ok(()),
+                None => bail!("toggling the appearance failed (Automation permission?)"),
+            }
+        }
         _ => bail!("unknown built-in action"),
     }
 }
@@ -837,6 +1014,7 @@ mod appearance_tests {
             Box::pin(async move { answer })
         }
     }
+    #[cfg(not(windows))]
     fn toggle_command() -> (String, Vec<String>) {
         (
             "/usr/bin/osascript".to_owned(),
@@ -848,6 +1026,7 @@ mod appearance_tests {
         )
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_press_runs_the_exact_system_events_toggle() {
         // The appearance key needs no Accessibility permission, so a press works untrusted.

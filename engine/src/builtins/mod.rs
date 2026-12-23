@@ -13,7 +13,7 @@ mod comms;
 mod deck;
 mod media;
 mod network;
-mod system;
+pub(crate) mod system;
 
 /// What a press does with the key's settings. A fixed program and argument array, never a shell (`computer.rs`).
 pub type Run = for<'a> fn(&'a Value) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;

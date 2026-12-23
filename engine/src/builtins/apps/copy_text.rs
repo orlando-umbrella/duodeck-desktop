@@ -24,5 +24,5 @@ fn press(settings: &Value) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '
 }
 
 async fn run(settings: &Value) -> Result<()> {
-    crate::computer::copy(crate::computer::text(settings, "text")?).await
+    crate::computer::copy_text(crate::computer::text(settings, "text")?).await
 }

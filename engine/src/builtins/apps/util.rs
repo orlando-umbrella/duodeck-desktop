@@ -15,7 +15,7 @@ pub const WIN: u64 = 1 << 40;
 /// One shortcut by key name and modifier bits.
 pub fn tap(name: &str, flags: u64) -> Result<()> {
     let code = crate::input::keycode(name).with_context(|| format!("unknown key {name}"))?;
-    crate::computer::key(code, flags)
+    crate::computer::send_key(code, flags)
 }
 
 /// The shortcut for this system: `mac` and `win` are `(key, modifiers)`.
