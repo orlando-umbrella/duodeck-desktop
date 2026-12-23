@@ -43,13 +43,18 @@ pub fn stamp() -> u64 {
 
 /// The Pictures folder of whoever runs the engine.
 pub fn pictures() -> Result<String> {
+    folder("Pictures")
+}
+
+/// A folder of the home directory (`Pictures`, `Music`).
+pub fn folder(name: &str) -> Result<String> {
     let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .ok()
         .filter(|h| !h.is_empty());
     let sep = if cfg!(windows) { '\\' } else { '/' };
     match home {
-        Some(h) => Ok(format!("{}{sep}Pictures", h.trim_end_matches(sep))),
-        None => bail!("cannot find the Pictures folder"),
+        Some(h) => Ok(format!("{}{sep}{name}", h.trim_end_matches(sep))),
+        None => bail!("cannot find the {name} folder"),
     }
 }
 

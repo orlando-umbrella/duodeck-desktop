@@ -12,6 +12,8 @@
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>DuoDeck talks to your phone over your local network.</string>
+<key>NSMicrophoneUsageDescription</key><string>DuoDeck listens to the microphone for the Audio level tile and records audio when you use those keys.</string>
+<key>NSCameraUsageDescription</key><string>DuoDeck uses the camera to take a photo or record a video when you use those keys.</string>
 <key>NSAppleEventsUsageDescription</key><string>DuoDeck uses System Events to switch between Light and Dark appearance, and controls Music and Spotify, when you use those keys and dials.</string>
 <key>NSBonjourServices</key><array><string>_duodeck._tcp</string></array>
 </dict></plist>

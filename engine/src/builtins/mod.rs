@@ -11,7 +11,7 @@ use std::{future::Future, pin::Pin};
 mod apps;
 mod comms;
 mod deck;
-mod media;
+pub(crate) mod media;
 pub(crate) mod network;
 pub(crate) mod system;
 
