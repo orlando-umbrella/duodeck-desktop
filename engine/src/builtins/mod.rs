@@ -11,6 +11,7 @@ use std::{future::Future, pin::Pin};
 mod apps;
 mod comms;
 mod deck;
+mod describe;
 pub(crate) mod media;
 pub(crate) mod network;
 pub(crate) mod system;
@@ -59,6 +60,9 @@ pub fn all() -> impl Iterator<Item = &'static Builtin> {
     .into_iter()
     .flatten()
 }
+
+/// What the built-in with this id does, in one sentence (`describe.rs`).
+pub use describe::describe;
 
 /// The built-in with this id (without the plugin prefix).
 pub fn get(id: &str) -> Option<&'static Builtin> {

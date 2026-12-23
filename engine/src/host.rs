@@ -1052,9 +1052,13 @@ impl Host {
 /// are PNG data URLs (`@2x` preferred) or null.
 /// `duodeck` (declared settings, icon and live face) is present only when the manifest declares it.
 fn action_descriptor(plugin: &Plugin, action: &crate::model::Action) -> Value {
+    let description = [&action.tooltip, &plugin.manifest.description]
+        .into_iter()
+        .find(|text| !text.is_empty());
     let mut descriptor = json!({
         "uuid": action.uuid,
         "name": action.name,
+        "description": description,
         "icon": plugin.action_icon(action),
         "keyImage": plugin.key_image(action),
         "controllers": action.controllers,

@@ -77,7 +77,7 @@ fn available(b: &Builtin) -> bool {
 }
 pub fn info() -> Value {
     json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":crate::host::ENGINE_VERSION,"builtin":true,"actions":crate::builtins::all().map(|b| {
-        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{}", b.id),"name":b.name,"icon":null,"keyImage":null,"controllers":b.controllers,"available":available(b),"requiresAccessibility":b.accessibility,"sensitive":b.sensitive});
+        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{}", b.id),"name":b.name,"description":crate::builtins::describe(b.id),"icon":null,"keyImage":null,"controllers":b.controllers,"available":available(b),"requiresAccessibility":b.accessibility,"sensitive":b.sensitive});
         if let Some(declared) = DECLARED.get(b.id) {
             action["duodeck"] = declared.clone();
         }

@@ -1,0 +1,92 @@
+append-line Adds a timestamped line to a Markdown or text file on this computer.
+applescript Runs an AppleScript or JavaScript for Automation script on this Mac.
+appearance Switches this computer between light and dark mode; the key shows which.
+audio-level Shows how loud it is: the microphone on a Mac, the speaker output on Windows.
+audio-recording Starts recording this computer's microphone; press again to stop and save it.
+battery Shows this computer's battery level.
+bluetooth Turns Bluetooth on or off on this Windows PC.
+bluetooth-device Connects or disconnects a paired Bluetooth device, such as AirPods.
+brightness Turn to change this computer's screen brightness.
+bt-battery Shows the battery level of a Bluetooth device on this Windows PC.
+call Starts a call from this computer with FaceTime or the phone-call app.
+clear-clipboard Empties this computer's clipboard.
+color-filter Turns the screen colour filter on or off (Invert Colors on a Mac).
+color-picker Copies the colour under the pointer as a hex code.
+copy-text Puts a saved snippet of text on this computer's clipboard.
+cpu Shows how busy this computer's processor is.
+dev-server Starts a dev server in a project folder; press again to stop it.
+dictation Starts dictation on this computer.
+directions Opens Maps on this computer with directions to a place.
+disk Shows how full this computer's disk is.
+display-mode Switches between mirroring and extending your displays.
+display-resolution Changes the main display's resolution.
+docker Starts, stops or restarts a Docker container by name.
+eject-drive Ejects an external drive from this computer.
+empty-trash Empties the Trash or Recycle Bin for good.
+fade-volume Fades this computer's volume to a level over a few seconds.
+focus-app Brings an app to the front, starting it if it is not running.
+git Pulls, fetches or switches branch in a repo folder.
+gpu Shows how busy the graphics card is on this Windows PC.
+hotkey Presses a keyboard shortcut on this computer.
+ip Shows this computer's IP address; press to copy it.
+join-wifi Joins a Wi-Fi network by name.
+keep-awake Keeps this Windows PC awake, for a set time or until you turn it off.
+leave-call Leaves the current call in Zoom, Teams, Meet, Discord or Webex.
+live-captions Turns Windows Live Captions on or off.
+magnifier Turns screen zoom on or off (Screen Zoom on a Mac, Magnifier on Windows).
+mail Opens this computer's mail app with a message ready to send.
+media Plays, pauses or skips whatever is playing on this computer.
+memory Shows how much of this computer's memory is in use.
+mic-mute Mutes or unmutes this computer's microphone.
+minimize-window Minimizes the front window, or hides its app on a Mac.
+mission-control Shows every open window (Mission Control, or Task View on Windows).
+monitor-ddc Changes an external monitor's brightness or input on this Windows PC.
+mouse-click Clicks, double-clicks or right-clicks where the pointer is.
+music-playlist Plays one of your Apple Music playlists on this Mac.
+network Shows how fast data is moving in and out of this computer.
+next-input Switches this computer's sound input to the next microphone.
+next-monitor Moves the front window to the next screen.
+next-output Switches this computer's sound output to the next speakers or headphones.
+notify Shows a notification on this computer.
+now-playing Shows what is playing on this computer; press to play or pause.
+open-app Opens an app on this computer.
+open-file Opens a file or folder with its default app.
+open-link Opens a web link in this computer's browser.
+open-repo Opens a project folder in VS Code, Xcode or Terminal.
+paste Pastes a snippet of text into whatever is open on this computer.
+pin-window Keeps the front window above the others on Windows; press again to let it go.
+play-sound Plays a sound file on this computer.
+power Shuts down or restarts this computer.
+power-saver Switches this Windows PC between Power Saver and Balanced.
+project-task Runs an npm, make or cargo task in a project folder.
+push-to-talk Holds a key down on this computer for as long as you hold the button.
+quit-app Quits the front app (closes its window on Windows).
+reveal-file Shows a file or folder in Finder or Explorer.
+ring Plays an alert sound on this computer, so you can find it.
+screen Locks this computer's screen or puts its display to sleep.
+screen-reader Turns the screen reader on or off (VoiceOver on a Mac, Narrator on Windows).
+screen-recording Starts a screen recording; press again to stop it.
+screenshot Takes a screenshot of this computer's screen.
+scroll Scrolls the window under the pointer.
+scrub Turn to skip through whatever is playing on this computer.
+shell-script Runs a command in zsh on this Mac.
+shortcut Runs an Apple Shortcut on this Mac by name.
+show-desktop Shows the desktop.
+skip Jumps the playing podcast, audiobook or song forward or back by some seconds.
+sleep Puts this computer to sleep.
+speak Speaks a line of text through this computer's speakers.
+ssh Runs one command on another machine over SSH.
+stage-manager Turns Stage Manager on or off on a Mac; opens Snap layouts on Windows.
+switch-space Moves to the desktop on the left or the right.
+tailscale Turns Tailscale on or off, or sets its exit node.
+thermal Shows this computer's temperature state and whether low power is on.
+tile-window Snaps the front window to part of the screen.
+type-text Types text key by key, for fields that block pasting.
+volume Turn to change this computer's volume; as a key it mutes or steps it.
+vpn Connects or disconnects a VPN on this computer.
+wallpaper Changes the desktop wallpaper to an image file.
+webcam-photo Takes a photo with this computer's webcam.
+webcam-video Starts recording with this computer's webcam; press again to stop.
+wifi Shows the Wi-Fi network this computer is on and its signal strength.
+wifi-toggle Turns this computer's Wi-Fi on or off.
+zoom Zooms in, out or back to actual size in the front app.

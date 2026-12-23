@@ -15,6 +15,9 @@ pub struct Manifest {
     pub uuid: String,
     #[serde(default)]
     pub name: String,
+    /// What the plugin does (the manifest's `Description`); an action with no tooltip of its own is described by it.
+    #[serde(default)]
+    pub description: String,
     pub version: String,
     #[serde(default)]
     pub code_path: String,
@@ -48,6 +51,9 @@ pub struct Action {
     pub states: Vec<Value>,
     #[serde(default)]
     pub name: String,
+    /// What pressing it does (the manifest's `Tooltip`).
+    #[serde(default)]
+    pub tooltip: String,
     #[serde(default)]
     pub icon: String,
     #[serde(default = "keypad_controllers")]
