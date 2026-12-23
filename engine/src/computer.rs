@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 use tokio::process::Command;
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-use crate::builtins::{Builtin, KEY, MAC, MAC_WINDOWS};
+use crate::builtins::{Builtin, KEY, MAC_WINDOWS};
 const DIAL: &[&str] = &["Encoder"];
 // Volume and brightness also run as keys: their `mode` setting (volume mute, up and down; brightness up and down).
 const DIAL_KEY: &[&str] = &["Encoder", "Keypad"];
