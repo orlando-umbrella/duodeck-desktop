@@ -69,6 +69,14 @@ fn send(tx: &Sender, value: Value) {
     let _ = tx.send(value);
 }
 impl Host {
+    /// Rings every connected phone (`ring` event, docs/PROTOCOL.md); returns how many it reached.
+    pub fn ring_phones(&self) -> usize {
+        let ring = json!({"type":"ring","data":{"from":self.computer_name}});
+        self.decks
+            .values()
+            .filter(|d| d.tx.send(ring.clone()).is_ok())
+            .count()
+    }
     pub fn settings(&self, slot: &Slot) -> Value {
         if let Some(settings) = &slot.phone_settings {
             return settings.clone();

@@ -35,6 +35,11 @@ pub struct Builtin {
     pub run: Option<Run>,
 }
 
+/// The Tailscale command line tool, for the live tile (`tiles.rs`).
+pub fn comms_tailscale_cli() -> anyhow::Result<String> {
+    comms::tailscale_cli()
+}
+
 pub const MAC: &[&str] = &["macos"];
 pub const MAC_WINDOWS: &[&str] = &["macos", "windows"];
 pub const KEY: &[&str] = &["Keypad"];

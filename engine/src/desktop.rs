@@ -111,6 +111,7 @@ async fn command(
                 json!({"devices":h.security.list()["devices"],"pending":h.security.pending_list(),"codePairingPaused":h.security.code_pairing_paused(),"version":crate::host::ENGINE_VERSION,"accessibility":accessibility,"accessibilityRestart":!accessibility && crate::trust::restart_needed(),"screenRecording":screen_recording,"input":crate::input::stats(),"release":release,"checkNow":check_now,"activity":crate::activity::report()}),
             ))
         }
+        "ring" => Ok(Json(json!({"rung":h.ring_phones()}))),
         "pair.resume" => {
             h.security.resume_code_pairing();
             Ok(Json(json!({"codePairingPaused":false})))
@@ -217,6 +218,34 @@ mod tests {
         let status = response.status().as_u16();
         let body = response.text().await.unwrap();
         (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn ring_reaches_each_connected_phone_with_the_computer_name() {
+        let (_dir, mut host) = crate::tests::fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        host.decks.insert(
+            "phone".into(),
+            crate::host::Deck {
+                session: "s".into(),
+                relay: true,
+                name: "Phone".into(),
+                geometry: crate::model::Geometry {
+                    rows: 1,
+                    columns: 1,
+                    dials: 0,
+                    strip: false,
+                },
+                tx,
+                slots: Default::default(),
+            },
+        );
+        assert_eq!(host.ring_phones(), 1);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(
+            (&event["type"], &event["data"]["from"]),
+            (&json!("ring"), &json!(host.computer_name))
+        );
     }
 
     #[tokio::test]

@@ -131,7 +131,7 @@ without codes, tokens, or caller-provided names.
 
 The native macOS menu-bar settings app uses a separate random loopback port and
 an Authorization bearer secret in private `control.json`. Its `/control` POST
-commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`, `quit`) are never routed on the LAN listener and
+commands (`status`, `pair`, `pair.cancel`, `pair.resume`, `revoke`, `ring`, `quit`) are never routed on the LAN listener and
 require this secret; pairing codes cannot be minted by unauthenticated phones.
 The endpoint opens before the engine has loaded: until then `status` answers `starting: true` and every other
 command waits. `accessibilityRestart: true` in `status` means macOS has granted Accessibility but this engine process
@@ -186,6 +186,7 @@ relay, `deck.register` is rejected; change geometry through `slots.show` instead
 | `slot.settings` | event | `{ "slotId": "button-uuid", "settings": { "count": 6 } }`. Exact replacement settings from plugin `setSettings`, never a merge. The phone must save them. `rev` counts the engine's settings writes for the slot; the phone echoes the last one it saw in `slots.show`, and the engine ignores the settings of an echo older than its own revision, so two quick plugin writes cannot roll back. |
 | `slot.render` | event | `{ "slotId": "button-uuid", "image": "data:…" | null, "title": "6" | null, "state": 0, "titleStyle": { … } }`. Full current visual, including the selected state; sent after the `slots.show` response and on plugin changes. Null clears a visual. |
 | `alert` | event (slot relay) | `{ "slotId": "button-uuid", "kind": "ok" | "error", "message": "optional diagnostic" }`. Plugin alerts and built-in completion/failure. Alerts on the profile surface keep `position`. |
+| `ring` | event (any connected phone) | `{ "from": "computer name" }`. The computer asks the phone to make itself found: a loud sound, a vibration and a notification. Sent to every connected phone by the control command `ring` (`{ "rung": 2 }` says how many were reached); a menu-bar or tray item can call it. A phone that does not know `ring` ignores it. |
 | `engine.info` | request | `{}` → capability object below. Requires `hello`; does not switch a deck to the slot relay. |
 | `engine.changed` | event | Full capability object in `data`, when the connected-plugin status or Accessibility permission changes. |
 | `engine.activity` | event | `{ "lastInputAt": 1797140000000 }`: Unix epoch milliseconds of the last physical keyboard/mouse input on this Mac, from CoreGraphics HID-system idle time. |

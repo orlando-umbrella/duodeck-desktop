@@ -47,6 +47,7 @@ pub enum Kind {
     Ip,
     Thermal,
     KeepAwake,
+    Tailscale,
     AudioLevel,
 }
 impl Kind {
@@ -68,6 +69,7 @@ impl Kind {
             "ip" => Some(Kind::Ip),
             "thermal" => Some(Kind::Thermal),
             "keep-awake" => Some(Kind::KeepAwake),
+            "tailscale" => Some(Kind::Tailscale),
             "audio-level" => Some(Kind::AudioLevel),
             _ => None,
         }
@@ -306,6 +308,36 @@ pub fn thermal_value(info: Option<(String, bool)>) -> Value {
 }
 
 /// Windows Keep Awake state as a declared on/off live face.
+/// Tailscale as an on/off face: connected, and through which exit node. `None`: not installed or not running.
+pub fn tailscale_value(state: Option<(bool, Option<String>)>) -> Value {
+    match state {
+        Some((on, exit)) => {
+            let detail = match (on, exit) {
+                (false, _) => "Off".to_owned(),
+                (true, Some(node)) => format!("Exit: {node}"),
+                (true, None) => "Connected".to_owned(),
+            };
+            json!({"kind":"declared","live":"onoff","on":on,"detail":detail,"glyph":"wifi-high"})
+        }
+        None => {
+            json!({"kind":"declared","live":"text","text":"Tailscale","detail":"Unavailable","glyph":"wifi-high"})
+        }
+    }
+}
+
+/// Reads `tailscale status --json`: whether the backend runs, and the host name of the exit node in use.
+pub fn parse_tailscale(output: &str) -> Option<(bool, Option<String>)> {
+    let v: Value = serde_json::from_str(output).ok()?;
+    let on = v["BackendState"].as_str()? == "Running";
+    let exit = v["Peer"].as_object().and_then(|peers| {
+        peers
+            .values()
+            .find(|p| p["ExitNode"] == true)
+            .and_then(|p| p["HostName"].as_str().map(str::to_owned))
+    });
+    Some((on, exit))
+}
+
 pub fn keep_awake_value(active: bool, remaining_secs: Option<u64>) -> Value {
     let detail = crate::builtins::system::keep_awake::format_remaining(active, remaining_secs);
     json!({"kind":"declared","live":"onoff","on":active,"detail":detail,"glyph":"coffee"})
@@ -493,6 +525,9 @@ pub trait Source: Send + Sync + 'static {
     fn keep_awake(&self) -> Fut<(bool, Option<u64>)> {
         Box::pin(async { crate::builtins::system::keep_awake::status() })
     }
+    fn tailscale(&self) -> Fut<Option<(bool, Option<String>)>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Reads one kind at a time and remembers what it needs between reads.
@@ -537,6 +572,7 @@ impl Sampler {
             Kind::Wifi => wifi_value(self.source.wifi().await),
             Kind::Ip => ip_value(self.source.ip().await),
             Kind::Thermal => thermal_value(self.source.thermal().await),
+            Kind::Tailscale => tailscale_value(self.source.tailscale().await),
             Kind::AudioLevel => {
                 crate::builtins::media::audio_level::level_value(self.source.audio_level().await)
             }
@@ -874,6 +910,12 @@ impl Source for MacSource {
             parse_mac_wifi(&out)
         })
     }
+    fn tailscale(&self) -> Fut<Option<(bool, Option<String>)>> {
+        Box::pin(async {
+            let cli = crate::builtins::comms_tailscale_cli().ok()?;
+            parse_tailscale(&capture(&cli, &["status", "--json"]).await?)
+        })
+    }
     fn thermal(&self) -> Fut<Option<(String, bool)>> {
         Box::pin(async {
             const SCRIPT: &str = "ObjC.import('Foundation'); const p = $.NSProcessInfo.processInfo; `${p.thermalState},${p.isLowPowerModeEnabled ? 1 : 0}`;";
@@ -1162,6 +1204,22 @@ en5        1500  <Link#9>    aa:bb:cc:dd:ee:00      1000     0       1000     10
         let percent = cpu_percent(a, b).expect("ticks advanced");
         eprintln!("cpu busy over 200 ms: {percent}%");
         assert!((0.0..=100.0).contains(&percent));
+    }
+
+    #[test]
+    fn tailscale_status_reads_running_and_the_exit_node() {
+        let on = r#"{"BackendState":"Running","Peer":{"a":{"HostName":"home","ExitNode":true},"b":{"HostName":"nas","ExitNode":false}}}"#;
+        assert_eq!(parse_tailscale(on), Some((true, Some("home".into()))));
+        assert_eq!(
+            parse_tailscale(r#"{"BackendState":"Stopped"}"#),
+            Some((false, None))
+        );
+        assert_eq!(parse_tailscale("nope"), None);
+        assert_eq!(
+            tailscale_value(Some((true, Some("home".into()))))["detail"],
+            "Exit: home"
+        );
+        assert_eq!(tailscale_value(Some((false, None)))["on"], false);
     }
 
     #[test]

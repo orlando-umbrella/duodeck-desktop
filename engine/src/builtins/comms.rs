@@ -7,9 +7,12 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use std::path::Path;
 
+mod call;
 mod devserver;
+mod directions;
 mod docker;
 mod git;
+mod mail;
 mod notify;
 mod open_repo;
 mod ring;
@@ -25,7 +28,18 @@ pub const ACTIONS: &[Builtin] = &[
     tailscale::ACTION,
     ring::ACTION,
     notify::ACTION,
+    call::ACTION,
+    mail::ACTION,
+    directions::ACTION,
 ];
+
+pub(crate) fn tailscale_cli() -> Result<String> {
+    first_existing(&[
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ])
+}
 
 /// An existing absolute folder: a repo or a project root.
 pub(crate) fn folder(settings: &Value, field: &str) -> Result<String> {
