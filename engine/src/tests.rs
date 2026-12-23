@@ -1827,6 +1827,9 @@ fn first_party_plugins_in_the_repo_are_valid() {
                 bundle.file_stem().unwrap().to_str().unwrap(),
                 plugin.manifest.uuid
             );
+            for action in &plugin.manifest.actions {
+                assert!(!action.tooltip.is_empty(), "{} has no Tooltip", action.uuid);
+            }
             found += 1;
         }
     }

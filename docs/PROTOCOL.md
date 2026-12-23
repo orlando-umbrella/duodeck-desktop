@@ -244,6 +244,10 @@ Example `engine.info` result (icons may be embedded data URLs or null):
 }
 ```
 
+**Descriptions.** Every action has `description`, one plain sentence saying what pressing it does, shown under its
+name in the phone's picker. A plugin action's is its manifest `Tooltip`, else the plugin's `Description` (`null` if
+neither); a built-in's is in `engine/src/builtins/descriptions.txt`, and a test fails for a built-in without one.
+
 **Icons.** Every plugin has `icon` (its manifest `Icon`, else its first action's icon) and every
 action has `icon` (manifest `Actions[].Icon`, else the key image) and `keyImage` (the first
 `States[].Image`, the default look of the key), all PNG data URLs or `null`. The `@2x` file wins over the 1x
