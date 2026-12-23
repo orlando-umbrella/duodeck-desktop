@@ -498,11 +498,73 @@ pub(crate) fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
 }
 /// Starts a Start menu app. explorer exits 1 even when it launched the app, so only a failure to run it is an error.
 async fn open_start_app(id: &str) -> Result<()> {
+    explorer_open(&format!("shell:AppsFolder\\{id}")).await
+}
+
+/// The program or shortcut a Windows `open-app` key names, ready to start: `%VAR%`s expanded through `var`, then it must be a
+/// local drive path (no `\\server` share, no relative path, no `..`) to a `.exe` or `.lnk`. The path is the whole value: there are
+/// no arguments, and nothing here is ever given to a shell. The key may come from a file someone else made.
+fn windows_app_path(raw: &str, var: impl Fn(&str) -> Option<String>) -> Result<String> {
+    if raw.len() > 1000
+        || raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*'))
+    {
+        bail!("app is not a path");
+    }
+    let mut path = String::new();
+    let mut rest = raw.trim();
+    while let Some(start) = rest.find('%') {
+        let end = rest[start + 1..]
+            .find('%')
+            .context("app has an unclosed %")?
+            + start
+            + 1;
+        let name = &rest[start + 1..end];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            bail!("app has a bad %variable%");
+        }
+        path.push_str(&rest[..start]);
+        path.push_str(&var(name).with_context(|| format!("%{name}% is not set"))?);
+        rest = &rest[end + 1..];
+    }
+    path.push_str(rest);
+    let bytes = path.as_bytes();
+    if !(bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+    {
+        bail!("app must be a full path on a local drive, not a network share");
+    }
+    if path[2..].contains(':')
+        || path.contains('%')
+        || path.split(['\\', '/']).any(|part| part == "..")
+    {
+        bail!("app is not a plain path");
+    }
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !matches!(ext.as_str(), "exe" | "lnk") {
+        bail!("Open app starts .exe programs and .lnk shortcuts; Open file opens documents");
+    }
+    Ok(path)
+}
+
+async fn start_windows_app(raw: &str) -> Result<()> {
+    let path = windows_app_path(raw, |name| std::env::var(name).ok())?;
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        bail!("{path} was not found");
+    }
+    explorer_open(&path).await
+}
+
+/// `explorer.exe <target>` as one argument (no shell): starts a program, a shortcut or a Start menu app. Its exit code means nothing.
+async fn explorer_open(target: &str) -> Result<()> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         Command::new(format!("{root}\\explorer.exe"))
-            .arg(format!("shell:AppsFolder\\{id}"))
+            .arg(target)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .status(),
@@ -929,6 +991,8 @@ async fn execute_for(
                     bail!("bundleId must look like com.example.App");
                 }
                 run("/usr/bin/open", &["-b", id]).await
+            } else if cfg!(windows) {
+                start_windows_app(text(settings, "app")?).await
             } else {
                 run("/usr/bin/open", &["-a", text(settings, "app")?]).await
             }
@@ -1296,6 +1360,66 @@ mod screen_tests {
                 .find(|a| a["uuid"] == format!("{PLUGIN_ID}.{plain}"))
                 .unwrap();
             assert_eq!(entry["sensitive"], false, "{plain}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod windows_app_tests {
+    use super::windows_app_path;
+
+    fn var(name: &str) -> Option<String> {
+        match name {
+            "ProgramFiles" => Some("C:\\Program Files".into()),
+            "Evil" => Some("\\\\server\\share".into()),
+            "Pct" => Some("a%b".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn programs_and_shortcuts_on_a_local_drive_start() {
+        for (raw, want) in [
+            ("C:\\Tools\\a.exe", "C:\\Tools\\a.exe"),
+            ("d:/Tools/A.EXE", "d:/Tools/A.EXE"),
+            (
+                "C:\\Users\\me\\Desktop\\Game.lnk",
+                "C:\\Users\\me\\Desktop\\Game.lnk",
+            ),
+            (
+                "%ProgramFiles%\\Tool\\t.exe",
+                "C:\\Program Files\\Tool\\t.exe",
+            ),
+        ] {
+            assert_eq!(windows_app_path(raw, var).unwrap(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        for bad in [
+            "\\\\server\\share\\a.exe",
+            "//server/share/a.exe",
+            "%Evil%\\a.exe",
+            "\\\\?\\C:\\a.exe",
+            "a.exe",
+            "\\Windows\\a.exe",
+            "C:a.exe",
+            "C:\\x\\..\\a.exe",
+            "C:\\a.exe -h",
+            "C:\\a.exe /c calc",
+            "C:\\a.bat",
+            "C:\\doc.pdf",
+            "C:\\a.exe:stream.exe",
+            "C:\\a\"b.exe",
+            "C:\\a.exe | calc.exe",
+            "%Missing%\\a.exe",
+            "%Pct%\\a.exe",
+            "%ProgramFiles\\a.exe",
+            "cmd /c start a.exe",
+            "",
+        ] {
+            assert!(windows_app_path(bad, var).is_err(), "{bad}");
         }
     }
 }
