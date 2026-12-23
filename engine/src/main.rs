@@ -12,6 +12,7 @@ mod inspector;
 mod install;
 mod knobs;
 mod model;
+mod obs;
 mod screen;
 mod security;
 mod tiles;
@@ -888,6 +889,11 @@ async fn phone_message(
             identity.as_ref().context("send hello first")?;
             let id = msg.get("id").context("update.check is a request")?;
             let _ = tx.send(json!({"id":id,"ok":true,"result":host.request_update_check()}));
+        }
+        "obs.connection" => {
+            identity.as_ref().context("send hello first")?;
+            let id = msg.get("id").context("obs.connection is a request")?;
+            let _ = tx.send(json!({"id":id,"ok":true,"result":crate::obs::connection()}));
         }
         "engine.info" => {
             identity.as_ref().context("send hello first")?;

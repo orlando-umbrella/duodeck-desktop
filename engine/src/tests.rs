@@ -1848,6 +1848,7 @@ fn engine_info_reports_auto_update_and_the_signed_update_push() {
         json!({"actions":["com.duodeck.computer.volume","com.duodeck.computer.brightness"]})
     );
     assert_eq!(info["catalogueRefresh"], true);
+    assert_eq!(info["obsConnection"], true);
     assert_eq!(info["update"]["available"], false);
     assert_eq!(info["update"]["desktopBelowMinimum"], false);
     assert!(info["update"]["appMinimumBuild"].is_null());
