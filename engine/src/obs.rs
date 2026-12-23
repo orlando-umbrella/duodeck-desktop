@@ -108,7 +108,10 @@ mod tests {
         write(false, 4455, true);
         assert_eq!(read(&d), json!({"state":"off"}));
         write(true, 4460, true);
-        assert_eq!(read(&d), json!({"state":"ready","port":4460,"password":"pw"}));
+        assert_eq!(
+            read(&d),
+            json!({"state":"ready","port":4460,"password":"pw"})
+        );
         write(true, 4455, false);
         assert_eq!(read(&d), json!({"state":"ready","port":4455}));
         let _ = std::fs::remove_dir_all(&d);
@@ -121,7 +124,10 @@ mod tests {
         let ini = "[General]\nServerEnabled=false\n[OBSWebSocket]\nServerEnabled=true\n\
                    ServerPort=4455\nAuthRequired=true\nServerPassword=secret\n";
         std::fs::write(d.join("global.ini"), ini).unwrap();
-        assert_eq!(read(&d), json!({"state":"ready","port":4455,"password":"secret"}));
+        assert_eq!(
+            read(&d),
+            json!({"state":"ready","port":4455,"password":"secret"})
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
