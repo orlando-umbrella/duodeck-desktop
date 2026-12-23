@@ -410,7 +410,7 @@ pub fn last_input_at() -> Option<u64> {
 pub(crate) fn send_key(code: u16, flags: u64) -> Result<()> {
     key(code, flags)
 }
-fn key(key: u16, flags: u64) -> Result<()> {
+pub(crate) fn key(key: u16, flags: u64) -> Result<()> {
     #[cfg(target_os = "macos")]
     unsafe {
         for down in [true, false] {
@@ -432,6 +432,29 @@ fn key(key: u16, flags: u64) -> Result<()> {
     {
         let _ = (key, flags);
         bail!("macOS required")
+    }
+}
+pub(crate) fn key_state(key: u16, flags: u64, down: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let event = CGEventCreateKeyboardEvent(std::ptr::null(), key, down);
+        if event.is_null() {
+            bail!("could not create keyboard event");
+        }
+        CGEventSetFlags(event, flags);
+        CGEventPost(0, event);
+        CFRelease(event);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = flags;
+        crate::input::key_state(key, down)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (key, flags, down);
+        bail!("macOS or Windows required")
     }
 }
 /// Reverse-DNS style identifiers only: nothing that `open` could read as a flag.
@@ -869,6 +892,12 @@ async fn media(command: &str) -> Result<()> {
 
 pub async fn execute(action: &str, settings: &Value) -> Result<()> {
     execute_for(action, settings, accessibility(), &System).await
+}
+pub async fn release(action: &str, settings: &Value) -> Result<()> {
+    if action == "com.duodeck.computer.push-to-talk" {
+        return crate::builtins::network::release_push_to_talk(settings).await;
+    }
+    Ok(())
 }
 /// `trusted` is the sampled macOS Accessibility state; `runner` is where the appearance commands run
 /// (the real [`System`] process spawn, or a fake in tests).

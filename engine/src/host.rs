@@ -277,6 +277,12 @@ impl Host {
                     };
                     send(&tx, json!({"type":"alert","data":data}));
                 });
+            } else if slot.action == "com.duodeck.computer.push-to-talk" {
+                let action = slot.action.clone();
+                let settings = self.settings(slot);
+                tokio::spawn(async move {
+                    let _ = crate::computer::release(&action, &settings).await;
+                });
             }
             return Ok(());
         }
