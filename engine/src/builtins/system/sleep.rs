@@ -108,6 +108,6 @@ mod tests {
         for bad in [json!({"mode": "shutdown"}), json!({"mode": 1})] {
             assert!(Mode::parse(&bad).is_err(), "{bad}");
         }
-        assert!(ACTION.sensitive);
+        const { assert!(ACTION.sensitive) };
     }
 }

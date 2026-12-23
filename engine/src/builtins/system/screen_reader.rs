@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn screen_reader_requires_accessibility_and_runs_on_both_os() {
-        assert!(ACTION.accessibility);
+        const { assert!(ACTION.accessibility) };
         assert_eq!(ACTION.os, MAC_WINDOWS);
     }
 }

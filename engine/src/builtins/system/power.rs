@@ -190,6 +190,6 @@ mod tests {
         ] {
             assert!(Mode::parse(&bad).is_err(), "{bad}");
         }
-        assert!(ACTION.sensitive);
+        const { assert!(ACTION.sensitive) };
     }
 }

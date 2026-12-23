@@ -513,6 +513,7 @@ pub(crate) async fn run(program: &str, args: &[&str]) -> Result<()> {
 
 /// Toggles the appearance through System Events; `osascript` triggers the macOS Automation prompt
 /// (for System Events) once, on the first run.
+#[cfg_attr(windows, allow(dead_code))]
 const APPEARANCE_TOGGLE: (&str, &[&str]) = (
     "/usr/bin/osascript",
     &[
@@ -568,6 +569,7 @@ impl ScreenCommand {
 }
 /// Runs the screen mode's command through a caller-supplied runner. The seam lets unit tests capture
 /// the exact command per mode with a fake; the real path uses the same `run` helper as every other action.
+#[cfg_attr(windows, allow(dead_code))]
 pub async fn execute_screen_with<F, Fut>(settings: &Value, run_with: F) -> Result<()>
 where
     F: FnOnce(&'static str, &'static [&'static str]) -> Fut,
@@ -582,7 +584,7 @@ async fn execute_screen(settings: &Value) -> Result<()> {
     {
         let cmd = ScreenCommand::parse(settings)?;
         let sleep_display = cmd == SLEEP_DISPLAY;
-        return tokio::task::spawn_blocking(move || win_screen(sleep_display)).await?;
+        tokio::task::spawn_blocking(move || win_screen(sleep_display)).await?
     }
     #[cfg(not(windows))]
     {
@@ -1012,6 +1014,7 @@ mod appearance_tests {
             Box::pin(async move { answer })
         }
     }
+    #[cfg(not(windows))]
     fn toggle_command() -> (String, Vec<String>) {
         (
             "/usr/bin/osascript".to_owned(),

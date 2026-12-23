@@ -19,8 +19,10 @@ pub const ACTION: Builtin = Builtin {
 };
 
 /// VCP codes defined by VESA MCCS.
-pub const VCP_BRIGHTNESS: u8 = 0x10;
-pub const VCP_INPUT_SELECT: u8 = 0x60;
+#[cfg(windows)]
+const VCP_BRIGHTNESS: u8 = 0x10;
+#[cfg(windows)]
+const VCP_INPUT_SELECT: u8 = 0x60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {

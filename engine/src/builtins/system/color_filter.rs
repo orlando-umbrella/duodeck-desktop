@@ -40,6 +40,6 @@ mod tests {
     #[test]
     fn color_filter_runs_on_mac_and_windows() {
         assert_eq!(ACTION.os, MAC_WINDOWS);
-        assert!(ACTION.accessibility);
+        const { assert!(ACTION.accessibility) };
     }
 }
