@@ -421,6 +421,23 @@ its current `slots.show`. With none visible the engine runs no timer, reads no c
 slot (or disconnecting) stops sampling at the next wake-up. A retained slot keeps its value across
 `slots.show`.
 
+## OBS on this computer
+
+| Type | Direction | Payload |
+|---|---|---|
+| `obs.connection` | request | `{}` → `{ "state": "ready", "port": 4455, "password": "…" }`, `{ "state": "off" }` or `{ "state": "missing" }` |
+
+Lets a phone connect to OBS on a paired computer without anyone typing an address, port or password. The engine reads
+OBS's own WebSocket server settings from OBS's config folder (`obs-studio` under `~/Library/Application Support` on macOS,
+`%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere): `plugin_config/obs-websocket/config.json`
+(obs-websocket 5.1 and later), else the `[OBSWebSocket]` section of `user.ini` or `global.ini` (5.0). `ready`: the server
+is on; `port` is its port and `password` is present only when OBS asks for one. `off`: OBS is there but its WebSocket
+server is off (Tools > WebSocket Server Settings). `missing`: OBS has never run for this user. It needs `hello`, like every
+request but pairing, so the password only travels over the paired, pinned connection; the engine never logs it and never
+changes OBS's settings. The phone asks only when someone taps the computer while connecting OBS, and keeps the password in
+its secret store. An engine that has it says `"obsConnection": true` in `engine.info`; an older one has no such request,
+and the phone falls back to the computer's address with the default port.
+
 ## Installed apps
 
 | Type | Direction | Payload |
