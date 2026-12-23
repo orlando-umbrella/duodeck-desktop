@@ -78,7 +78,11 @@ async fn run(settings: &Value) -> Result<()> {
         if area == "select" {
             args.push("-i");
         }
-        args.push(if to == "clipboard" { "-c" } else { &file });
+        args.push(if to == "clipboard" {
+            "-c"
+        } else {
+            file.as_str()
+        });
         super::exec::output(
             "/usr/sbin/screencapture",
             &args,
@@ -105,7 +109,7 @@ else { New-Item -ItemType Directory -Force -Path (Split-Path $env:DUODECK_FILE) 
         let file = capture_path(&pictures()?, stamp(), "png");
         super::exec::powershell(
             SCRIPT,
-            &[("DUODECK_TO", to), ("DUODECK_FILE", &file)],
+            &[("DUODECK_TO", to), ("DUODECK_FILE", file.as_str())],
             std::time::Duration::from_secs(30),
         )
         .await?;

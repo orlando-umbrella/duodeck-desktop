@@ -62,7 +62,7 @@ async fn run() -> Result<()> {
             "mov",
         );
         let child = tokio::process::Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-v", "-V", "3600", &file])
+            .args(["-x", "-v", "-V", "3600", file.as_str()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

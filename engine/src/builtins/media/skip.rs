@@ -59,7 +59,7 @@ async fn run(settings: &Value) -> Result<()> {
         let delta = delta.to_string();
         super::exec::powershell(
             SCRIPT,
-            &[("DUODECK_SKIP", &delta)],
+            &[("DUODECK_SKIP", delta.as_str())],
             std::time::Duration::from_secs(20),
         )
         .await?;
