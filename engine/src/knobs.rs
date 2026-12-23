@@ -238,6 +238,11 @@ impl AudioSink for CoreAudioSink {
 pub fn core_audio() -> Arc<dyn AudioSink> {
     Arc::new(CoreAudioSink)
 }
+/// Flips the mute of the default microphone.
+#[cfg(windows)]
+pub fn toggle_mic_mute() -> Result<()> {
+    mac::toggle_mic_mute()
+}
 
 /// Where brightness readings and writes go. The engine wires [`MacBrightness`]; tests inject a fake,
 /// so keys and dials run with no real display.
@@ -471,6 +476,11 @@ async fn scrub_command(call: &str) -> Result<Value> {
         bail!("scripting the player failed (Automation permission?)");
     }
     Ok(serde_json::from_slice(&output.stdout).unwrap_or(json!({})))
+}
+/// Moves the playhead of the playing Music or Spotify track by `delta` seconds (a whole number, never text).
+#[cfg(target_os = "macos")]
+pub async fn seek(delta: i64) -> Result<()> {
+    scrub_command(&format!("seek({delta})")).await.map(|_| ())
 }
 async fn scrub_reading() -> Result<Reading> {
     Ok(scrub_state(&scrub_command("read()").await?))

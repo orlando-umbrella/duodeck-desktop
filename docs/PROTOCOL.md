@@ -320,6 +320,16 @@ emits a slot-keyed `alert`. They accept these settings:
 | `media` | `{ "command": "playPause" }` | System media key; command is `playPause`, `next`, or `previous`. |
 | `volume` | none | Sits on both controllers: also a key. Key down toggles mute of the default output device; `slot.level` sets its volume. Keys saved before `slot.level` may carry `{ "mode": "mute" }` (the same), `"up"` or `"down"` (each press steps the volume by 5 %, and turning up from muted unmutes); these keep working, and unknown mode values are refused. While shown, the key's face carries a live `volume` value (`muted`, `percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
 | `brightness` | none | Also on both controllers: `slot.level` sets the **built-in** display's brightness. Key down steps it by 6.25 %, like the macOS brightness keys, for phones and keys from before `slot.level`: up, or down with `{ "mode": "down" }`; unknown mode values are refused. A phone that draws the key as a slider or knob sends no key down. While shown, the key's face carries a live `brightness` value (`percent`, [below](#live-tile-values)); key down needs no Accessibility permission. |
+| `speak` | `{ "text": "Dinner is ready" }` | Speaks up to 1000 characters through the computer's speakers (`say` on macOS, the .NET speech synthesizer on Windows). |
+| `play-sound` | `{ "path": "/Users/me/ding.mp3" }` | Plays a file already on the computer; the path must be absolute. macOS plays WAV, MP3, M4A, AIFF and CAF; Windows plays WAV. |
+| `fade-volume` | `{ "percent": 0, "seconds": 5 }` | Moves the system volume to `percent` (0–100) over `seconds` (1–60). An output with no volume control is refused. |
+| `mic-mute` | none | Toggles the default microphone. macOS sets its input volume to 0 and restores the level it had; Windows flips the capture device's mute. |
+| `next-output`, `next-input` | none | macOS only. Make the next sound output (or microphone) the default, wrapping round; one device is refused. |
+| `music-playlist` | `{ "playlist": "Focus" }` | macOS only. Plays an Apple Music playlist by name (Automation permission for Music). |
+| `skip` | `{ "seconds": 15 }` | Jumps the playing track by `seconds` (-300 to 300, not 0). macOS scripts Music and Spotify; Windows uses the system media session, so any player in the volume flyout works. |
+| `screenshot` | `{ "area": "full", "to": "file" }` | `area` is `full` or `select` (macOS only, you pick the area); `to` is `file` (`DuoDeck-<time>.png` in Pictures) or `clipboard`. macOS needs Screen Recording permission. |
+| `screen-recording` | none | macOS only. The first press starts recording to `DuoDeck-<time>.mov` in Pictures (up to an hour); the next one stops it. Screen Recording permission. |
+| `color-picker` | none | Copies the colour of the pixel under the pointer as `#RRGGBB`. macOS needs Screen Recording permission. |
 | `cpu` | none | Live tile ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |

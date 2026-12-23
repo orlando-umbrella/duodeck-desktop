@@ -81,6 +81,10 @@ impl Drop for Com {
 struct Endpoint(*mut c_void);
 impl Endpoint {
     fn open() -> Result<Self> {
+        Self::open_flow(0)
+    }
+    /// `flow` is 0 for the default speakers, 1 for the default microphone.
+    fn open_flow(flow: u32) -> Result<Self> {
         unsafe {
             let mut enumerator = null_mut();
             check(
@@ -101,7 +105,7 @@ impl Endpoint {
                 *mut *mut c_void,
             ) -> i32 = method(enumerator, 4);
             let mut device = null_mut();
-            let hr = get_default(enumerator, 0, 1, &mut device);
+            let hr = get_default(enumerator, flow, 1, &mut device);
             release(enumerator);
             check("no output device", hr)?;
             // IMMDevice::Activate
@@ -202,6 +206,12 @@ pub fn set_volume(level: f64) -> Result<()> {
 pub fn toggle_mute() -> Result<()> {
     let _com = Com::new();
     let endpoint = Endpoint::open()?;
+    endpoint.set_muted(!endpoint.muted())
+}
+
+pub fn toggle_mic_mute() -> Result<()> {
+    let _com = Com::new();
+    let endpoint = Endpoint::open_flow(1)?;
     endpoint.set_muted(!endpoint.muted())
 }
 
