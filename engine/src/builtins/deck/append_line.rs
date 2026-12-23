@@ -43,6 +43,8 @@ async fn run(settings: &Value) -> Result<()> {
         .await
         .with_context(|| format!("cannot open {}", path.display()))?;
     tokio::io::AsyncWriteExt::write_all(&mut file, line.as_bytes()).await?;
+    // tokio hands the write to a background thread: without a flush it can still be pending when the file drops.
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
     Ok(())
 }
 
