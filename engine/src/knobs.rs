@@ -436,6 +436,7 @@ pub async fn sample(
 //
 // The system-wide "now playing" (MediaRemote) is private and restricted for third parties from macOS 15.4, so
 // scrub follows the two players that can be scripted. The first run asks the user for Automation permission.
+#[cfg(not(windows))]
 const SCRUB_SCRIPT: &str = r#"
 function players() {
   const found = [];
