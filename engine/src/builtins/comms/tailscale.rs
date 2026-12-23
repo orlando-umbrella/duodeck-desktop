@@ -18,17 +18,13 @@ pub const ACTION: Builtin = Builtin {
 fn form() -> Value {
     json!({"Settings":[
         super::enum_setting("command","Command",&[("up","Connect"),("down","Disconnect"),("exit-on","Use exit node"),("exit-off","Stop using exit node")]),
-        {"key":"node","type":"text","label":"Exit node (name or IP, for Use exit node)"}],"Icon":"wifi-high"})
+        {"key":"node","type":"text","label":"Exit node (name or IP, for Use exit node)"}],"Icon":"wifi-high","Live":"onoff"})
 }
 
 fn press(settings: &Value) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
     Box::pin(async move {
         let args = plan(settings)?;
-        let cli = super::first_existing(&[
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-        ])?;
+        let cli = super::tailscale_cli()?;
         super::exec(&cli, &args).await
     })
 }
