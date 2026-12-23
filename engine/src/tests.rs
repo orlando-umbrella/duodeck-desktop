@@ -446,7 +446,10 @@ async fn engine_info_envelope_actions_permissions_and_connection_changes() {
     assert_eq!(info["plugins"][0]["actions"][0]["uuid"], "com.test.action");
     assert_eq!(info["plugins"][0]["connected"], false);
     assert!(info["permissions"]["accessibility"].is_boolean());
-    assert_eq!(info["builtins"].as_array().unwrap().len(), 17);
+    assert_eq!(
+        info["builtins"].as_array().unwrap().len(),
+        crate::builtins::all().count()
+    );
     let (plugin, _rx) = mpsc::unbounded_channel();
     shared
         .lock()
