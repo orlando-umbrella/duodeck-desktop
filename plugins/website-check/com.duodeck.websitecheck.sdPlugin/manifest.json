@@ -10,7 +10,10 @@
   "Nodejs": { "Version": "24" },
   "SDKVersion": 2,
   "Software": { "MinimumVersion": "6.4" },
-  "OS": [{ "Platform": "mac", "MinimumVersion": "14" }],
+  "OS": [
+    { "Platform": "mac", "MinimumVersion": "14" },
+    { "Platform": "windows", "MinimumVersion": "10" }
+  ],
   "Actions": [
     {
       "UUID": "com.duodeck.websitecheck.check",

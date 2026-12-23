@@ -41,6 +41,12 @@ pub enum Kind {
     Network,
     NowPlaying,
     Appearance,
+    Gpu,
+    BtBattery,
+    Wifi,
+    Ip,
+    Thermal,
+    KeepAwake,
 }
 impl Kind {
     pub fn of(action: &str) -> Option<Kind> {
@@ -55,6 +61,12 @@ impl Kind {
             "network" => Some(Kind::Network),
             "now-playing" => Some(Kind::NowPlaying),
             "appearance" => Some(Kind::Appearance),
+            "gpu" => Some(Kind::Gpu),
+            "bt-battery" => Some(Kind::BtBattery),
+            "wifi" => Some(Kind::Wifi),
+            "ip" => Some(Kind::Ip),
+            "thermal" => Some(Kind::Thermal),
+            "keep-awake" => Some(Kind::KeepAwake),
             _ => None,
         }
     }
@@ -218,6 +230,139 @@ pub fn appearance_value(dark: bool) -> Value {
     json!({"kind":"appearance","mode": if dark {"dark"} else {"light"}})
 }
 
+/// Windows GPU utilization (%) as a declared live face.
+pub fn gpu_value(percent: Option<f64>) -> Value {
+    match percent {
+        Some(p) => {
+            let clamped = p.clamp(0.0, 100.0).round() as u64;
+            json!({"kind":"declared","live":"level","value":clamped,"number":clamped.to_string(),"unit":"%","detail":"GPU"})
+        }
+        None => json!({"kind":"declared","live":"text","text":"GPU","detail":"Unavailable"}),
+    }
+}
+
+/// Bluetooth peripheral `(name, percent)` as a native level tile (or text when none connected).
+pub fn bt_battery_value(device: Option<(String, u8)>) -> Value {
+    match device {
+        Some((name, percent)) => {
+            json!({"kind":"level","percent":f64::from(percent.min(100)),"charging":false,"label":name,"icon":"bluetooth"})
+        }
+        None => json!({"kind":"declared","live":"text","text":"Bluetooth","detail":"No battery"}),
+    }
+}
+
+/// Wi-Fi `(ssid, signal_percent)` as a declared live face.
+pub fn wifi_value(wifi: Option<(String, Option<u8>)>) -> Value {
+    match wifi {
+        Some((ssid, Some(sig))) => {
+            let short: String = ssid.chars().take(32).collect();
+            json!({"kind":"declared","live":"text","text":short,"number":sig.min(100).to_string(),"unit":"%","detail":short,"glyph":"wifi-high"})
+        }
+        Some((ssid, None)) => {
+            let short: String = ssid.chars().take(32).collect();
+            json!({"kind":"declared","live":"text","text":short,"detail":"Wi-Fi","glyph":"wifi-high"})
+        }
+        None => {
+            json!({"kind":"declared","live":"text","text":"Off","detail":"No Wi-Fi","glyph":"wifi-slash"})
+        }
+    }
+}
+
+/// Local IP address as a declared live face.
+pub fn ip_value(ip: Option<String>) -> Value {
+    match ip {
+        Some(addr) => {
+            let short: String = addr.chars().take(32).collect();
+            json!({"kind":"declared","live":"text","text":short,"detail":"Tap to copy","glyph":"globe"})
+        }
+        None => {
+            json!({"kind":"declared","live":"text","text":"Offline","detail":"No IP","glyph":"globe"})
+        }
+    }
+}
+
+/// Thermal state and Low Power / Battery Saver flag as a declared live face.
+pub fn thermal_value(info: Option<(String, bool)>) -> Value {
+    match info {
+        Some((state, low_power)) => {
+            let detail = if low_power {
+                "Low Power"
+            } else {
+                "Normal power"
+            };
+            let cap = if state == "Serious" || state == "Critical" || low_power {
+                "accent"
+            } else {
+                "charcoal"
+            };
+            json!({"kind":"declared","live":"text","text":state,"detail":detail,"glyph":"thermometer","cap":cap})
+        }
+        None => {
+            json!({"kind":"declared","live":"text","text":"Thermal","detail":"Unavailable","glyph":"thermometer"})
+        }
+    }
+}
+
+/// Windows Keep Awake state as a declared on/off live face.
+pub fn keep_awake_value(active: bool, remaining_secs: Option<u64>) -> Value {
+    let detail = crate::builtins::system::keep_awake::format_remaining(active, remaining_secs);
+    json!({"kind":"declared","live":"onoff","on":active,"detail":detail,"glyph":"coffee"})
+}
+
+/// Parses `system_profiler SPAirPortDataType` output into `(ssid, signal_percent)`.
+pub fn parse_mac_wifi(output: &str) -> Option<(String, Option<u8>)> {
+    let mut in_current = false;
+    let mut ssid: Option<String> = None;
+    let mut signal: Option<u8> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Current Network Information:" {
+            in_current = true;
+            continue;
+        }
+        if !in_current {
+            continue;
+        }
+        if ssid.is_none() {
+            if let Some(name) = trimmed.strip_suffix(':')
+                && !name.is_empty()
+            {
+                ssid = Some(name.to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Signal / Noise:")
+            && let Some(dbm_str) = rest.split("dBm").next()
+            && let Ok(dbm) = dbm_str.trim().parse::<i32>()
+        {
+            // Map RSSI (-90..-40 dBm) roughly to 0..100%.
+            let pct = ((dbm + 90).clamp(0, 50) * 2) as u8;
+            signal = Some(pct);
+            break;
+        }
+        if trimmed == "Other Local Wi-Fi Networks:" {
+            break;
+        }
+    }
+    ssid.map(|s| (s, signal))
+}
+
+/// Parses JXA `NSProcessInfo` thermalState (0..3) and lowPowerModeEnabled ("1"/"0").
+pub fn parse_mac_thermal(output: &str) -> Option<(String, bool)> {
+    let mut parts = output.trim().split(',');
+    let state = match parts.next()?.trim().parse::<u8>().ok()? {
+        0 => "Nominal",
+        1 => "Fair",
+        2 => "Serious",
+        3 => "Critical",
+        _ => "Unknown",
+    };
+    let low_power = parts
+        .next()
+        .is_some_and(|v| v.trim() == "1" || v.trim() == "true");
+    Some((state.to_owned(), low_power))
+}
+
 /// One reading of the player the script chose.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Track {
@@ -324,6 +469,24 @@ pub trait Source: Send + Sync + 'static {
     fn appearance(&self) -> Fut<bool> {
         Box::pin(async { false })
     }
+    fn gpu(&self) -> Fut<Option<f64>> {
+        Box::pin(async { None })
+    }
+    fn bt_battery(&self) -> Fut<Option<(String, u8)>> {
+        Box::pin(async { None })
+    }
+    fn wifi(&self) -> Fut<Option<(String, Option<u8>)>> {
+        Box::pin(async { None })
+    }
+    fn ip(&self) -> Fut<Option<String>> {
+        Box::pin(async { crate::builtins::system::ip::local_ip() })
+    }
+    fn thermal(&self) -> Fut<Option<(String, bool)>> {
+        Box::pin(async { None })
+    }
+    fn keep_awake(&self) -> Fut<(bool, Option<u64>)> {
+        Box::pin(async { crate::builtins::system::keep_awake::status() })
+    }
 }
 
 /// Reads one kind at a time and remembers what it needs between reads.
@@ -363,6 +526,15 @@ impl Sampler {
             Kind::Network => self.read_network().await,
             Kind::NowPlaying => self.read_now_playing().await,
             Kind::Appearance => appearance_value(self.source.appearance().await),
+            Kind::Gpu => gpu_value(self.source.gpu().await),
+            Kind::BtBattery => bt_battery_value(self.source.bt_battery().await),
+            Kind::Wifi => wifi_value(self.source.wifi().await),
+            Kind::Ip => ip_value(self.source.ip().await),
+            Kind::Thermal => thermal_value(self.source.thermal().await),
+            Kind::KeepAwake => {
+                let (active, rem) = self.source.keep_awake().await;
+                keep_awake_value(active, rem)
+            }
         }
     }
     async fn read_cpu(&mut self) -> Value {
@@ -687,6 +859,19 @@ impl Source for MacSource {
         // The same fixed command the runner seam builds; a light Mac has no key, so a failed read is light.
         Box::pin(async { crate::computer::appearance(&crate::computer::System).await })
     }
+    fn wifi(&self) -> Fut<Option<(String, Option<u8>)>> {
+        Box::pin(async {
+            let out = capture("/usr/sbin/system_profiler", &["SPAirPortDataType"]).await?;
+            parse_mac_wifi(&out)
+        })
+    }
+    fn thermal(&self) -> Fut<Option<(String, bool)>> {
+        Box::pin(async {
+            const SCRIPT: &str = "ObjC.import('Foundation'); const p = $.NSProcessInfo.processInfo; `${p.thermalState},${p.isLowPowerModeEnabled ? 1 : 0}`;";
+            let out = osascript(&["-l", "JavaScript", "-e", SCRIPT]).await?;
+            parse_mac_thermal(&out)
+        })
+    }
     fn artwork(&self, track: &Track) -> Fut<Option<String>> {
         let (player, url, http) = (
             track.player.clone(),
@@ -968,6 +1153,30 @@ en5        1500  <Link#9>    aa:bb:cc:dd:ee:00      1000     0       1000     10
         let percent = cpu_percent(a, b).expect("ticks advanced");
         eprintln!("cpu busy over 200 ms: {percent}%");
         assert!((0.0..=100.0).contains(&percent));
+    }
+
+    #[test]
+    fn mac_wifi_and_thermal_parsers_handle_real_and_empty_outputs() {
+        let wifi = "Wi-Fi:\n  Interfaces:\n    en0:\n      Status: Connected\n      Current Network Information:\n        Office5G:\n          PHY Mode: 802.11ax\n          Signal / Noise: -55 dBm / -92 dBm\n";
+        assert_eq!(parse_mac_wifi(wifi), Some(("Office5G".into(), Some(70))));
+        assert_eq!(parse_mac_wifi("Status: Off\n"), None);
+        assert_eq!(wifi_value(Some(("Home".into(), Some(80))))["number"], "80");
+        assert_eq!(wifi_value(None)["text"], "Off");
+
+        assert_eq!(parse_mac_thermal("0,0\n"), Some(("Nominal".into(), false)));
+        assert_eq!(parse_mac_thermal("2,1\n"), Some(("Serious".into(), true)));
+        assert_eq!(parse_mac_thermal("bad"), None);
+        assert_eq!(
+            thermal_value(Some(("Serious".into(), false)))["cap"],
+            "accent"
+        );
+        assert_eq!(gpu_value(Some(42.4))["number"], "42");
+        assert_eq!(
+            bt_battery_value(Some(("Mouse".into(), 85)))["percent"],
+            85.0
+        );
+        assert_eq!(ip_value(Some("192.168.1.5".into()))["text"], "192.168.1.5");
+        assert_eq!(keep_awake_value(true, Some(900))["on"], true);
     }
 
     #[test]
