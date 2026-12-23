@@ -4,65 +4,82 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 use tokio::process::Command;
 pub const PLUGIN_ID: &str = "com.duodeck.computer";
-const ACTIONS: [(&str, &str); 17] = [
-    ("open-link", "Open link"),
-    ("open-app", "Open app"),
-    ("shortcut", "Run Apple Shortcut"),
-    ("paste", "Paste text"),
-    ("hotkey", "Hotkey"),
-    ("media", "Media"),
-    ("volume", "System volume"),
-    ("brightness", "Screen brightness"),
-    ("scrub", "Media scrub"),
-    ("cpu", "CPU"),
-    ("memory", "Memory"),
-    ("disk", "Disk"),
-    ("battery", "Battery"),
-    ("network", "Network"),
-    ("now-playing", "Now playing"),
-    ("appearance", "Appearance"),
-    ("screen", "Lock or sleep screen"),
+use crate::builtins::{Builtin, KEY, MAC, MAC_WINDOWS};
+const DIAL: &[&str] = &["Encoder"];
+// Volume and brightness also run as keys: their `mode` setting (volume mute, up and down; brightness up and down).
+const DIAL_KEY: &[&str] = &["Encoder", "Keypad"];
+/// The older built-ins, run by [`execute_for`]; their forms are in [`DECLARED`]. New ones go in `builtins/`.
+/// Windows has no scrubbing of the player, the dark-mode tile or the lock/sleep action yet.
+pub(crate) const BUILTINS: &[Builtin] = &[
+    old("open-app", "Open app", MAC_WINDOWS, KEY, false),
+    old("paste", "Paste text", MAC_WINDOWS, KEY, true),
+    old("hotkey", "Hotkey", MAC_WINDOWS, KEY, true),
+    old("media", "Media", MAC_WINDOWS, KEY, true),
+    old("volume", "System volume", MAC_WINDOWS, DIAL_KEY, false),
+    old(
+        "brightness",
+        "Screen brightness",
+        MAC_WINDOWS,
+        DIAL_KEY,
+        false,
+    ),
+    old("scrub", "Media scrub", MAC, DIAL, false),
+    old("cpu", "CPU", MAC_WINDOWS, KEY, false),
+    old("memory", "Memory", MAC_WINDOWS, KEY, false),
+    old("disk", "Disk", MAC_WINDOWS, KEY, false),
+    old("battery", "Battery", MAC_WINDOWS, KEY, false),
+    old("network", "Network", MAC_WINDOWS, KEY, false),
+    old("now-playing", "Now playing", MAC_WINDOWS, KEY, false),
+    old("appearance", "Appearance", MAC, KEY, false),
+    // Locking or sleeping ends the user's session: a phone may ask for Face ID or a passcode first. The engine itself never
+    // changes how the action runs.
+    Builtin {
+        sensitive: true,
+        ..old("screen", "Lock or sleep screen", MAC, KEY, false)
+    },
 ];
-/// Dial-and-key built-ins (`knobs.rs`); every other built-in is a key.
-fn is_dial(id: &str) -> bool {
-    matches!(id, "volume" | "brightness" | "scrub")
+const fn old(
+    id: &'static str,
+    name: &'static str,
+    os: &'static [&'static str],
+    controllers: &'static [&'static str],
+    accessibility: bool,
+) -> Builtin {
+    Builtin {
+        id,
+        name,
+        os,
+        controllers,
+        sensitive: false,
+        accessibility,
+        declared: None,
+        run: None,
+    }
 }
-/// Built-ins a phone should confirm before running (`sensitive` in `engine.info`): locking or sleeping the computer ends the
-/// user's session. A phone may ask for Face ID or a passcode first; the engine itself never changes how the action runs.
-pub fn is_sensitive(id: &str) -> bool {
-    matches!(id, "screen")
+fn builtin(action: &str) -> Option<&'static Builtin> {
+    crate::builtins::get(action.strip_prefix(PLUGIN_ID)?.strip_prefix('.')?)
+}
+/// Built-ins a phone should confirm before running (`sensitive` in `engine.info`).
+#[cfg(test)]
+fn is_sensitive(id: &str) -> bool {
+    crate::builtins::get(id).is_some_and(|b| b.sensitive)
 }
 /// The controllers a built-in action can sit on.
 pub fn controllers(action: &str) -> &'static [&'static str] {
-    match action.strip_prefix(&format!("{PLUGIN_ID}.")) {
-        // The volume and brightness actions also run as keys: their `mode` setting (volume mute, up
-        // and down; brightness up and down).
-        Some("volume" | "brightness") => &["Encoder", "Keypad"],
-        Some(id) if is_dial(id) => &["Encoder"],
-        _ => &["Keypad"],
-    }
+    builtin(action).map_or(KEY, |b| b.controllers)
 }
 pub fn is_action(action: &str) -> bool {
-    ACTIONS
-        .iter()
-        .any(|(id, _)| action == format!("{PLUGIN_ID}.{id}"))
+    builtin(action).is_some()
 }
-/// Whether this computer can run a built-in. A Mac runs all of them; Windows has no Shortcuts, scrubbing the player,
-/// the dark-mode tile or the lock/sleep action yet. Brightness needs a laptop panel on both.
-fn available(id: &str) -> bool {
-    let supported = if cfg!(target_os = "macos") {
-        true
-    } else if cfg!(windows) {
-        !matches!(id, "shortcut" | "scrub" | "appearance" | "screen")
-    } else {
-        false
-    };
-    supported && (id != "brightness" || crate::knobs::has_builtin_display())
+/// Whether this computer can run a built-in: the entry names this system. Brightness also needs a laptop panel.
+fn available(b: &Builtin) -> bool {
+    b.os.contains(&std::env::consts::OS)
+        && (b.id != "brightness" || crate::knobs::has_builtin_display())
 }
 pub fn info() -> Value {
-    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":crate::host::ENGINE_VERSION,"builtin":true,"actions":ACTIONS.iter().map(|(id,name)| {
-        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{id}"),"name":name,"icon":null,"keyImage":null,"controllers":controllers(&format!("{PLUGIN_ID}.{id}")),"available":available(id),"requiresAccessibility":matches!(*id,"paste"|"hotkey"|"media"),"sensitive":is_sensitive(id)});
-        if let Some(declared) = DECLARED.get(id) {
+    json!({"id":PLUGIN_ID,"name":"Computer","icon":null,"version":crate::host::ENGINE_VERSION,"builtin":true,"actions":crate::builtins::all().map(|b| {
+        let mut action = json!({"uuid":format!("{PLUGIN_ID}.{}", b.id),"name":b.name,"icon":null,"keyImage":null,"controllers":b.controllers,"available":available(b),"requiresAccessibility":b.accessibility,"sensitive":b.sensitive});
+        if let Some(declared) = DECLARED.get(b.id) {
             action["duodeck"] = declared.clone();
         }
         action
@@ -177,18 +194,10 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
             json!({"key":"mode","type":"enum","label":"Mode","default":default,
                 "options":options.iter().map(|(v,l)| json!({"value":v,"label":l})).collect::<Vec<_>>()})
         };
-        let entries: [(&str, Value); 17] = [
-            (
-                "open-link",
-                json!({"Settings":[{"key":"url","type":"text","label":"Link","required":true}],"Icon":"link"}),
-            ),
+        let entries = vec![
             (
                 "open-app",
                 json!({"Settings":[{"key":"bundleId","type":"app","label":"App","required":true}],"Icon":"app-window"}),
-            ),
-            (
-                "shortcut",
-                json!({"Settings":[{"key":"name","type":"text","label":"Shortcut name","required":true}],"Icon":"lightning"}),
             ),
             (
                 "paste",
@@ -221,8 +230,10 @@ static DECLARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Val
                 json!({"Settings":[mode(&[("lock","Lock"),("sleep-display","Sleep display")],"lock")],"Icon":"lock"}),
             ),
         ];
+        let own = crate::builtins::all().filter_map(|b| Some((b.id, b.declared?())));
         entries
             .into_iter()
+            .chain(own)
             .map(|(id, value)| {
                 let declared = crate::declared::Declared::from_manifest_json(value)
                     .unwrap_or_else(|e| panic!("built-in {id} declaration: {e:#}"));
@@ -454,7 +465,7 @@ pub fn valid_app_id(id: &str) -> bool {
                 )
         })
 }
-fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
+pub(crate) fn text<'a>(settings: &'a Value, field: &str) -> Result<&'a str> {
     settings[field]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains('\0'))
@@ -476,7 +487,7 @@ async fn open_start_app(id: &str) -> Result<()> {
     .context("cannot run explorer")?;
     Ok(())
 }
-async fn run(program: &str, args: &[&str]) -> Result<()> {
+pub(crate) async fn run(program: &str, args: &[&str]) -> Result<()> {
     if !cfg!(any(target_os = "macos", windows)) {
         bail!("computer actions require macOS or Windows");
     }
@@ -612,7 +623,7 @@ pub async fn appearance(runner: &dyn Runner) -> bool {
 
 /// Opens an http(s) link in the default browser.
 #[cfg(windows)]
-async fn open_url(url: &str) -> Result<()> {
+pub(crate) async fn open_url(url: &str) -> Result<()> {
     // `rundll32` exits 0 on success; `explorer.exe <url>` exits 1 even when it worked. A fixed program and an
     // argument array, never a shell; the caller has checked that `url` starts with http(s)://.
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -623,7 +634,7 @@ async fn open_url(url: &str) -> Result<()> {
     .await
 }
 #[cfg(not(windows))]
-async fn open_url(url: &str) -> Result<()> {
+pub(crate) async fn open_url(url: &str) -> Result<()> {
     run("/usr/bin/open", &["--", url]).await
 }
 /// Puts `value` on the clipboard and pastes it into the focused app.
@@ -694,22 +705,16 @@ async fn execute_for(
     trusted: bool,
     runner: &dyn Runner,
 ) -> Result<()> {
-    let kind = action
-        .strip_prefix(&format!("{PLUGIN_ID}."))
-        .context("unknown built-in action")?;
-    if matches!(kind, "paste" | "hotkey" | "media") && !trusted {
+    let b = builtin(action).context("unknown built-in action")?;
+    if b.accessibility && !trusted {
         bail!(
             "macOS Accessibility permission required; enable DuoDeck in System Settings > Privacy & Security > Accessibility"
         );
     }
-    match kind {
-        "open-link" => {
-            let url = text(settings, "url")?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                bail!("url must use http(s)");
-            }
-            open_url(url).await
-        }
+    if let Some(run) = b.run {
+        return run(settings).await;
+    }
+    match b.id {
         "open-app" => {
             // `bundleId` (from engine.apps) is the stable choice; `app` (a name or path) still works.
             if let Some(id) = settings["bundleId"].as_str().filter(|s| !s.is_empty()) {
@@ -726,13 +731,6 @@ async fn execute_for(
             } else {
                 run("/usr/bin/open", &["-a", text(settings, "app")?]).await
             }
-        }
-        "shortcut" => {
-            run(
-                "/usr/bin/shortcuts",
-                &["run", "--", text(settings, "name")?],
-            )
-            .await
         }
         "paste" => paste(settings["text"].as_str().context("text must be a string")?).await,
         "hotkey" => {
@@ -1011,7 +1009,7 @@ mod screen_tests {
     /// The built-in declaration: a Keypad action, no Accessibility needed.
     #[test]
     fn every_builtin_declares_its_form_and_icon() {
-        for (id, _) in ACTIONS {
+        for id in crate::builtins::all().map(|b| b.id) {
             let declared = DECLARED
                 .get(id)
                 .unwrap_or_else(|| panic!("{id} has no declaration"));
@@ -1066,11 +1064,7 @@ mod screen_tests {
         let action = "com.duodeck.computer.screen";
         assert!(is_action(action));
         assert_eq!(controllers(action), &["Keypad"]);
-        assert!(
-            ACTIONS
-                .iter()
-                .any(|(id, name)| *id == "screen" && *name == "Lock or sleep screen")
-        );
+        assert!(is_sensitive("screen") && !is_sensitive("open-link"));
         let info = info();
         let listed = info["actions"]
             .as_array()

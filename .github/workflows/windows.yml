@@ -6,7 +6,7 @@ on:
   push:
     branches: [epic/windows]
   pull_request:
-    branches: [main, epic/windows]
+    branches: [main, "epic/**"]
     paths:
       - "engine/**"
       - "plugins/**"

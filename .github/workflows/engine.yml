@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, "epic/**"]
 
 concurrency:
   group: engine-${{ github.event.pull_request.number || github.ref }}

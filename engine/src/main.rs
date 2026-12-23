@@ -1,5 +1,6 @@
 mod activity;
 mod apps;
+mod builtins;
 mod computer;
 mod cpace;
 mod declared;
