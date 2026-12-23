@@ -65,10 +65,10 @@ fn toggle(settings: &Value) -> Result<()> {
     let plan = plan(settings)?;
     let mut guard = RUNNING.lock().unwrap();
     let running = guard.get_or_insert_with(HashMap::new);
-    if let Some(mut child) = running.remove(&plan.id) {
-        if child.try_wait()?.is_none() {
-            return Ok(child.start_kill()?); // pressed again: stop it
-        }
+    if let Some(mut child) = running.remove(&plan.id)
+        && child.try_wait()?.is_none()
+    {
+        return Ok(child.start_kill()?); // pressed again: stop it
     }
     let child = Command::new(&plan.program)
         .args(&plan.args)

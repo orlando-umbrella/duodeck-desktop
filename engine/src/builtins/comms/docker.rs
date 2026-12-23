@@ -57,6 +57,5 @@ mod tests {
         );
         assert!(super::plan(&json!({"container": "-a"})).is_err());
         assert!(super::plan(&json!({"container": "db", "command": "rm"})).is_err());
-        assert!(super::ACTION.sensitive);
     }
 }

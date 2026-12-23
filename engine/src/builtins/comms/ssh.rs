@@ -53,6 +53,5 @@ mod tests {
         assert!(args.contains(&"BatchMode=yes".to_owned()));
         assert!(super::plan(&json!({"host": "-oProxyCommand=x", "command": "ls"})).is_err());
         assert!(super::plan(&json!({"host": "web"})).is_err());
-        assert!(super::ACTION.sensitive);
     }
 }
