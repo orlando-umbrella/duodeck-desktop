@@ -29,6 +29,12 @@ const IID_IAUDIO_ENDPOINT_VOLUME: Guid = Guid(
     0x4546,
     [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
 );
+const IID_IAUDIO_METER_INFORMATION: Guid = Guid(
+    0xC02216F6,
+    0x8C67,
+    0x4B5B,
+    [0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64],
+);
 const CLSCTX_ALL: u32 = 0x17;
 
 #[link(name = "ole32")]
@@ -85,6 +91,10 @@ impl Endpoint {
     }
     /// `flow` is 0 for the default speakers, 1 for the default microphone.
     fn open_flow(flow: u32) -> Result<Self> {
+        Self::open_with(flow, &IID_IAUDIO_ENDPOINT_VOLUME)
+    }
+    /// `iid` is the interface to ask the device for: its volume control or its peak meter.
+    fn open_with(flow: u32, iid: &Guid) -> Result<Self> {
         unsafe {
             let mut enumerator = null_mut();
             check(
@@ -117,13 +127,7 @@ impl Endpoint {
                 *mut *mut c_void,
             ) -> i32 = method(device, 3);
             let mut volume = null_mut();
-            let hr = activate(
-                device,
-                &IID_IAUDIO_ENDPOINT_VOLUME,
-                CLSCTX_ALL,
-                null_mut(),
-                &mut volume,
-            );
+            let hr = activate(device, iid, CLSCTX_ALL, null_mut(), &mut volume);
             release(device);
             check("volume control", hr)?;
             Ok(Endpoint(volume))
@@ -209,6 +213,17 @@ pub fn toggle_mute() -> Result<()> {
     endpoint.set_muted(!endpoint.muted())
 }
 
+/// The loudest the default speakers have been since the last call, 0..1 (what is playing, whatever the volume).
+pub fn output_peak() -> Result<f64> {
+    let _com = Com::new();
+    let meter = Endpoint::open_with(0, &IID_IAUDIO_METER_INFORMATION)?;
+    let mut peak = 0f32;
+    // IAudioMeterInformation::GetPeakValue
+    let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+        unsafe { method(meter.0, 3) };
+    check("read the level", unsafe { get(meter.0, &mut peak) })?;
+    Ok(f64::from(peak).clamp(0.0, 1.0))
+}
 pub fn toggle_mic_mute() -> Result<()> {
     let _com = Com::new();
     let endpoint = Endpoint::open_flow(1)?;

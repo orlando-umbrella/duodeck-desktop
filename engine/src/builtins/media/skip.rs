@@ -31,23 +31,6 @@ fn seconds(settings: &Value) -> Result<i64> {
     }
 }
 
-#[cfg(windows)]
-const SCRIPT: &str = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function Await($op, $type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; $task.Result }
-$manager = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
-$manager = Await ($manager::RequestAsync()) ($manager)
-$session = $manager.GetCurrentSession()
-if (-not $session) { Write-Error 'nothing is playing'; exit 2 }
-$time = $session.GetTimelineProperties()
-$ticks = $time.Position.Ticks
-if ($session.GetPlaybackInfo().PlaybackStatus -eq 4) { $ticks += ([DateTimeOffset]::UtcNow - $time.LastUpdatedTime).Ticks }
-$ticks += [int64]$env:DUODECK_SKIP * 10000000
-$ticks = [Math]::Max($time.StartTime.Ticks, [Math]::Min($ticks, $time.EndTime.Ticks))
-if (-not (Await ($session.TryChangePlaybackPositionAsync($ticks)) ([bool]))) { exit 3 }
-"#;
-
 async fn run(settings: &Value) -> Result<()> {
     let delta = seconds(settings)?;
     #[cfg(target_os = "macos")]
@@ -56,13 +39,9 @@ async fn run(settings: &Value) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let delta = delta.to_string();
-        super::exec::powershell(
-            SCRIPT,
-            &[("DUODECK_SKIP", delta.as_str())],
-            std::time::Duration::from_secs(20),
-        )
-        .await?;
+        if super::winmedia::run("seek", delta).await? == "{}" {
+            bail!("nothing is playing");
+        }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", windows)))]

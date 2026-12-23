@@ -5,6 +5,8 @@ use super::Builtin;
 
 mod apple_music;
 mod audio_device;
+pub(crate) mod audio_level;
+mod capture;
 mod color_picker;
 mod exec;
 mod fade_volume;
@@ -14,6 +16,8 @@ mod screen_record;
 mod screenshot;
 mod skip;
 mod speak;
+#[cfg(windows)]
+pub(crate) mod winmedia;
 
 pub const ACTIONS: &[Builtin] = &[
     speak::ACTION,
@@ -27,4 +31,8 @@ pub const ACTIONS: &[Builtin] = &[
     screenshot::ACTION,
     screen_record::ACTION,
     color_picker::ACTION,
+    audio_level::ACTION,
+    capture::PHOTO,
+    capture::VIDEO,
+    capture::AUDIO,
 ];

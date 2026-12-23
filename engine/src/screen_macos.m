@@ -860,3 +860,132 @@ int32_t duodeck_screen_test_encoder(uint32_t width, uint32_t height, uint32_t fp
         return 0;
     }
 }
+
+// ---- webcam photo, webcam video and microphone recording (builtins/media/capture.rs) -----------------------------
+// Each call blocks, so Rust runs them on a blocking thread. Results: 0 done, -1 no permission or already running,
+// -2 failed, -3 no camera.
+
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
+
+static BOOL duodeck_access(AVMediaType type) {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:type];
+    if (status == AVAuthorizationStatusAuthorized) return YES;
+    if (status != AVAuthorizationStatusNotDetermined) return NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL granted = NO;
+    [AVCaptureDevice requestAccessForMediaType:type completionHandler:^(BOOL ok) {
+        granted = ok;
+        dispatch_semaphore_signal(done);
+    }];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    return granted;
+}
+
+static AVAudioRecorder *gAudio;
+
+int duodeck_audio_start(const char *path) {
+    if (gAudio || !duodeck_access(AVMediaTypeAudio)) return -1;
+    NSDictionary *settings = @{ AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @44100.0, AVNumberOfChannelsKey: @1 };
+    NSError *error = nil;
+    gAudio = [[AVAudioRecorder alloc] initWithURL:[NSURL fileURLWithPath:@(path)] settings:settings error:&error];
+    if (!gAudio || ![gAudio record]) {
+        gAudio = nil;
+        return -2;
+    }
+    return 0;
+}
+
+void duodeck_audio_stop(void) {
+    [gAudio stop];
+    gAudio = nil;
+}
+
+@interface DuoDeckMovie : NSObject <AVCaptureFileOutputRecordingDelegate>
+@property(nonatomic) dispatch_semaphore_t finished;
+@end
+@implementation DuoDeckMovie
+- (void)captureOutput:(AVCaptureFileOutput *)output
+    didFinishRecordingToOutputFileAtURL:(NSURL *)url
+                        fromConnections:(NSArray<AVCaptureConnection *> *)connections
+                                  error:(NSError *)error {
+    dispatch_semaphore_signal(self.finished);
+}
+@end
+
+static AVCaptureSession *gVideoSession;
+static AVCaptureMovieFileOutput *gMovie;
+static DuoDeckMovie *gMovieDelegate;
+
+int duodeck_video_start(const char *path) {
+    if (gVideoSession || !duodeck_access(AVMediaTypeVideo)) return -1;
+    AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!camera) return -3;
+    NSError *error = nil;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:camera error:&error];
+    AVCaptureSession *session = [AVCaptureSession new];
+    AVCaptureMovieFileOutput *movie = [AVCaptureMovieFileOutput new];
+    if (!input || ![session canAddInput:input] || ![session canAddOutput:movie]) return -2;
+    [session addInput:input];
+    [session addOutput:movie];
+    [session startRunning];
+    gMovieDelegate = [DuoDeckMovie new];
+    gMovieDelegate.finished = dispatch_semaphore_create(0);
+    [movie startRecordingToOutputFileURL:[NSURL fileURLWithPath:@(path)] recordingDelegate:gMovieDelegate];
+    gVideoSession = session;
+    gMovie = movie;
+    return 0;
+}
+
+void duodeck_video_stop(void) {
+    if (!gVideoSession) return;
+    [gMovie stopRecording];
+    dispatch_semaphore_wait(gMovieDelegate.finished, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    [gVideoSession stopRunning];
+    gVideoSession = nil;
+    gMovie = nil;
+    gMovieDelegate = nil;
+}
+
+@interface DuoDeckFrame : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic) int seen;
+@property(nonatomic) BOOL saved;
+@property(nonatomic, copy) NSString *path;
+@property(nonatomic) dispatch_semaphore_t done;
+@end
+@implementation DuoDeckFrame
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sample
+           fromConnection:(AVCaptureConnection *)connection {
+    // The first frames are dark while the camera settles its exposure.
+    if (++self.seen < 10 || self.saved) return;
+    CVImageBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+    if (!pixels) return;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCIImage:[CIImage imageWithCVImageBuffer:pixels]];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    self.saved = [png writeToFile:self.path atomically:YES];
+    dispatch_semaphore_signal(self.done);
+}
+@end
+
+int duodeck_photo(const char *path) {
+    if (gVideoSession || !duodeck_access(AVMediaTypeVideo)) return -1;
+    AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!camera) return -3;
+    NSError *error = nil;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:camera error:&error];
+    AVCaptureSession *session = [AVCaptureSession new];
+    AVCaptureVideoDataOutput *frames = [AVCaptureVideoDataOutput new];
+    if (!input || ![session canAddInput:input] || ![session canAddOutput:frames]) return -2;
+    DuoDeckFrame *frame = [DuoDeckFrame new];
+    frame.path = @(path);
+    frame.done = dispatch_semaphore_create(0);
+    [frames setSampleBufferDelegate:frame queue:dispatch_queue_create("duodeck.photo", DISPATCH_QUEUE_SERIAL)];
+    [session addInput:input];
+    [session addOutput:frames];
+    [session startRunning];
+    dispatch_semaphore_wait(frame.done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    [session stopRunning];
+    return frame.saved ? 0 : -2;
+}

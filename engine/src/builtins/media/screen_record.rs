@@ -1,7 +1,7 @@
-//! Starts and stops a screen recording of the Mac. The first press records (up to an hour) into the Pictures folder, the
-//! next one stops it and the file is finished. macOS asks once for Screen Recording permission. Windows has no
-//! recorder to call: the Game Bar is not scriptable.
-use crate::builtins::{Builtin, KEY, MAC};
+//! Starts and stops a screen recording. macOS: the first press records (up to an hour) into the Pictures folder, the next
+//! one stops it; it asks once for Screen Recording permission. Windows: the key presses Win+Alt+R, the Xbox Game Bar's
+//! record toggle, so the Game Bar must be on (it is by default) and the clip lands in Videos\Captures.
+use crate::builtins::{Builtin, KEY, MAC_WINDOWS};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
@@ -9,7 +9,7 @@ use std::{future::Future, pin::Pin};
 pub const ACTION: Builtin = Builtin {
     id: "screen-recording",
     name: "Screen recording",
-    os: MAC,
+    os: MAC_WINDOWS,
     controllers: KEY,
     sensitive: false,
     accessibility: false,
@@ -71,8 +71,13 @@ async fn run() -> Result<()> {
         *RECORDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        anyhow::bail!("screen recording needs macOS")
+        // Windows key (1 << 40) + Alt (1 << 19) + R (macOS code 15)
+        crate::computer::key(15, (1 << 40) | (1 << 19))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        anyhow::bail!("screen recording needs macOS or Windows")
     }
 }

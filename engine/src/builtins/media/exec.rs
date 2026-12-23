@@ -45,6 +45,23 @@ pub async fn powershell(script: &str, env: &[(&str, &str)], limit: Duration) -> 
     .await
 }
 
+/// A fixed PowerShell script left running (a recording waiting for its stop file).
+#[cfg(windows)]
+pub fn spawn_powershell(script: &str, env: &[(&str, &str)]) -> Result<tokio::process::Child> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut command = Command::new(format!(
+        r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"
+    ));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000);
+    command.spawn().context("cannot run PowerShell")
+}
+
 /// A macOS script run with `osascript`; `args` arrive as the script's `argv`.
 #[cfg(target_os = "macos")]
 pub async fn osascript(
