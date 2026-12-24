@@ -164,19 +164,25 @@ test('the device setting picks the device; empty = the first device found', asyn
   core.stop();
 });
 
-test('a name that matches nothing shows Not found and sends no level', async () => {
+test('a name that matches nothing shows Not found and clears the level', async () => {
   const { core, sent } = wired({ ioreg: IOREG, profiler: PROFILER });
   core.handle({ event: 'willAppear', context: 'c1', payload: { settings: { device: 'Bogus' } } });
   await flush();
-  assert.deepEqual(sent, [{ event: 'setTitle', context: 'c1', payload: { title: 'Not found' } }]);
+  assert.deepEqual(sent, [
+    { event: 'setFeedback', context: 'c1', payload: {} },
+    { event: 'setTitle', context: 'c1', payload: { title: 'Not found' } },
+  ]);
   core.stop();
 });
 
-test('no devices found shows No device and sends no level', async () => {
+test('no devices found shows No device and no level', async () => {
   const { core, sent } = wired({ ioreg: IOREG_EMPTY, profiler: PROFILER_EMPTY });
   core.handle({ event: 'willAppear', context: 'c1', payload: { settings: {} } });
   await flush();
-  assert.deepEqual(sent, [{ event: 'setTitle', context: 'c1', payload: { title: 'No device' } }]);
+  assert.deepEqual(sent, [
+    { event: 'setFeedback', context: 'c1', payload: {} },
+    { event: 'setTitle', context: 'c1', payload: { title: 'No device' } },
+  ]);
   core.stop();
 });
 
@@ -191,6 +197,25 @@ test('one shared read feeds every visible key', async () => {
     { event: 'setTitle', context: 'c1', payload: { title: 'Magic Mouse' } },
     { event: 'setFeedback', context: 'c2', payload: { value: 41, ring: 41, number: '41', unit: '%' } },
     { event: 'setTitle', context: 'c2', payload: { title: 'Magic Trackpad' } },
+  ]);
+  core.stop();
+});
+
+test('a device that disconnects takes its old level off the key', async () => {
+  const texts = { ioreg: IOREG_EMPTY, profiler: PROFILER };
+  const { core, sent } = wired(texts);
+  core.handle({ event: 'willAppear', context: 'c1', payload: { settings: { device: 'AirPods Pro' } } });
+  await flush();
+  assert.equal(sent[0].payload.value, 88);
+
+  sent.length = 0;
+  texts.profiler = PROFILER_EMPTY;
+  core.handle({ event: 'willDisappear', context: 'c1' });
+  core.handle({ event: 'willAppear', context: 'c1', payload: { settings: { device: 'AirPods Pro' } } });
+  await flush();
+  assert.deepEqual(sent, [
+    { event: 'setFeedback', context: 'c1', payload: {} },
+    { event: 'setTitle', context: 'c1', payload: { title: 'No device' } },
   ]);
   core.stop();
 });

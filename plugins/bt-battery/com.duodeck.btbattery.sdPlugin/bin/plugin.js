@@ -31,7 +31,8 @@ function parseIoregValue(raw) {
 
 // `ioreg -r -k BatteryPercent -l` prints one `+-o Entry <class …>` header per matching registry
 // entry, followed by its indented `{ … }` properties, children after the parent's block. So a flat
-// scan works: the latest `+-o` owns the property lines that follow it.
+// scan works: the latest `+-o` owns the property lines that follow it. An entry with children has a
+// `|` tree line in front of its header and property lines.
 function parseIoreg(text) {
   const devices = [];
   let props = null;
@@ -52,33 +53,28 @@ function parseIoreg(text) {
     props = null;
   };
   for (const line of String(text).split('\n')) {
-    if (/^\s*\+-o\s/.test(line)) {
+    if (/^[\s|]*\+-o\s/.test(line)) {
       flush();
       props = {};
       continue;
     }
-    const match = line.match(/^\s*"([^"]+)"\s*=\s*(.+?)\s*$/);
+    const match = line.match(/^[\s|]*"([^"]+)"\s*=\s*(.+?)\s*$/);
     if (props && match) props[match[1]] = parseIoregValue(match[2]);
   }
   flush();
   return devices;
 }
 
-// A battery reading that is either a plain number (batteryPercentLeft: 91) or a "91%" string
-// (device_batteryStringLeft: "91%"). Anything else is no reading at all.
+// A "91%" string is a reading; anything else is no reading at all.
 function batteryNumber(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string') {
-    const match = value.match(/(\d+)\s*%/);
-    if (match) return parseInt(match[1], 10);
-  }
-  return null;
+  const match = typeof value === 'string' ? value.match(/(\d+)\s*%/) : null;
+  return match ? parseInt(match[1], 10) : null;
 }
 
-// `system_profiler SPBluetoothDataType -json` holds the connected devices under
-// SPBluetoothDataType[].device_connected, with the AirPods parts as batteryPercentLeft/Right/Case
-// (or "device_batteryStringLeft": "91%" on some versions) and single-battery devices as a plain
-// percent. Only devices with a reading are listed; the not-connected ones are ignored.
+// `system_profiler SPBluetoothDataType -json` lists the connected devices under
+// SPBluetoothDataType[].device_connected, each one an object whose single key is the device name. The
+// levels are "91%" strings: device_batteryLevelMain, or …Left / …Right / …Case for AirPods. Only
+// devices with a reading are listed; the not-connected ones are ignored.
 function parseSystemProfiler(text) {
   let root;
   try {
@@ -88,15 +84,15 @@ function parseSystemProfiler(text) {
   }
   const devices = [];
   for (const item of root?.SPBluetoothDataType ?? []) {
-    for (const device of item?.device_connected ?? []) {
-      const name = typeof device.device_name === 'string' ? device.device_name : '';
-      if (!name || device.device_isConnected === false) continue;
-      const left = batteryNumber(device.batteryPercentLeft ?? device.device_batteryStringLeft);
-      const right = batteryNumber(device.batteryPercentRight ?? device.device_batteryStringRight);
-      const casePercent = batteryNumber(device.batteryPercentCase ?? device.device_batteryStringCase);
-      const percent = batteryNumber(device.batteryPercent ?? device.device_batteryString);
-      if (percent === null && left === null && right === null && casePercent === null) continue;
-      devices.push({ name, percent, left, right, casePercent, charging: false });
+    for (const entry of item?.device_connected ?? []) {
+      for (const [name, device] of Object.entries(entry ?? {})) {
+        const percent = batteryNumber(device?.device_batteryLevelMain);
+        const left = batteryNumber(device?.device_batteryLevelLeft);
+        const right = batteryNumber(device?.device_batteryLevelRight);
+        const casePercent = batteryNumber(device?.device_batteryLevelCase);
+        if (!name || [percent, left, right, casePercent].every((level) => level === null)) continue;
+        devices.push({ name, percent, left, right, casePercent, charging: false });
+      }
     }
   }
   return devices;
@@ -209,21 +205,11 @@ function makeCore({ runner = realRunner, timers = { setInterval, clearInterval }
   function show(context) {
     const settings = keys.get(context) ?? {};
     const device = pickDevice(devices, settings.device);
-    if (!device) {
-      send({
-        event: 'setTitle',
-        context,
-        payload: { title: devices.length ? 'Not found' : 'No device' },
-      });
-      return;
-    }
-    const face = faceOf(device);
-    if (face) send({ event: 'setFeedback', context, payload: face });
-    send({
-      event: 'setTitle',
-      context,
-      payload: { title: device.name + (device.charging ? CHARGING_MARK : '') },
-    });
+    // An empty feedback takes the last level off the key, so a gone device does not keep showing one.
+    send({ event: 'setFeedback', context, payload: faceOf(device) ?? {} });
+    let title = devices.length ? 'Not found' : 'No device';
+    if (device) title = device.name + (device.charging ? CHARGING_MARK : '');
+    send({ event: 'setTitle', context, payload: { title } });
   }
 
   function startPolling() {

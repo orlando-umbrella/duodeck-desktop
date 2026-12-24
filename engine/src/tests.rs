@@ -1772,6 +1772,10 @@ fn declared_settings_reach_the_phone_and_keys_take_declared_live_feedback() {
     let render = rx.try_recv().unwrap();
     assert_eq!(render["data"]["value"]["ring"], 40.0);
     assert_eq!(render["data"]["value"]["cap"], "accent");
+    // An empty payload takes the reading off the key.
+    host.plugin_command("com.test", feedback(json!({})))
+        .unwrap();
+    assert!(rx.try_recv().unwrap()["data"].get("value").is_none());
 }
 
 #[test]

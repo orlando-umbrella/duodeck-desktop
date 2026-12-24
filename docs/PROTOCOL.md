@@ -643,6 +643,8 @@ only for actions that declare `Live`; the reading becomes the slot's `slot.rende
 `value`: `{ "kind": "declared", "live": "level", "value": 40.0 }`, `{ "kind": "declared", "live":
 "onoff", "on": true }` or `{ "kind": "declared", "live": "text", "text": "21°" }`, plus the face fields below. A repeated identical
 reading sends nothing, and a kept slot keeps its value across `slots.show`, like the live tiles.
+An empty payload `{}` removes the reading: the next `slot.render` has no `value`
+(an engine from before this refuses it and keeps the old one).
 (`setFeedback` on a dial is unchanged.)
 
 ### Richer faces
