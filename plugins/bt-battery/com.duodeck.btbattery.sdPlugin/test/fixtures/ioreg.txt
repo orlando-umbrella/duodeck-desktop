@@ -1,14 +1,25 @@
 +-o Device  <class IOHIDDevice, id 0x100000f12, registered, matched, active, busy 0 (0 ms), retain 8>
-    {
-      "Transport" = "Bluetooth"
-      "VendorID" = 76
-      "ProductID" = 617
-      "Product" = "Magic Keyboard"
-      "SerialNumber" = "DQ7PMK0FIXT1"
-      "ReportInterval" = 2000
-      "BatteryPercent" = 62
-      "Charging" = Yes
-    }
+  | {
+  |   "Transport" = "Bluetooth"
+  |   "VendorID" = 76
+  |   "ProductID" = 617
+  |   "Product" = "Magic Keyboard"
+  |   "SerialNumber" = "DQ7PMK0FIXT1"
+  |   "ReportInterval" = 2000
+  |   "BatteryPercent" = 62
+  |   "Charging" = Yes
+  | }
+  | 
+  +-o IOHIDInterface  <class IOHIDInterface, id 0x100000f13, registered, matched, active, busy 0 (0 ms), retain 6>
+    | {
+    |   "Product" = "Magic Keyboard"
+    |   "Transport" = "Bluetooth"
+    | }
+    | 
+    +-o AppleUserHIDEventDriver  <class AppleUserHIDEventService, id 0x100000f14, registered, matched, active, busy 0 (0 ms), retain 7>
+        {
+          "Product" = "Magic Keyboard child"
+        }
 
 +-o Device  <class IOHIDDevice, id 0x100000f2a, registered, matched, active, busy 0 (0 ms), retain 6>
     {

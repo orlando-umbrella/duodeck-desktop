@@ -324,7 +324,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
 | `appearance` | none | Live tile ([below](#live-tile-values)). Key down toggles the Mac between Light and Dark appearance through System Events (`osascript`); the first use asks for macOS Automation permission. |
-| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`CGSession -suspend`) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
+| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`SACLockScreenImmediate` in macOS's private login framework, the Control-Command-Q lock; no extra permission) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
@@ -643,6 +643,8 @@ only for actions that declare `Live`; the reading becomes the slot's `slot.rende
 `value`: `{ "kind": "declared", "live": "level", "value": 40.0 }`, `{ "kind": "declared", "live":
 "onoff", "on": true }` or `{ "kind": "declared", "live": "text", "text": "21°" }`, plus the face fields below. A repeated identical
 reading sends nothing, and a kept slot keeps its value across `slots.show`, like the live tiles.
+An empty payload `{}` removes the reading: the next `slot.render` has no `value`
+(an engine from before this refuses it and keeps the old one).
 (`setFeedback` on a dial is unchanged.)
 
 ### Richer faces

@@ -5,8 +5,12 @@
 //
 // On = hold one `caffeinate -di` child process (fixed argv, no shell): the display and the system never idle-sleep
 // while the key is on. Off = end that child. The `duration` setting (indefinite | 30min | 1h | 2h) turns the key off
-// by itself when the time is up. The child is always released when the key disappears, when the plugin stops
-// (exit, SIGTERM, SIGINT), so the hold can never outlive the plugin.
+// by itself when the time is up.
+//
+// There is one hold for the Mac, shared by every Keep awake key. The engine sends willDisappear both for a key that
+// is only hidden (page change, phone disconnect) and for one that was removed, and only the phone knows which, so a
+// disappearing key keeps the hold. Any Keep awake key shows it and can turn it off, and a hold that no key has shown
+// for HIDDEN_LIMIT_MS ends by itself. `caffeinate -w` ends it even if the plugin is killed outright.
 //
 // Plain Node 24, no dependencies. The logic lives in createKeepAwake() with the spawner and the clock injected,
 // so the tests in test/ drive it with fakes; `require.main === module` guards the WebSocket bootstrap below.
@@ -14,9 +18,10 @@
 
 const { spawn: spawnChild } = require('node:child_process');
 
-// `caffeinate -d` keeps the display awake, `-i` keeps the system awake on idle; one argument, one fixed argv.
+// `caffeinate -d` keeps the display awake, `-i` keeps the system awake on idle, `-w` exits with this process (the
+// engine stops a plugin with SIGKILL, which runs no exit hook). Fixed argv.
 const CAFFEINATE = '/usr/bin/caffeinate';
-const CAFFEINATE_ARGV = ['-di'];
+const CAFFEINATE_ARGV = ['-di', '-w', String(process.pid)];
 
 // The manifest's `duration` options, as milliseconds. Anything else (or missing) means indefinite.
 const DURATIONS_MS = {
@@ -25,7 +30,10 @@ const DURATIONS_MS = {
   '2h': 2 * 60 * 60 * 1000,
 };
 
-// One state per key (context). `spawn`, `schedule`/`unschedule` and `send` are injected so tests can fake them.
+// How long a hold lasts with no Keep awake key on screen: this is what ends the hold of a removed key.
+const HIDDEN_LIMIT_MS = 12 * 60 * 60 * 1000;
+
+// `spawn`, `schedule`/`unschedule` and `send` are injected so tests can fake them.
 function createKeepAwake({
   spawn = spawnChild,
   schedule = setTimeout,
@@ -33,114 +41,96 @@ function createKeepAwake({
   send,
   log = console.error,
 } = {}) {
-  const keys = new Map(); // context -> { on, settings, child, timer }
+  const keys = new Map(); // context -> settings, only while the key is visible
+  let hold = null; // { owner, duration, child, timer }; owner is the key that turned it on
+  let hiddenTimer = null; // runs only while there is a hold and no visible key
 
   function show(context) {
-    const key = keys.get(context);
-    if (key) send({ event: 'setFeedback', context, payload: { on: key.on } });
+    send({ event: 'setFeedback', context, payload: { on: hold !== null } });
   }
 
-  // Ends the caffeinate child and its timer for one key. Safe to call twice; never sends anything.
-  function release(context) {
-    const key = keys.get(context);
-    if (!key) return;
-    if (key.timer !== null) {
-      unschedule(key.timer);
-      key.timer = null;
-    }
-    if (key.child !== null) {
-      key.child.kill('SIGTERM');
-      key.child = null;
-    }
+  function cancelHiddenTimer() {
+    if (hiddenTimer !== null) unschedule(hiddenTimer);
+    hiddenTimer = null;
   }
 
-  // (Re)arms the auto-off timer for the key's `duration` setting. Only a timed duration on an on key arms one.
-  function arm(context) {
-    const key = keys.get(context);
-    if (!key) return;
-    if (key.timer !== null) {
-      unschedule(key.timer);
-      key.timer = null;
-    }
-    const ms = DURATIONS_MS[key.settings.duration];
-    if (key.on && ms) key.timer = schedule(() => turnOff(context), ms);
+  // Ends the caffeinate child and its timers. Safe to call twice; never sends anything.
+  function release() {
+    cancelHiddenTimer();
+    if (hold === null) return;
+    const { child, timer } = hold;
+    hold = null; // before the kill: a deliberate off is not reported as a lost hold
+    if (timer !== null) unschedule(timer);
+    child.kill('SIGTERM');
   }
 
-  function turnOff(context) {
-    release(context);
-    const key = keys.get(context);
-    if (key) key.on = false;
+  function turnOff() {
+    release();
+    for (const context of keys.keys()) show(context);
+  }
+
+  // (Re)arms the auto-off timer. Only a timed duration arms one.
+  function arm(duration) {
+    if (hold.timer !== null) unschedule(hold.timer);
+    hold.duration = duration;
+    const ms = DURATIONS_MS[duration];
+    hold.timer = ms ? schedule(turnOff, ms) : null;
+  }
+
+  // A key is on screen or its settings changed. Only an edited duration on the owning key restarts the clock.
+  function update(context, settings) {
+    keys.set(context, settings);
+    cancelHiddenTimer();
+    if (hold !== null && hold.owner === context && hold.duration !== settings.duration) arm(settings.duration);
     show(context);
   }
 
+  function turnOn(context, settings) {
+    const child = spawn(CAFFEINATE, CAFFEINATE_ARGV);
+    hold = { owner: context, duration: undefined, child, timer: null };
+    if (typeof child.on === 'function') {
+      // The hold is gone if caffeinate fails to start or dies: show off, never a false "on".
+      const lost = (why) => {
+        if (hold?.child !== child) return;
+        log(`keep-awake: ${CAFFEINATE}: ${why}`);
+        turnOff();
+      };
+      child.on('error', (error) => lost(error.message));
+      child.on('exit', (code, signal) => lost(`exited (${signal || code})`));
+    }
+    arm(settings.duration);
+    for (const visible of keys.keys()) show(visible);
+  }
+
   return {
-    // willAppear: a fresh key starts off; a repeated appear for a live context keeps its state.
+    // willAppear: the key shows whether the Mac is being held.
     appear(context, settings = {}) {
-      const existing = keys.get(context);
-      if (existing) {
-        existing.settings = settings;
-        arm(context);
-      } else {
-        keys.set(context, { on: false, settings, child: null, timer: null });
-      }
-      show(context);
+      update(context, settings);
     },
 
-    // didReceiveSettings: `duration` may have changed; re-arm while on.
+    // didReceiveSettings: `duration` may have changed.
     settings(context, settings = {}) {
-      const key = keys.get(context);
-      if (!key) return;
-      key.settings = settings;
-      arm(context);
-      show(context);
+      if (keys.has(context)) update(context, settings);
     },
 
     // keyDown: toggle. On spawns exactly `caffeinate` with the fixed argv and no shell; off ends it.
     press(context, settings = {}) {
-      let key = keys.get(context);
-      if (!key) {
-        key = { on: false, settings, child: null, timer: null };
-        keys.set(context, key);
-      } else {
-        key.settings = settings;
-      }
-      if (key.on) {
-        turnOff(context);
-      } else {
-        key.on = true;
-        const child = spawn(CAFFEINATE, CAFFEINATE_ARGV);
-        key.child = child;
-        if (typeof child.on === 'function') {
-          // The hold is gone if caffeinate fails to start or dies: show off, never a false "on".
-          // release() clears key.child before killing, so a deliberate off is not reported here.
-          const lost = (why) => {
-            if (key.child !== child) return;
-            log(`keep-awake: ${CAFFEINATE}: ${why}`);
-            key.child = null;
-            turnOff(context);
-          };
-          child.on('error', (error) => lost(error.message));
-          child.on('exit', (code, signal) => lost(`exited (${signal || code})`));
-        }
-        arm(context);
-      }
-      show(context);
+      keys.set(context, settings);
+      cancelHiddenTimer();
+      if (hold !== null) turnOff();
+      else turnOn(context, settings);
     },
 
-    // willDisappear: the key is gone, so the hold is gone with it.
+    // willDisappear: hidden or removed (the engine cannot tell), so the hold stays, for a limited time.
     disappear(context) {
-      release(context);
-      keys.delete(context);
+      if (keys.delete(context) && keys.size === 0 && hold !== null) {
+        hiddenTimer = schedule(turnOff, HIDDEN_LIMIT_MS);
+      }
     },
 
-    // The plugin stops (exit, SIGTERM, SIGINT): every held child ends, and no key stays marked on
-    // without its hold. Sends nothing: the socket may already be closing.
+    // The plugin stops (exit, SIGTERM, SIGINT). Sends nothing: the socket may already be closing.
     stop() {
-      for (const context of keys.keys()) {
-        release(context);
-        const key = keys.get(context);
-        if (key) key.on = false;
-      }
+      release();
     },
   };
 }
@@ -163,7 +153,7 @@ function main() {
   const send = (message) => socket.send(JSON.stringify(message));
   const awake = createKeepAwake({ send });
 
-  // Always release every caffeinate child: on any exit path (the exit hook) and on the stop signals
+  // Always release the caffeinate child: on any exit path (the exit hook) and on the stop signals
   // (whose default disposition would skip it, so we catch them and exit through the hook ourselves).
   process.on('exit', () => awake.stop());
   for (const signal of ['SIGTERM', 'SIGINT']) {
@@ -174,7 +164,7 @@ function main() {
   }
 
   socket.addEventListener('open', () => send({ event: registerEvent, uuid: pluginUUID }));
-  socket.addEventListener('close', () => process.exit(0)); // the exit hook releases the children
+  socket.addEventListener('close', () => process.exit(0)); // the exit hook releases the hold
   socket.addEventListener('message', (frame) => {
     let message;
     try {
@@ -205,4 +195,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createKeepAwake, CAFFEINATE, CAFFEINATE_ARGV, DURATIONS_MS };
+module.exports = { createKeepAwake, CAFFEINATE, CAFFEINATE_ARGV, DURATIONS_MS, HIDDEN_LIMIT_MS };

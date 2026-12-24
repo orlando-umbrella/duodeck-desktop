@@ -435,50 +435,83 @@ pub(crate) trait Runner: Send + Sync {
     fn capture(&self, program: &str, args: &[&str]) -> Output;
 }
 
-/// The exact fixed program and argument array one screen mode runs — never a shell, never assembled
-/// from settings. Both commands only affect this user's own Mac; neither ever shuts down, restarts or logs out.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ScreenCommand {
-    pub program: &'static str,
-    pub args: &'static [&'static str],
+/// What one screen mode does. Both only affect this user's own Mac; neither ever shuts down, restarts or logs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMode {
+    Lock,
+    SleepDisplay,
 }
-/// Locks the login screen (the fast-user-switch session suspend); needs no extra permission such as Accessibility.
-const LOCK_SCREEN: ScreenCommand = ScreenCommand {
-    program: "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
-    args: &["-suspend"],
-};
-/// Puts only the displays to sleep; the Mac itself stays on.
-const SLEEP_DISPLAY: ScreenCommand = ScreenCommand {
-    program: "/usr/bin/pmset",
-    args: &["displaysleepnow"],
-};
-impl ScreenCommand {
+impl ScreenMode {
     /// `mode` defaults to `lock` when absent; any other value does nothing and returns an error.
     pub fn parse(settings: &Value) -> Result<Self> {
         Ok(match settings.get("mode") {
-            None | Some(Value::Null) => LOCK_SCREEN,
+            None | Some(Value::Null) => Self::Lock,
             Some(Value::String(mode)) => match mode.as_str() {
-                "lock" => LOCK_SCREEN,
-                "sleep-display" => SLEEP_DISPLAY,
+                "lock" => Self::Lock,
+                "sleep-display" => Self::SleepDisplay,
                 other => bail!("screen mode must be lock or sleep-display, not {other:?}"),
             },
             Some(_) => bail!("screen mode must be lock or sleep-display"),
         })
     }
 }
-/// Runs the screen mode's command through a caller-supplied runner. The seam lets unit tests capture
-/// the exact command per mode with a fake; the real path uses the same `run` helper as every other action.
+/// `SACLockScreenImmediate` in the private login framework: the lock that Control-Command-Q does. It needs no
+/// Accessibility or Automation permission. Private, so a future macOS may drop it; the press then fails.
+#[cfg(target_os = "macos")]
+fn lock_function() -> Result<unsafe extern "C" fn()> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_LAZY: c_int = 1;
+    // SAFETY: both strings are NUL-terminated literals, and the handle is checked before use.
+    let symbol = unsafe {
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/login.framework/login".as_ptr(),
+            RTLD_LAZY,
+        );
+        (!handle.is_null()).then(|| dlsym(handle, c"SACLockScreenImmediate".as_ptr()))
+    };
+    let symbol = symbol
+        .filter(|s| !s.is_null())
+        .context("this version of macOS has no screen lock call")?;
+    // SAFETY: the symbol is a C function that takes no arguments; any return value is ignored.
+    Ok(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(symbol) })
+}
+#[cfg(target_os = "macos")]
+fn lock_screen() -> Result<()> {
+    let lock = lock_function()?;
+    if cfg!(test) {
+        bail!("tests never lock the Mac");
+    }
+    // SAFETY: see `lock_function`.
+    unsafe { lock() };
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+fn lock_screen() -> Result<()> {
+    bail!("computer actions require macOS");
+}
+/// Parses the mode and hands it to a caller-supplied runner. The seam lets unit tests capture what each
+/// press would do without ever locking the Mac.
 pub async fn execute_screen_with<F, Fut>(settings: &Value, run_with: F) -> Result<()>
 where
-    F: FnOnce(&'static str, &'static [&'static str]) -> Fut,
+    F: FnOnce(ScreenMode) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let command = ScreenCommand::parse(settings)?;
-    run_with(command.program, command.args).await
+    run_with(ScreenMode::parse(settings)?).await
 }
-/// No confirmation is asked: a press runs the command directly (it only affects the user's own Mac).
+/// No confirmation is asked: a press acts directly (it only affects the user's own Mac).
 async fn execute_screen(settings: &Value) -> Result<()> {
-    execute_screen_with(settings, run).await
+    execute_screen_with(settings, |mode| async move {
+        match mode {
+            ScreenMode::Lock => lock_screen(),
+            // Puts only the displays to sleep; the Mac itself stays on.
+            ScreenMode::SleepDisplay => run("/usr/bin/pmset", &["displaysleepnow"]).await,
+        }
+    })
+    .await
 }
 
 /// The real runner; a 30 s timeout, like every other program action.
@@ -774,30 +807,31 @@ mod bundle_tests {
 mod screen_tests {
     use super::*;
 
-    /// A press runs exactly one command, pinned per mode; nothing else may ever be built.
+    /// A press does exactly one thing, pinned per mode.
     #[tokio::test]
-    async fn screen_runs_the_exact_command_per_mode_and_defaults_to_lock() {
+    async fn screen_does_one_thing_per_mode_and_defaults_to_lock() {
         for (settings, expected) in [
-            (json!({}), &LOCK_SCREEN),
-            (json!({"mode": null}), &LOCK_SCREEN),
-            (json!({"mode": "lock"}), &LOCK_SCREEN),
-            (json!({"mode": "sleep-display"}), &SLEEP_DISPLAY),
+            (json!({}), ScreenMode::Lock),
+            (json!({"mode": null}), ScreenMode::Lock),
+            (json!({"mode": "lock"}), ScreenMode::Lock),
+            (json!({"mode": "sleep-display"}), ScreenMode::SleepDisplay),
         ] {
-            let mut ran: Vec<(String, Vec<String>)> = vec![];
-            execute_screen_with(&settings, |program, args| {
-                ran.push((program.into(), args.iter().map(|a| a.to_string()).collect()));
+            let mut ran = vec![];
+            execute_screen_with(&settings, |mode| {
+                ran.push(mode);
                 async { Ok(()) }
             })
             .await
             .unwrap();
-            assert_eq!(
-                ran.len(),
-                1,
-                "one press runs exactly one command: {settings}"
-            );
-            assert_eq!(ran[0].0, expected.program, "{settings}");
-            assert_eq!(ran[0].1, expected.args, "{settings}");
+            assert_eq!(ran, [expected], "{settings}");
         }
+    }
+
+    /// The lock call the press relies on is present on this Mac. Resolved only, never called.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_lock_call_exists_on_this_mac() {
+        lock_function().unwrap();
     }
 
     /// Any other mode value does nothing and returns an error; the runner is never reached.
@@ -811,7 +845,7 @@ mod screen_tests {
             json!({"mode": 3}),
         ] {
             let mut ran = false;
-            let error = execute_screen_with(&bad, |_, _| {
+            let error = execute_screen_with(&bad, |_| {
                 ran = true;
                 async { Ok(()) }
             })
@@ -825,19 +859,9 @@ mod screen_tests {
         }
     }
 
-    /// No mode ever shuts down, restarts or logs out: the runnable set is exactly the two pinned
-    /// commands, and both only lock or sleep the display.
+    /// No mode ever shuts down, restarts or logs out: `ScreenMode` has only the two cases.
     #[test]
     fn no_mode_ever_shuts_down_restarts_or_logs_out() {
-        assert_eq!(ScreenCommand::parse(&json!({})).unwrap(), LOCK_SCREEN);
-        assert_eq!(
-            ScreenCommand::parse(&json!({"mode": "lock"})).unwrap(),
-            LOCK_SCREEN
-        );
-        assert_eq!(
-            ScreenCommand::parse(&json!({"mode": "sleep-display"})).unwrap(),
-            SLEEP_DISPLAY
-        );
         for forbidden in [
             "shutdown",
             "restart",
@@ -846,30 +870,8 @@ mod screen_tests {
             "logOut",
             "terminate",
         ] {
-            assert!(ScreenCommand::parse(&json!({"mode": forbidden})).is_err());
-            for command in [&LOCK_SCREEN, &SLEEP_DISPLAY] {
-                let text = format!("{} {:?}", command.program, command.args);
-                assert!(
-                    !text.contains(forbidden),
-                    "{command:?} must never {forbidden}"
-                );
-            }
+            assert!(ScreenMode::parse(&json!({"mode": forbidden})).is_err());
         }
-    }
-
-    /// No confirmation is asked: the command runs directly, exactly once per press.
-    #[tokio::test]
-    async fn a_screen_press_runs_the_command_directly_with_no_confirmation() {
-        let mut calls = 0;
-        execute_screen_with(&json!({"mode": "sleep-display"}), |program, args| {
-            calls += 1;
-            assert_eq!(program, SLEEP_DISPLAY.program);
-            assert_eq!(args, SLEEP_DISPLAY.args);
-            async { Ok(()) }
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 1, "the command runs immediately, once");
     }
 
     /// The built-in declaration: a Keypad action, no Accessibility needed.

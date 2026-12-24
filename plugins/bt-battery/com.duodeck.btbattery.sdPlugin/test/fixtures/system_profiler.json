@@ -3,42 +3,48 @@
     {
       "controller_properties" : {
         "controller_address" : "AA:BB:CC:00:11:EE",
-        "controller_state" : "attribute value omitted"
+        "controller_state" : "attrib_on"
       },
       "device_connected" : [
         {
-          "AAPLBluetoothAddress" : "AA:BB:CC:01:22:F1",
-          "device_name" : "AirPods Pro",
-          "device_isConnected" : true,
-          "device_majorServiceClass" : "0x100",
-          "device_services" : "",
-          "batteryPercentLeft" : 91,
-          "batteryPercentRight" : 89,
-          "batteryPercentCase" : 88
+          "AirPods Pro" : {
+            "device_address" : "AA:BB:CC:01:22:F1",
+            "device_batteryLevelCase" : "88%",
+            "device_batteryLevelLeft" : "91%",
+            "device_batteryLevelRight" : "89%",
+            "device_minorType" : "Headphones",
+            "device_vendorID" : "0x004C"
+          }
         },
         {
-          "AAPLBluetoothAddress" : "AA:BB:CC:02:33:F2",
-          "device_name" : "Magic Keyboard",
-          "device_isConnected" : true,
-          "device_majorServiceClass" : "0xC00",
-          "device_services" : "",
-          "device_batteryString" : "62%"
+          "Magic Keyboard" : {
+            "device_address" : "AA:BB:CC:02:33:F2",
+            "device_batteryLevelMain" : "62%",
+            "device_minorType" : "Keyboard"
+          }
         },
         {
-          "AAPLBluetoothAddress" : "AA:BB:CC:03:44:F3",
-          "device_name" : "Wireless Controller",
-          "device_isConnected" : true,
-          "device_majorServiceClass" : "0x240404",
-          "device_services" : "",
-          "device_batteryString" : "55%"
+          "Wireless Controller" : {
+            "device_address" : "AA:BB:CC:03:44:F3",
+            "device_batteryLevelMain" : "55%",
+            "device_minorType" : "Gamepad"
+          }
+        },
+        {
+          "Fitness Band" : {
+            "device_address" : "AA:BB:CC:05:66:F5",
+            "device_rssi" : "-74",
+            "device_services" : "0x400000 < BLE >"
+          }
         }
       ],
       "device_not_connected" : [
         {
-          "AAPLBluetoothAddress" : "AA:BB:CC:04:55:F4",
-          "device_name" : "Old Headphones",
-          "device_isConnected" : false,
-          "device_services" : ""
+          "Old Headphones" : {
+            "device_address" : "AA:BB:CC:04:55:F4",
+            "device_batteryLevelMain" : "30%",
+            "device_minorType" : "Headphones"
+          }
         }
       ]
     }

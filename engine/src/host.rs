@@ -501,13 +501,18 @@ impl Host {
         let Some(live) = live else {
             bail!("feedback on a key needs a declared DuoDeck Live face");
         };
-        let value = live.feedback_value(&msg["payload"])?;
+        // An empty payload takes the reading off the key (a device that disconnected).
+        let value = if msg["payload"].as_object().is_some_and(|p| p.is_empty()) {
+            None
+        } else {
+            Some(live.feedback_value(&msg["payload"])?)
+        };
         let deck = self.decks.get_mut(device).unwrap();
         let slot = deck.slots.get_mut(&position).unwrap();
-        if slot.value.as_ref() == Some(&value) {
+        if slot.value == value {
             return Ok(());
         }
-        slot.value = Some(value);
+        slot.value = value;
         slot.value_at = Some(std::time::Instant::now());
         if deck.relay {
             send(&deck.tx, Self::render(deck, position));

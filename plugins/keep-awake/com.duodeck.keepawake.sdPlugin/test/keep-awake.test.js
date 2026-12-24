@@ -2,11 +2,14 @@
 
 // Unit tests for the Keep Mac awake plugin: a fake spawner (fixtures/fake-spawner.js) and a fake clock
 // (fixtures/fake-clock.js) are injected into createKeepAwake, so nothing here touches a real caffeinate,
-// a real timer or the network. Run with `node --test` in this bundle's folder. (The runner also loads the plain
+// a real timer or the network (except the one kill test, which starts a real caffeinate and ends it). Run with `node --test` in this bundle's folder. (The runner also loads the plain
 // fixture modules under test/fixtures/ as test files; they define no tests, so they pass trivially.)
 const test = require('node:test');
 const assert = require('node:assert');
-const { createKeepAwake, CAFFEINATE_ARGV, DURATIONS_MS } = require('../bin/plugin.js');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
+const { createKeepAwake, CAFFEINATE_ARGV, DURATIONS_MS, HIDDEN_LIMIT_MS } = require('../bin/plugin.js');
 const { createFakeSpawner } = require('./fixtures/fake-spawner.js');
 const { createFakeClock } = require('./fixtures/fake-clock.js');
 
@@ -43,7 +46,7 @@ test('on spawns exactly caffeinate -di, no shell; the face shows on', () => {
   assert.strictEqual(spawner.calls.length, 1);
   const call = spawner.calls[0];
   assert.strictEqual(call.program, '/usr/bin/caffeinate');
-  assert.deepStrictEqual(call.argv, CAFFEINATE_ARGV); // exactly ['-di'], one argument
+  assert.deepStrictEqual(call.argv, CAFFEINATE_ARGV); // ['-di', '-w', <plugin pid>]
   assert.strictEqual(call.argv[0], '-di');
   assert.ok(!call.options?.shell); // never a shell
   assert.strictEqual(face(), true);
@@ -103,24 +106,88 @@ test('switching to indefinite while on cancels the pending auto-off', () => {
   assert.strictEqual(clock.pending, 0);
 });
 
-test('the key disappearing releases its child', () => {
-  const { spawner, press, awake } = setup();
+test('a hold survives a page change or disconnect, and the key returns showing on', () => {
+  const { spawner, clock, awake, press, face, sent } = setup({ duration: 'indefinite' });
   press();
-  const child = spawner.children[0];
+  const before = sent.length;
   awake.disappear('key');
-  assert.strictEqual(child.killed, true);
-  assert.strictEqual(spawner.calls.length, 1);
+  clock.advance(HIDDEN_LIMIT_MS - 1);
+  assert.strictEqual(spawner.children[0].killed, false);
+  assert.strictEqual(sent.length, before); // nothing is sent to a key that is not on screen
+  awake.appear('key', { duration: 'indefinite' });
+  assert.strictEqual(face(), true);
+  clock.advance(HIDDEN_LIMIT_MS); // visible again: the hidden limit no longer counts
+  assert.strictEqual(spawner.children[0].killed, false);
 });
 
-test('stopping the plugin releases every held child', () => {
-  const { spawner, awake } = setup();
-  awake.press('key');
-  awake.appear('other');
+test('returning does not restart a timed hold, and the time ends it while hidden', () => {
+  const { spawner, clock, awake, press, face } = setup({ duration: '1h' });
+  press();
+  clock.advance(DURATIONS_MS['30min']);
+  awake.disappear('key');
+  awake.appear('key', { duration: '1h' });
+  awake.disappear('key');
+  clock.advance(DURATIONS_MS['30min']);
+  assert.strictEqual(spawner.children[0].killed, true);
+  awake.appear('key', { duration: '1h' });
+  assert.strictEqual(face(), false);
+});
+
+test('a removed key: the hold ends once no key has been seen for the limit', () => {
+  const { spawner, clock, awake, press } = setup();
+  press();
+  awake.disappear('key');
+  clock.advance(HIDDEN_LIMIT_MS);
+  assert.strictEqual(spawner.children[0].killed, true);
+  assert.strictEqual(clock.pending, 0);
+});
+
+test('any Keep awake key shows the one hold and can turn it off', () => {
+  const { spawner, awake, press, sent } = setup();
+  press();
+  awake.disappear('key');
+  awake.appear('other'); // the first key was removed, or this one is on another page
+  assert.deepStrictEqual(sent.at(-1), { event: 'setFeedback', context: 'other', payload: { on: true } });
   awake.press('other');
-  assert.strictEqual(spawner.children.length, 2);
+  assert.strictEqual(spawner.calls.length, 1); // off, not a second caffeinate
+  assert.strictEqual(spawner.children[0].killed, true);
+  assert.strictEqual(sent.at(-1).payload.on, false);
+});
+
+test('stopping the plugin releases the hold, hidden or not', () => {
+  const { spawner, clock, awake, press } = setup();
+  press();
+  awake.disappear('key');
   awake.stop();
-  assert.ok(spawner.children.every((child) => child.killed));
-  assert.strictEqual(spawner.calls.length, 2); // stop only ends children; it spawns nothing
+  assert.strictEqual(spawner.children[0].killed, true);
+  assert.strictEqual(clock.pending, 0);
+});
+
+test('a plugin that is killed outright takes its caffeinate with it', { skip: process.platform !== 'darwin' }, async (t) => {
+  // The engine stops a plugin with SIGKILL, so no exit hook runs: the real caffeinate has to notice by itself.
+  const script = `
+    const { createKeepAwake } = require(${JSON.stringify(require.resolve('../bin/plugin.js'))});
+    const { spawn } = require('node:child_process');
+    createKeepAwake({
+      send() {},
+      spawn: (program, argv) => { const child = spawn(program, argv); console.log(child.pid); return child; },
+    }).press('key');
+  `;
+  const plugin = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const pid = Number(String((await once(plugin.stdout, 'data'))[0]).trim());
+  const alive = () => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  t.after(() => alive() && process.kill(pid));
+  assert.ok(alive());
+  await delay(500); // let caffeinate start watching
+  plugin.kill('SIGKILL');
+  for (let i = 0; i < 50 && alive(); i++) await delay(100);
+  assert.ok(!alive(), 'caffeinate outlived its plugin');
 });
 
 test('stop and release are safe to repeat', () => {
