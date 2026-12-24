@@ -324,7 +324,7 @@ emits a slot-keyed `alert`. They accept these settings:
 | `memory`, `disk`, `battery`, `network` | none | Live tiles ([below](#live-tile-values)). Key down does nothing (an `ok` alert). |
 | `now-playing` | none | Live tile ([below](#live-tile-values)). Key down plays or pauses the player it shows. |
 | `appearance` | none | Live tile ([below](#live-tile-values)). Key down toggles the Mac between Light and Dark appearance through System Events (`osascript`); the first use asks for macOS Automation permission. |
-| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`CGSession -suspend`) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
+| `screen` | `{ "mode": "lock" }` or `{ "mode": "sleep-display" }` | Locks the Mac's screen (`SACLockScreenImmediate` in macOS's private login framework, the Control-Command-Q lock; no extra permission) or puts only the displays to sleep (`pmset displaysleepnow`). `mode` defaults to `lock` when absent; any other value does nothing and fails with an error. It only affects the user's own Mac: no confirmation is asked, and no mode ever shuts down, restarts or logs out. |
 
 Paste, hotkey, and media require macOS Accessibility permission, detected via
 `AXIsProcessTrusted` and reported in `permissions.accessibility`. Missing
